@@ -201,6 +201,37 @@ fn source_file_uses_current_targets_for_windows_safe_tmux_commands_without_t(
     Ok(())
 }
 
+#[test]
+#[cfg(windows)]
+fn startup_config_unquoted_windows_powershell_default_shell_stays_alive(
+) -> Result<(), Box<dyn Error>> {
+    let powershell = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+    if !std::path::Path::new(powershell).is_file() {
+        eprintln!("skipping WindowsPowerShell default-shell probe: {powershell} missing");
+        return Ok(());
+    }
+
+    let harness = CrossPlatformHarness::new("source-config-win-powershell")?;
+    let config = harness
+        .tmpdir()
+        .join("windows-powershell-default-shell.conf");
+    fs::write(&config, format!("set -g default-shell {powershell}\r\n"))?;
+
+    harness.success([
+        OsStr::new("-f"),
+        config.as_os_str(),
+        OsStr::new("new-session"),
+        OsStr::new("-d"),
+        OsStr::new("-s"),
+        OsStr::new("psdefault"),
+    ])?;
+    std::thread::sleep(std::time::Duration::from_millis(1_800));
+    harness.success(["has-session", "-t", "psdefault"])?;
+    assert_option(&harness, "default-shell", powershell)?;
+
+    Ok(())
+}
+
 fn assert_option(
     harness: &CrossPlatformHarness,
     option_name: &str,

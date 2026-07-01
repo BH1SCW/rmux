@@ -91,6 +91,57 @@ impl Session {
         Ok(())
     }
 
+    /// Resizes the newly split pane while keeping the adjustment inside the
+    /// original target pane cell. Plain `resize_pane_to` follows tmux's normal
+    /// border-selection rules and may borrow size from the next sibling when a
+    /// pane is not last. For `split-window -l`, tmux instead sizes the new pane
+    /// against the pane it just split, leaving unrelated neighbours untouched.
+    pub fn resize_new_split_pane_to_in_window(
+        &mut self,
+        window_index: u32,
+        new_pane_index: u32,
+        direction: SplitDirection,
+        size: u32,
+        inserted_before_target: bool,
+    ) -> Result<(), RmuxError> {
+        self.ensure_resize_target(window_index, new_pane_index)?;
+        let size = size.max(1);
+        if inserted_before_target {
+            return self.resize_pane_to_in_window(window_index, new_pane_index, direction, size);
+        }
+
+        let window = self
+            .window_at(window_index)
+            .expect("addressed session window must exist");
+        let Some(new_position) = window.pane_position(new_pane_index) else {
+            return Err(invalid_pane_target(
+                &self.name,
+                window_index,
+                new_pane_index,
+                "pane index does not exist in session",
+            ));
+        };
+        let Some(target_position) = new_position.checked_sub(1) else {
+            return self.resize_pane_to_in_window(window_index, new_pane_index, direction, size);
+        };
+        let target_pane_index = window.panes()[target_position].index();
+        let target_geometry = window.panes()[target_position].geometry();
+        let new_geometry = window.panes()[new_position].geometry();
+        let target_size = match direction {
+            SplitDirection::Vertical => u32::from(target_geometry.cols()),
+            SplitDirection::Horizontal => u32::from(target_geometry.rows()),
+        };
+        let new_current_size = match direction {
+            SplitDirection::Vertical => u32::from(new_geometry.cols()),
+            SplitDirection::Horizontal => u32::from(new_geometry.rows()),
+        };
+        let combined_cells = target_size
+            .saturating_add(new_current_size)
+            .saturating_add(1);
+        let target_size = combined_cells.saturating_sub(1).saturating_sub(size).max(1);
+        self.resize_pane_to_in_window(window_index, target_pane_index, direction, target_size)
+    }
+
     /// Toggles zoom for the addressed pane's window.
     pub fn toggle_zoom_in_window(
         &mut self,

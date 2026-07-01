@@ -298,6 +298,12 @@ fn drag_update_uses_dragging_sentinel_and_release_synthesizes_drag_end() {
     )
     .expect("drag start");
     assert_eq!(start.key, super::KEYC_DRAGGING);
+    assert_eq!(start.event.raw.x, 5);
+    assert_eq!(start.event.raw.y, 5);
+    let context = copy_mode_mouse_context(&start.event, layout.panes[0].geometry, -1)
+        .expect("copy-mode drag start context");
+    assert_eq!(context.content_x, 5);
+    assert_eq!(context.content_y, 4);
     assert_eq!(state.drag_flag, 1);
 
     let end = classify_mouse_event(
@@ -323,6 +329,38 @@ fn drag_update_uses_dragging_sentinel_and_release_synthesizes_drag_end() {
     );
     assert_eq!(state.drag_flag, 0);
     assert_eq!(state.slider_mpos, -1);
+}
+
+#[test]
+fn plain_mouse_drag_keeps_current_coordinates_for_bindings() {
+    let mut state = super::ClientMouseState::default();
+    let now = Instant::now();
+    let layout = layout();
+
+    let drag = classify_mouse_event(
+        &mut state,
+        &layout,
+        MouseForwardEvent {
+            b: 32,
+            lb: 0,
+            x: 6,
+            y: 6,
+            lx: 5,
+            ly: 5,
+            sgr_b: 32,
+            sgr_type: 'M',
+            ignore: false,
+        },
+        now,
+    )
+    .expect("drag event");
+
+    assert_eq!(
+        drag.key,
+        key_string_lookup_string("MouseDrag1Pane").unwrap()
+    );
+    assert_eq!(drag.event.raw.x, 6);
+    assert_eq!(drag.event.raw.y, 6);
 }
 
 #[test]

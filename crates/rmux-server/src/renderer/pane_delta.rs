@@ -1,7 +1,7 @@
 use std::io::Write as _;
 use std::sync::Arc;
 
-use rmux_core::{GridRenderOptions, OptionStore, Pane, Screen, Session};
+use rmux_core::{input::mode, GridRenderOptions, OptionStore, Pane, Screen, Session};
 use rmux_proto::OptionName;
 
 use crate::pane_transcript::PaneTranscript;
@@ -68,6 +68,23 @@ pub(crate) struct PaneRenderSnapshot {
 impl PaneRenderSnapshot {
     pub(crate) const fn cursor_style(&self) -> u32 {
         self.cursor_style
+    }
+
+    fn cursor_visible(&self) -> bool {
+        self.mode & mode::MODE_CURSOR != 0
+    }
+
+    fn cursor_visibility_changed(&self, next: &Self) -> bool {
+        self.cursor_visible() != next.cursor_visible()
+    }
+
+    fn append_final_cursor_state(&self, frame: &mut Vec<u8>) {
+        frame.extend_from_slice(&self.cursor);
+        if self.cursor_visible() {
+            frame.extend_from_slice(b"\x1b[?25h");
+        } else {
+            frame.extend_from_slice(b"\x1b[?25l");
+        }
     }
 
     pub(crate) fn capture(
@@ -244,7 +261,7 @@ impl PaneRenderSnapshot {
                 continue;
             }
             if frame.is_empty() {
-                frame.extend_from_slice(b"\x1b[s");
+                frame.extend_from_slice(b"\x1b[s\x1b[?25l");
             }
             frame.extend_from_slice(
                 cursor_position_bytes(next.y.saturating_add(row as u16), next.x).as_slice(),
@@ -261,8 +278,10 @@ impl PaneRenderSnapshot {
 
         if !frame.is_empty() {
             frame.extend_from_slice(b"\x1b[0m\x1b[u");
-        }
-        if self.cursor != next.cursor {
+            next.append_final_cursor_state(&mut frame);
+        } else if self.cursor_visibility_changed(next) {
+            next.append_final_cursor_state(&mut frame);
+        } else if self.cursor != next.cursor {
             frame.extend_from_slice(&next.cursor);
         }
 
@@ -274,7 +293,7 @@ impl PaneRenderSnapshot {
 
     pub(crate) fn full_frame(&self) -> Vec<u8> {
         let mut frame = Vec::with_capacity(self.frame_capacity_hint());
-        frame.extend_from_slice(b"\x1b[s\x1b[0m");
+        frame.extend_from_slice(b"\x1b[s\x1b[?25l\x1b[0m");
         for (row, line) in self.lines.iter().enumerate() {
             if row >= usize::from(self.rows) {
                 break;
@@ -286,7 +305,7 @@ impl PaneRenderSnapshot {
             frame.extend_from_slice(line);
         }
         frame.extend_from_slice(b"\x1b[0m\x1b[u");
-        frame.extend_from_slice(&self.cursor);
+        self.append_final_cursor_state(&mut frame);
         frame
     }
 
@@ -386,7 +405,7 @@ impl PaneRenderSnapshot {
         let mut row = self.cursor_row.checked_sub(self.y)?;
         let mut col = self.cursor_col.checked_sub(self.x)?;
         let mut frame = Vec::with_capacity(bytes.len().saturating_add(64));
-        frame.extend_from_slice(b"\x1b[s\x1b[0m");
+        frame.extend_from_slice(b"\x1b[s\x1b[?25l\x1b[0m");
         let mut touched_rows = Vec::new();
         let mut index = 0;
         let original = self.clone();
@@ -447,7 +466,7 @@ impl PaneRenderSnapshot {
         self.cursor_col = self.x.saturating_add(col);
         replace_cursor_position_bytes(&mut self.cursor, self.cursor_row, self.cursor_col);
         frame.extend_from_slice(b"\x1b[0m\x1b[u");
-        frame.extend_from_slice(&self.cursor);
+        self.append_final_cursor_state(&mut frame);
         Some(frame)
     }
 
@@ -594,6 +613,9 @@ impl PaneRenderSnapshot {
         if next_line_cursor {
             frame.extend_from_slice(b"\r\n");
         }
+        if self.cursor_visibility_changed(next) {
+            next.append_final_cursor_state(&mut frame);
+        }
         Some(PaneRenderDeltaFrame {
             frame,
             cursor_style: None,
@@ -628,7 +650,7 @@ impl PaneRenderSnapshot {
         }
 
         let mut frame = Vec::new();
-        frame.extend_from_slice(b"\x1b[s");
+        frame.extend_from_slice(b"\x1b[s\x1b[?25l");
         write!(
             &mut frame,
             "\x1b[{};{}r\x1b[{}S\x1b[r",
@@ -652,9 +674,7 @@ impl PaneRenderSnapshot {
             }
         }
         frame.extend_from_slice(b"\x1b[0m\x1b[u");
-        if self.cursor != next.cursor {
-            frame.extend_from_slice(&next.cursor);
-        }
+        next.append_final_cursor_state(&mut frame);
 
         Some(PaneRenderDeltaFrame {
             frame,
@@ -1187,7 +1207,7 @@ mod tests {
 
         assert!(text.contains("\u{1b}[2;1H"));
         assert!(text.contains("def"));
-        assert!(text.ends_with("\u{1b}[2;4H"));
+        assert!(text.ends_with("\u{1b}[2;4H\u{1b}[?25h"));
     }
 
     #[test]
@@ -1382,7 +1402,42 @@ mod tests {
 
         assert!(text.contains("\u{1b}[1;1H\u{1b}[0mabc"));
         assert!(text.contains("\u{1b}[2;1H\u{1b}[0mdef"));
-        assert!(text.ends_with("\u{1b}[2;4H"));
+        assert!(text.starts_with("\u{1b}[s\u{1b}[?25l\u{1b}[0m"));
+        assert!(text.ends_with("\u{1b}[2;4H\u{1b}[?25h"));
+    }
+
+    #[test]
+    fn pane_snapshot_full_frame_restores_hidden_cursor_state() {
+        let session = Session::new(session_name("alpha"), TerminalSize { cols: 10, rows: 4 });
+        let pane = session.window().active_pane().expect("active pane");
+        let options = OptionStore::new();
+        let screen = screen_with(b"\x1b[?25labc");
+        let snapshot =
+            PaneRenderSnapshot::capture(&session, &options, pane, &screen).expect("snapshot");
+
+        let text = String::from_utf8(snapshot.full_frame()).expect("frame is utf8");
+
+        assert!(text.starts_with("\u{1b}[s\u{1b}[?25l\u{1b}[0m"));
+        assert!(text.ends_with("\u{1b}[1;4H\u{1b}[?25l"));
+    }
+
+    #[test]
+    fn pane_delta_emits_cursor_visibility_only_change() {
+        let session = Session::new(session_name("alpha"), TerminalSize { cols: 10, rows: 4 });
+        let pane = session.window().active_pane().expect("active pane");
+        let options = OptionStore::new();
+        let before = screen_with(b"abc");
+        let after = screen_with(b"abc\x1b[?25l");
+        let before = PaneRenderSnapshot::capture(&session, &options, pane, &before)
+            .expect("before snapshot");
+        let after =
+            PaneRenderSnapshot::capture(&session, &options, pane, &after).expect("after snapshot");
+
+        let PaneRenderDelta::Incremental(delta) = before.diff_to(&after) else {
+            panic!("cursor visibility change should stay incremental");
+        };
+
+        assert_eq!(delta.frame(), b"\x1b[1;4H\x1b[?25l");
     }
 
     #[test]

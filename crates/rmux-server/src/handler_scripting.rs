@@ -489,7 +489,8 @@ impl RequestHandler {
                 .await
             }
             QueueInvocation::MouseResizePane(target) => {
-                self.execute_queued_mouse_resize_pane(target, context).await
+                self.execute_queued_mouse_resize_pane(requester_pid, target, context)
+                    .await
             }
             QueueInvocation::CommandPrompt(command) => {
                 self.execute_queued_command_prompt(requester_pid, command, context)
@@ -599,10 +600,30 @@ impl RequestHandler {
 
     async fn execute_queued_mouse_resize_pane(
         &self,
+        requester_pid: u32,
         target: PaneTarget,
         context: &QueueExecutionContext,
     ) -> Result<QueueCommandAction, RmuxError> {
-        let Some(event) = context.mouse_event.as_ref() else {
+        let fallback_event;
+        let event = if let Some(event) = context.mouse_event.as_ref() {
+            event
+        } else if context.mouse_target.is_some() {
+            fallback_event = {
+                let active_attach = self.active_attach.lock().await;
+                active_attach
+                    .by_pid
+                    .get(&requester_pid)
+                    .and_then(|active| active.mouse.current_event.clone())
+            };
+            let Some(event) = fallback_event.as_ref() else {
+                return Ok(QueueCommandAction::Normal {
+                    output: None,
+                    error: None,
+                    exit_status: None,
+                });
+            };
+            event
+        } else {
             return Ok(QueueCommandAction::Normal {
                 output: None,
                 error: None,

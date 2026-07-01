@@ -13,7 +13,7 @@ use windows_sys::Win32::System::Console::{
     AttachConsole, FreeConsole, GenerateConsoleCtrlEvent, GetConsoleMode, SetConsoleCtrlHandler,
     WriteConsoleInputW, COORD, CTRL_C_EVENT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT,
     FROM_LEFT_1ST_BUTTON_PRESSED, INPUT_RECORD, INPUT_RECORD_0, KEY_EVENT, KEY_EVENT_RECORD,
-    KEY_EVENT_RECORD_0, MOUSE_EVENT, MOUSE_EVENT_RECORD, MOUSE_MOVED, NUMLOCK_ON,
+    KEY_EVENT_RECORD_0, MOUSE_EVENT, MOUSE_EVENT_RECORD, MOUSE_MOVED,
 };
 
 use crate::ProcessId;
@@ -59,13 +59,13 @@ impl WindowsConsoleKeyEvent {
     /// Creates a Ctrl-D keyboard event.
     #[must_use]
     pub const fn ctrl_d() -> Self {
-        Self::new(b'D' as u16, 0, 0x04, LEFT_CTRL_PRESSED | NUMLOCK_ON, 1)
+        Self::new(b'D' as u16, 0x20, 0x04, LEFT_CTRL_PRESSED, 1)
     }
 
     /// Creates a Ctrl-D event carrying the POSIX EOT byte.
     #[must_use]
     pub const fn ctrl_d_eot() -> Self {
-        Self::new(b'D' as u16, 0x20, 0x04, LEFT_CTRL_PRESSED, 1)
+        Self::ctrl_d()
     }
 
     /// Creates a Ctrl-Z keyboard event.
@@ -384,6 +384,9 @@ fn write_windows_console_mouse_drag_to_handle(
 
 fn should_suppress_cooked_ctrl_d(handle: HANDLE, key: WindowsConsoleKeyEvent) -> io::Result<bool> {
     if key.virtual_key_code != b'D' as u16 || key.control_key_state & LEFT_CTRL_PRESSED == 0 {
+        return Ok(false);
+    }
+    if key.virtual_scan_code != 0 {
         return Ok(false);
     }
     let mode = console_input_mode(handle)?;

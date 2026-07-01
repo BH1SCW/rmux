@@ -268,7 +268,20 @@ fn classify_current_mouse_event(
         state.current_event.as_ref(),
     );
     let slider_mpos = hit.slider_mpos;
-    let mut attached_event = hit_to_attached_event(layout, raw, hit, ignore)?;
+    let attached_raw = if matches!(kind, MouseEventKind::MouseDrag)
+        && state.drag_flag == 0
+        && state.drag_handler.is_some()
+    {
+        MouseForwardEvent {
+            b: button_bits,
+            x,
+            y,
+            ..raw
+        }
+    } else {
+        raw
+    };
+    let mut attached_event = hit_to_attached_event(layout, attached_raw, hit, ignore)?;
 
     let mut kind = kind;
 

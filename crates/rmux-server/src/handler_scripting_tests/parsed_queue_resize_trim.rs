@@ -233,8 +233,8 @@ async fn parsed_queue_resize_pane_mouse_flag_resizes_from_border_context() {
             parsed,
             QueueExecutionContext::without_caller_cwd()
                 .with_current_target(Some(Target::Pane(target.clone())))
-                .with_mouse_target(Some(Target::Pane(target)))
-                .with_mouse_event(Some(mouse_event)),
+                .with_mouse_target(Some(Target::Pane(target.clone())))
+                .with_mouse_event(Some(mouse_event.clone())),
         )
         .await
         .expect("mouse resize executes");
@@ -243,6 +243,136 @@ async fn parsed_queue_resize_pane_mouse_flag_resizes_from_border_context() {
     assert!(
         after[0].0 > before[0].0,
         "first pane should grow after mouse border resize: before={before:?} after={after:?}"
+    );
+}
+
+#[tokio::test]
+async fn parsed_queue_mouse_resize_survives_prior_command_in_pipeline() {
+    let handler = RequestHandler::new();
+    let session = session_name("resize-mouse-pipeline");
+    let target = PaneTarget::with_window(session.clone(), 0, 0);
+    create_test_session(
+        &handler,
+        session.clone(),
+        TerminalSize { cols: 80, rows: 24 },
+    )
+    .await;
+    execute(&handler, "split-window -h -t resize-mouse-pipeline:0.0").await;
+
+    let before = pane_sizes(&handler, &session).await;
+    let border_x = before.first().expect("first pane").0.saturating_add(5);
+    let mouse_event = AttachedMouseEvent {
+        raw: MouseForwardEvent {
+            b: 32,
+            lb: 32,
+            x: border_x,
+            y: 0,
+            lx: border_x.saturating_sub(1),
+            ly: 0,
+            sgr_b: 32,
+            sgr_type: 'M',
+            ignore: false,
+        },
+        session_id: 1,
+        window_id: Some(1),
+        pane_id: Some(PaneId::new(0)),
+        pane_target: Some(target.clone()),
+        location: MouseLocation::Border,
+        status_at: None,
+        status_lines: 0,
+        ignore: false,
+    };
+    let parsed = CommandParser::new()
+        .parse("display-message dragged ; resize-pane -M")
+        .expect("command pipeline parses");
+
+    handler
+        .execute_parsed_commands(
+            std::process::id(),
+            parsed,
+            QueueExecutionContext::without_caller_cwd()
+                .with_current_target(Some(Target::Pane(target.clone())))
+                .with_mouse_target(Some(Target::Pane(target)))
+                .with_mouse_event(Some(mouse_event)),
+        )
+        .await
+        .expect("mouse resize pipeline executes");
+
+    let after = pane_sizes(&handler, &session).await;
+    assert!(
+        after[0].0 > before[0].0,
+        "mouse_event must survive earlier pipeline commands: before={before:?} after={after:?}"
+    );
+}
+
+#[tokio::test]
+async fn parsed_queue_mouse_resize_can_recover_attached_current_mouse_event() {
+    let handler = RequestHandler::new();
+    let session = session_name("resize-mouse-fallback");
+    let target = PaneTarget::with_window(session.clone(), 0, 0);
+    let requester_pid = std::process::id();
+    create_test_session(
+        &handler,
+        session.clone(),
+        TerminalSize { cols: 80, rows: 24 },
+    )
+    .await;
+    execute(&handler, "split-window -h -t resize-mouse-fallback:0.0").await;
+    let (control_tx, _control_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, session.clone(), control_tx)
+        .await;
+
+    let before = pane_sizes(&handler, &session).await;
+    let border_x = before.first().expect("first pane").0.saturating_add(5);
+    let mouse_event = AttachedMouseEvent {
+        raw: MouseForwardEvent {
+            b: 32,
+            lb: 32,
+            x: border_x,
+            y: 0,
+            lx: border_x.saturating_sub(1),
+            ly: 0,
+            sgr_b: 32,
+            sgr_type: 'M',
+            ignore: false,
+        },
+        session_id: 1,
+        window_id: Some(1),
+        pane_id: Some(PaneId::new(0)),
+        pane_target: Some(target.clone()),
+        location: MouseLocation::Border,
+        status_at: None,
+        status_lines: 0,
+        ignore: false,
+    };
+    {
+        let mut active_attach = handler.active_attach.lock().await;
+        let active = active_attach
+            .by_pid
+            .get_mut(&requester_pid)
+            .expect("attach is registered");
+        active.mouse.current_event = Some(mouse_event);
+    }
+    let parsed = CommandParser::new()
+        .parse("display-message dragged ; resize-pane -M")
+        .expect("command pipeline parses");
+
+    handler
+        .execute_parsed_commands(
+            requester_pid,
+            parsed,
+            QueueExecutionContext::without_caller_cwd()
+                .with_current_target(Some(Target::Pane(target.clone())))
+                .with_mouse_target(Some(Target::Pane(target))),
+        )
+        .await
+        .expect("mouse resize fallback executes");
+
+    let after = pane_sizes(&handler, &session).await;
+    assert!(
+        after[0].0 > before[0].0,
+        "resize-pane -M should recover the active attach mouse event when queue context was truncated: before={before:?} after={after:?}"
     );
 }
 

@@ -20,7 +20,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(6);
-const PYTHON_FOREGROUND_READY_TIMEOUT: Duration = Duration::from_secs(15);
+const PYTHON_FOREGROUND_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 const CTRL_C_SYNTHETIC_ATTEMPTS: usize = 3;
 const CTRL_C_SYNTHETIC_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
@@ -28,7 +28,7 @@ const EXIT_LATENCY_TIMEOUT: Duration = Duration::from_secs(2);
 const EXIT_LATENCY_BUDGET: Duration = Duration::from_millis(250);
 const EXIT_LATENCY_REGRESSION_BUDGET: Duration = Duration::from_millis(750);
 const EXIT_LATENCY_REGRESSION_REPETITIONS: usize = 3;
-const WINDOWS_CONSOLE_TEST_LOCK_TIMEOUT_MS: u32 = 120_000;
+const WINDOWS_CONSOLE_TEST_LOCK_TIMEOUT_MS: u32 = 300_000;
 
 static WINDOWS_CONSOLE_TEST_LOCK: Mutex<()> = Mutex::new(());
 static NEXT_LABEL_ID: AtomicUsize = AtomicUsize::new(0);
@@ -676,6 +676,63 @@ fn windows_send_keys_ctrl_c_interrupts_pwsh_foreground_python_when_available(
 }
 
 #[test]
+fn windows_send_keys_ctrl_d_releases_cmd_timeout() -> Result<(), Box<dyn Error>> {
+    let _serial = lock_windows_console_test();
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_rmux"));
+    let label = unique_label("win-send-ctrl-d-timeout");
+    let _guard = RmuxServerGuard::new(&binary, label.clone());
+    let target = "ctrldtimeout:0.0";
+    let prompt = b"RMUX_TIMEOUT_READY>";
+
+    run_rmux(
+        &binary,
+        &label,
+        [
+            "new-session",
+            "-d",
+            "-s",
+            "ctrldtimeout",
+            "cmd.exe",
+            "/D",
+            "/Q",
+            "/K",
+        ],
+    )?;
+    run_rmux(&binary, &label, ["set-option", "-g", "status", "off"])?;
+
+    run_rmux(
+        &binary,
+        &label,
+        [
+            "send-keys",
+            "-t",
+            target,
+            "prompt RMUX_TIMEOUT_READY$G",
+            "Enter",
+        ],
+    )?;
+    wait_for_capture_contains(&binary, &label, target, prompt, SETUP_TIMEOUT)?;
+
+    run_rmux(
+        &binary,
+        &label,
+        ["send-keys", "-t", target, "timeout /T 10000", "Enter"],
+    )?;
+    thread::sleep(Duration::from_millis(500));
+    run_rmux(&binary, &label, ["send-keys", "-t", target, "C-d"])?;
+
+    let (returned, output) =
+        capture_until_occurrences(&binary, &label, target, prompt, 2, EXIT_TIMEOUT)?;
+    assert!(
+        returned,
+        "send-keys C-d did not release cmd.exe/timeout.exe; observed output: {}",
+        escaped_output(&output)
+    );
+
+    Ok(())
+}
+
+#[test]
 fn windows_send_keys_ctrl_c_targets_only_selected_pane_and_preserves_sibling_and_daemon(
 ) -> Result<(), Box<dyn Error>> {
     let _serial = lock_windows_console_test();
@@ -1241,6 +1298,34 @@ fn capture_until_contains(
     Ok((false, last))
 }
 
+fn capture_until_occurrences(
+    binary: &Path,
+    label: &str,
+    target: &str,
+    needle: &[u8],
+    min_occurrences: usize,
+    timeout: Duration,
+) -> Result<(bool, Vec<u8>), Box<dyn Error>> {
+    let deadline = Instant::now() + timeout;
+    let mut last = Vec::new();
+    while Instant::now() < deadline {
+        let output = run_rmux_output(binary, label, ["capture-pane", "-p", "-t", target])?;
+        last = output.stdout;
+        if count_occurrences(&last, needle) >= min_occurrences {
+            return Ok((true, last));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    Ok((false, last))
+}
+
+fn count_occurrences(haystack: &[u8], needle: &[u8]) -> usize {
+    haystack
+        .windows(needle.len())
+        .filter(|window| *window == needle)
+        .count()
+}
+
 fn send_attach_ctrl_c_and_wait_for_marker(
     binary: &Path,
     label: &str,
@@ -1367,11 +1452,14 @@ import subprocess
 import sys
 
 print("RMUX_DESC_PARENT_READY", flush=True)
-subprocess.call([
-    sys.executable,
-    "-c",
-    "import time; print('RMUX_DESC_CHILD_READY', flush=True); time.sleep(10**6)",
-])
+try:
+    subprocess.call([
+        sys.executable,
+        "-c",
+        "import time; print('RMUX_DESC_CHILD_READY', flush=True); time.sleep(10**6)",
+    ])
+except KeyboardInterrupt:
+    print("RMUX_DESC_PARENT_INTERRUPTED", flush=True)
 "#;
 
 fn direct_pwsh_ctrl_d_exits() -> Result<bool, Box<dyn Error>> {

@@ -6,7 +6,7 @@ use crate::copy_mode::{
     CopyModeTransfer, ModeKeys,
 };
 use crate::limits::bounded_repeat_count;
-use crate::mouse::copy_mode_mouse_context;
+use crate::mouse::{copy_mode_mouse_context, AttachedMouseEvent};
 use crate::outer_terminal::OuterTerminal;
 use crate::pane_io::AttachControl;
 use crate::pane_terminals::HandlerState;
@@ -108,13 +108,18 @@ impl RequestHandler {
                 &target,
                 None,
                 attached_mouse.as_ref().and_then(|(event, slider_mpos, _)| {
+                    let event = if request.mouse_drag_start {
+                        copy_mode_drag_start_event(event)
+                    } else {
+                        event.clone()
+                    };
                     state
                         .sessions
                         .session(target.session_name())
                         .and_then(|session| session.window_at(target.window_index()))
                         .and_then(|window| window.pane(target.pane_index()))
                         .and_then(|pane| {
-                            copy_mode_mouse_context(event, pane.geometry(), *slider_mpos)
+                            copy_mode_mouse_context(&event, pane.geometry(), *slider_mpos)
                         })
                 }),
             );
@@ -494,6 +499,19 @@ impl RequestHandler {
 
         Ok(())
     }
+}
+
+fn copy_mode_drag_start_event(event: &AttachedMouseEvent) -> AttachedMouseEvent {
+    const MOUSE_MASK_DRAG: u16 = 32;
+
+    let mut event = event.clone();
+    if event.raw.b & MOUSE_MASK_DRAG != 0 {
+        event.raw.b = event.raw.lb;
+        event.raw.sgr_b = event.raw.lb;
+        event.raw.x = event.raw.lx;
+        event.raw.y = event.raw.ly;
+    }
+    event
 }
 
 async fn attached_mouse_context(

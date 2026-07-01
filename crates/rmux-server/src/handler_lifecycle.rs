@@ -347,12 +347,11 @@ impl RequestHandler {
         event: &QueuedLifecycleEvent,
     ) -> Option<Target> {
         let state = self.state.lock().await;
-        if let Some(pane_target) = event.event.pane_target().filter(|_| {
-            matches!(
-                event.event,
-                LifecycleEvent::PaneExited { .. } | LifecycleEvent::PaneDied { .. }
-            )
-        }) {
+        if let Some(pane_target) = event
+            .event
+            .pane_target()
+            .filter(|_| matches!(event.event, LifecycleEvent::PaneExited { .. }))
+        {
             if let Some(Target::Pane(target)) = event
                 .current_target
                 .as_ref()
@@ -411,10 +410,7 @@ fn lifecycle_hook_dispatch_scope(
     event: &LifecycleEvent,
     current_target: Option<&Target>,
 ) -> ScopeSelector {
-    if matches!(
-        event,
-        LifecycleEvent::PaneExited { .. } | LifecycleEvent::PaneDied { .. }
-    ) {
+    if matches!(event, LifecycleEvent::PaneExited { .. }) {
         if let Some(current_target) = current_target {
             return target_to_scope(current_target);
         }
@@ -606,10 +602,7 @@ fn lifecycle_hook_current_target(
         Some(Target::Window(target)) => active_window_target(&state.sessions, &target)
             .or_else(|| active_session_target(&state.sessions, target.session_name())),
         Some(Target::Pane(target)) => {
-            if matches!(
-                event,
-                LifecycleEvent::PaneExited { .. } | LifecycleEvent::PaneDied { .. }
-            ) {
+            if matches!(event, LifecycleEvent::PaneExited { .. }) {
                 return surviving_pane_event_target(state, &target);
             }
             let window_target =
@@ -884,6 +877,61 @@ mod tests {
             lifecycle_hook_current_target(&state, &event),
             Some(Target::Pane(PaneTarget::with_window(session, 0, 0)))
         );
+    }
+
+    #[tokio::test]
+    async fn pane_died_hook_keeps_dead_pane_as_current_target() {
+        let handler = RequestHandler::new();
+        let session = session_name("hook-pane-died-target");
+        let response = handler
+            .handle(Request::NewSession(NewSessionRequest {
+                session_name: session.clone(),
+                detached: true,
+                size: Some(TerminalSize { cols: 80, rows: 24 }),
+                environment: None,
+            }))
+            .await;
+        assert!(matches!(response, Response::NewSession(_)));
+        let response = handler
+            .handle(Request::SplitWindow(SplitWindowRequest {
+                target: SplitWindowTarget::Session(session.clone()),
+                direction: SplitDirection::Vertical,
+                before: false,
+                environment: None,
+            }))
+            .await;
+        assert!(matches!(response, Response::SplitWindow(_)));
+
+        let dead = PaneTarget::with_window(session.clone(), 0, 1);
+        let event = LifecycleEvent::PaneDied {
+            target: dead.clone(),
+            pane_id: Some(1),
+            window_id: Some(1),
+            window_name: Some("hook-pane-died-target".to_owned()),
+        };
+        let mut state = handler.state.lock().await;
+        state
+            .hooks
+            .set(
+                ScopeSelector::Pane(dead.clone()),
+                HookName::PaneDied,
+                "set-option -g @pd yes".to_owned(),
+                HookLifecycle::Persistent,
+            )
+            .expect("pane hook set succeeds");
+
+        let queued = prepare_lifecycle_event(&mut state, &event);
+
+        assert_eq!(queued.current_target, Some(Target::Pane(dead)));
+        assert_eq!(queued.hooks.len(), 1);
+        assert!(queued
+            .formats
+            .iter()
+            .any(|(name, value)| name == "hook_pane" && value == "%1"));
+        assert!(queued
+            .formats
+            .iter()
+            .any(|(name, value)| name == "pane_index" && value == "1"));
     }
 
     #[tokio::test]

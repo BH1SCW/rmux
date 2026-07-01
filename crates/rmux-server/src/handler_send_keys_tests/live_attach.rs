@@ -1278,6 +1278,76 @@ async fn live_attach_mouse_down_selects_the_clicked_pane() {
 }
 
 #[tokio::test]
+async fn live_attach_mouse_border_drag_pipeline_preserves_mouse_event() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("alpha");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    enable_mouse(&handler).await;
+
+    let split = handler
+        .handle(Request::SplitWindow(SplitWindowRequest {
+            target: SplitWindowTarget::Session(alpha.clone()),
+            direction: SplitDirection::Horizontal,
+            before: false,
+            environment: None,
+        }))
+        .await;
+    assert!(matches!(split, Response::SplitWindow(_)));
+
+    let rebound = handler
+        .handle(Request::BindKey(Box::new(BindKeyRequest {
+            table_name: "root".to_owned(),
+            key: "MouseDrag1Border".to_owned(),
+            note: Some("live-border-drag-pipeline".to_owned()),
+            repeat: false,
+            command: Some(vec!["display-message dragged ; resize-pane -M".to_owned()]),
+        })))
+        .await;
+    assert!(matches!(rebound, Response::BindKey(_)));
+
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+
+    let (border_x, y, before_width) = {
+        let state = handler.state.lock().await;
+        let session = state.sessions.session(&alpha).expect("session exists");
+        let pane = session.window().pane(0).expect("left pane exists");
+        (
+            pane.geometry().x().saturating_add(pane.geometry().cols()),
+            pane.geometry().y().saturating_add(1),
+            pane.geometry().cols(),
+        )
+    };
+    let drag = format!(
+        "\x1b[<0;{};{}M\x1b[<32;{};{}M\x1b[<0;{};{}m",
+        border_x.saturating_add(1),
+        y.saturating_add(1),
+        border_x.saturating_add(6),
+        y.saturating_add(1),
+        border_x.saturating_add(6),
+        y.saturating_add(1),
+    );
+
+    handler
+        .handle_attached_live_input_for_test(requester_pid, drag.as_bytes())
+        .await
+        .expect("live attach border drag pipeline input");
+
+    let state = handler.state.lock().await;
+    let session = state.sessions.session(&alpha).expect("session exists");
+    let pane = session.window().pane(0).expect("left pane exists");
+    assert!(
+        pane.geometry().cols() > before_width,
+        "MouseDrag1Border pipeline must preserve mouse_event before={before_width} after={}",
+        pane.geometry().cols()
+    );
+}
+
+#[tokio::test]
 async fn live_attach_sgr_wheel_forwards_when_pane_mouse_any_is_enabled() {
     let handler = RequestHandler::new();
     let alpha = session_name("alpha");

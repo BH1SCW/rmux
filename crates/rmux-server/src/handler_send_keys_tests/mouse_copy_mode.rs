@@ -134,3 +134,92 @@ async fn copy_mode_begin_selection_with_mouse_context_preserves_the_original_anc
         }
     }
 }
+
+#[tokio::test]
+async fn copy_mode_mouse_drag_start_anchors_on_press_cell() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("alpha");
+    let requester_pid = std::process::id();
+    let target = PaneTarget::new(alpha.clone(), 0);
+
+    let created = handler
+        .handle(Request::NewSession(NewSessionRequest {
+            session_name: alpha.clone(),
+            detached: true,
+            size: Some(TerminalSize { cols: 20, rows: 5 }),
+            environment: None,
+        }))
+        .await;
+    assert!(matches!(created, Response::NewSession(_)));
+
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+
+    let (window_id, pane_id) = {
+        let state = handler.state.lock().await;
+        let session = state.sessions.session(&alpha).expect("session exists");
+        let window = session.window_at(0).expect("window exists");
+        let pane = window.pane(0).expect("pane exists");
+        (window.id(), pane.id())
+    };
+
+    {
+        let mut active_attach = handler.active_attach.lock().await;
+        let active = active_attach
+            .by_pid
+            .get_mut(&requester_pid)
+            .expect("attached client exists");
+        active.mouse.current_event = Some(AttachedMouseEvent {
+            raw: MouseForwardEvent {
+                b: 32,
+                lb: 0,
+                x: 6,
+                y: 1,
+                lx: 1,
+                ly: 1,
+                sgr_b: 32,
+                sgr_type: 'M',
+                ignore: false,
+            },
+            session_id: 0,
+            window_id: Some(window_id.as_u32()),
+            pane_id: Some(pane_id),
+            pane_target: Some(target.clone()),
+            location: MouseLocation::Pane,
+            status_at: None,
+            status_lines: 0,
+            ignore: false,
+        });
+    }
+
+    let response = handler
+        .handle(Request::CopyMode(CopyModeRequest {
+            target: Some(target),
+            page_down: false,
+            exit_on_scroll: false,
+            hide_position: false,
+            mouse_drag_start: true,
+            cancel_mode: false,
+            scrollbar_scroll: false,
+            source: None,
+            page_up: false,
+        }))
+        .await;
+    assert!(matches!(response, Response::CopyMode(_)));
+
+    let summary = {
+        let state = handler.state.lock().await;
+        state
+            .pane_copy_mode_summary(&alpha, pane_id)
+            .expect("copy mode summary")
+    };
+    let selection_start = summary
+        .selection_start
+        .expect("copy-mode -M should set a selection anchor");
+    assert_eq!(
+        selection_start.x, 1,
+        "copy-mode -M must anchor at the press cell, not the first drag cell"
+    );
+}

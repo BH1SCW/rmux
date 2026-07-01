@@ -760,6 +760,7 @@ $portableSmokeCases = @(
     @{ Shells = @("pwsh"); Program = "python sleep"; Key = "Ctrl-C" },
     @{ Shells = @("pwsh"); Program = "python stdin"; Key = "Ctrl-D" },
     @{ Shells = @("pwsh"); Program = "python stdin"; Key = "Ctrl-Z" },
+    @{ Shells = @("pwsh"); Program = "timeout"; Key = "Ctrl-D" },
     @{ Shells = @("pwsh"); Program = "line idle"; Key = "Ctrl-A" },
     @{ Shells = @("pwsh"); Program = "line idle"; Key = "Esc" }
 )
