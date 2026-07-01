@@ -77,8 +77,9 @@ pub(super) fn parse_queued_new_window(
             }
             "-a" => {
                 let _ = args.pop_front();
-                after = true;
-                before = false;
+                if !before {
+                    after = true;
+                }
             }
             "-b" => {
                 let _ = args.pop_front();
@@ -115,8 +116,9 @@ pub(super) fn parse_queued_new_window(
                 for flag in cluster {
                     match flag {
                         CompactFlag::Bare('a') => {
-                            after = true;
-                            before = false;
+                            if !before {
+                                after = true;
+                            }
                         }
                         CompactFlag::Bare('b') => {
                             after = false;

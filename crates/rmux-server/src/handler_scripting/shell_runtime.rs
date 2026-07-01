@@ -442,12 +442,21 @@ impl RequestHandler {
             let handler = self.clone();
             let command = command.clone();
             let context = context.clone();
+            let hook_formats = current_hook_formats();
+            let hook_context_active = crate::hook_runtime::hooks_disabled();
             if let Err(error) = spawn_background_async("rmux-if-shell-queue", move || async move {
-                let _detached_request_guard = detached_request_guard;
-                let _requester_access_guard = requester_access_guard;
-                let _ = handler
-                    .execute_queued_if_shell_background(requester_pid, command, context)
-                    .await;
+                let task = async move {
+                    let _detached_request_guard = detached_request_guard;
+                    let _requester_access_guard = requester_access_guard;
+                    let _ = handler
+                        .execute_queued_if_shell_background(requester_pid, command, context)
+                        .await;
+                };
+                if hook_context_active {
+                    crate::hook_runtime::with_hook_execution(hook_formats, task).await;
+                } else {
+                    task.await;
+                }
             }) {
                 return Ok(QueueCommandAction::Normal {
                     output: None,

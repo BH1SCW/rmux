@@ -116,6 +116,28 @@ async fn background_if_shell_still_emits_after_hooks_outside_hook_context() {
 }
 
 #[tokio::test]
+async fn queued_background_if_shell_preserves_hook_formats_after_hook_scope_exits() {
+    let handler = RequestHandler::new();
+    let parsed = CommandParser::new()
+        .parse(r#"if-shell -b -F '#{==:#{hook_pane},%1}' 'run-shell -C "set-buffer -b bg-hook-if ok"'"#)
+        .expect("background queued if-shell command parses");
+
+    let output = crate::hook_runtime::with_hook_execution(
+        vec![("hook_pane".to_owned(), "%1".to_owned())],
+        async {
+            handler
+                .execute_parsed_commands_for_test(std::process::id(), parsed)
+                .await
+        },
+    )
+    .await
+    .expect("background queued if-shell dispatch succeeds");
+
+    assert!(output.stdout().is_empty());
+    wait_for_named_buffer(&handler, "bg-hook-if", b"ok").await;
+}
+
+#[tokio::test]
 async fn background_run_shell_preserves_hook_formats_after_hook_scope_exits() {
     let handler = RequestHandler::new();
     use_platform_test_shell(&handler).await;
