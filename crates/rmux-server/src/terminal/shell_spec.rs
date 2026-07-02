@@ -82,13 +82,19 @@ impl ShellSpec {
                 .arg("-NoProfile")
                 .arg("-NoExit"),
             #[cfg(windows)]
-            ShellKind::WindowsPowerShell => ShellCommandPlan::new(&cmd_wrapper_program())
-                .arg("/D")
-                .arg("/K")
-                .arg(format!(
-                    "{} -NoLogo -NoProfile -NoExit",
-                    cmd_quote_program(&self.program)
-                )),
+            ShellKind::WindowsPowerShell => {
+                // Windows PowerShell 5.1 can exit shortly after startup when spawned
+                // directly under ConPTY. Keep cmd.exe as the /K parent, but pass the
+                // PowerShell program as a separate token so cmd does not see escaped
+                // quotes such as \"C:\...\powershell.exe\".
+                ShellCommandPlan::new(&cmd_wrapper_program())
+                    .arg("/D")
+                    .arg("/K")
+                    .arg(self.program.as_os_str())
+                    .arg("-NoLogo")
+                    .arg("-NoProfile")
+                    .arg("-NoExit")
+            }
             #[cfg(windows)]
             ShellKind::Cmd => ShellCommandPlan::new(&self.program).arg("/D").arg("/K"),
             #[cfg(windows)]
@@ -196,11 +202,6 @@ fn cmd_wrapper_program() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("cmd.exe"))
 }
 
-#[cfg(windows)]
-fn cmd_quote_program(path: &Path) -> String {
-    format!("\"{}\"", path.to_string_lossy().replace('"', "\"\""))
-}
-
 #[cfg(unix)]
 fn login_shell_argv0(shell: &Path) -> OsString {
     let name = shell
@@ -237,7 +238,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_powershell_interactive_uses_cmd_keepalive_wrapper() {
+    fn windows_powershell_interactive_uses_cmd_keepalive_wrapper_without_embedded_quotes() {
         let spec = ShellSpec::new(Path::new(
             r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
         ));
@@ -255,7 +256,10 @@ mod tests {
             os_args([
                 "/D",
                 "/K",
-                "\"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoLogo -NoProfile -NoExit",
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                "-NoLogo",
+                "-NoProfile",
+                "-NoExit",
             ])
         );
     }

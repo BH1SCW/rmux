@@ -203,7 +203,7 @@ fn source_file_uses_current_targets_for_windows_safe_tmux_commands_without_t(
 
 #[test]
 #[cfg(windows)]
-fn startup_config_unquoted_windows_powershell_default_shell_stays_alive(
+fn startup_config_unquoted_windows_powershell_default_shell_starts_powershell(
 ) -> Result<(), Box<dyn Error>> {
     let powershell = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
     if !std::path::Path::new(powershell).is_file() {
@@ -228,6 +228,19 @@ fn startup_config_unquoted_windows_powershell_default_shell_stays_alive(
     std::thread::sleep(std::time::Duration::from_millis(1_800));
     harness.success(["has-session", "-t", "psdefault"])?;
     assert_option(&harness, "default-shell", powershell)?;
+    harness.success([
+        "send-keys",
+        "-t",
+        "psdefault:0.0",
+        "Write-Output ('RMUX_' + 'PS51_READY')",
+        "Enter",
+    ])?;
+    wait_for_capture_contains(
+        &harness,
+        "psdefault:0.0",
+        "RMUX_PS51_READY",
+        std::time::Duration::from_secs(8),
+    )?;
 
     Ok(())
 }
@@ -254,4 +267,28 @@ fn assert_environment(
     assert_success(&output)?;
     assert_eq!(String::from_utf8(output.stdout)?.trim(), expected_line);
     Ok(())
+}
+
+#[cfg(windows)]
+fn wait_for_capture_contains(
+    harness: &CrossPlatformHarness,
+    target: &str,
+    needle: &str,
+    timeout: std::time::Duration,
+) -> Result<String, Box<dyn Error>> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut last_capture = String::new();
+
+    while std::time::Instant::now() < deadline {
+        last_capture = harness.stdout(["capture-pane", "-p", "-t", target])?;
+        if last_capture.contains(needle) {
+            return Ok(last_capture);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+
+    Err(
+        format!("timed out waiting for {needle:?} in {target}; last capture:\n{last_capture}")
+            .into(),
+    )
 }
