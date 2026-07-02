@@ -435,6 +435,24 @@ async fn drain_attach_controls_until_idle(receiver: &mut mpsc::UnboundedReceiver
     }
 }
 
+async fn drain_attach_controls_until_quiet(
+    receiver: &mut mpsc::UnboundedReceiver<AttachControl>,
+    quiet_for: Duration,
+    timeout_after: Duration,
+) {
+    let deadline = tokio::time::Instant::now() + timeout_after;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        match timeout(quiet_for.min(remaining), receiver.recv()).await {
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => return,
+        }
+    }
+}
+
 #[tokio::test]
 async fn pane_alert_event_sets_bell_and_activity_flags_and_emits_alert_hooks() {
     let handler = RequestHandler::new();
@@ -656,7 +674,12 @@ async fn pane_alert_callback_coalesces_inactive_pane_refreshes_by_session() {
             },
         )
         .await;
-    drain_attach_controls_until_idle(&mut control_rx).await;
+    drain_attach_controls_until_quiet(
+        &mut control_rx,
+        Duration::from_millis(150),
+        Duration::from_secs(2),
+    )
+    .await;
     let baseline_backlog = control_backlog.load(Ordering::Acquire);
 
     let first_callback = handler.pane_alert_callback();

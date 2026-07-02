@@ -12,6 +12,7 @@ mod windows_cli_serial;
 
 const ATTACH_READY_DELAY: Duration = Duration::from_millis(700);
 const MOUSE_SETTLE_DELAY: Duration = Duration::from_millis(900);
+const MOUSE_GEOMETRY_CHANGE_TIMEOUT: Duration = Duration::from_secs(6);
 const ATTACH_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 const RMUX_MOUSE_BORDER_RMUX_BIN_ENV: &str = "RMUX_MOUSE_BORDER_RMUX_BIN";
 
@@ -40,10 +41,13 @@ fn mouse_drag_on_vertical_border_resizes_horizontal_split_through_attach_binding
     let y = left.top.saturating_add(1);
 
     let mut attach = AttachGuard::spawn(&label, session, false)?;
-    attach.write_mouse_drag(border_x, y, border_x.saturating_add(5), y)?;
-    thread::sleep(MOUSE_SETTLE_DELAY);
-
-    let after = pane_geometries(&label, session)?;
+    let after = drag_until_geometry_changes(
+        &mut attach,
+        &label,
+        session,
+        &before,
+        MouseDrag::new(border_x, y, border_x.saturating_add(5), y),
+    )?;
     let resized_left = pane_by_index(&after, 0)?;
     let resized_right = pane_by_index(&after, 1)?;
 
@@ -75,10 +79,13 @@ fn mouse_drag_on_horizontal_border_resizes_vertical_split_through_attach_binding
     let border_y = top.top.saturating_add(top.height);
 
     let mut attach = AttachGuard::spawn(&label, session, false)?;
-    attach.write_mouse_drag(x, border_y, x, border_y.saturating_add(3))?;
-    thread::sleep(MOUSE_SETTLE_DELAY);
-
-    let after = pane_geometries(&label, session)?;
+    let after = drag_until_geometry_changes(
+        &mut attach,
+        &label,
+        session,
+        &before,
+        MouseDrag::new(x, border_y, x, border_y.saturating_add(3)),
+    )?;
     let resized_top = pane_by_index(&after, 0)?;
     let resized_bottom = pane_by_index(&after, 1)?;
 
@@ -205,10 +212,13 @@ fn mouse_drag_border_binding_pipeline_preserves_mouse_event() -> Result<(), Box<
     let y = left.top.saturating_add(1);
 
     let mut attach = AttachGuard::spawn(&label, session, false)?;
-    attach.write_mouse_drag(border_x, y, border_x.saturating_add(5), y)?;
-    thread::sleep(MOUSE_SETTLE_DELAY);
-
-    let after = pane_geometries(&label, session)?;
+    let after = drag_until_geometry_changes(
+        &mut attach,
+        &label,
+        session,
+        &before,
+        MouseDrag::new(border_x, y, border_x.saturating_add(5), y),
+    )?;
     assert_ne!(
         before, after,
         "MouseDrag1Border must preserve mouse_event through a command pipeline before resize-pane -M"
@@ -240,10 +250,13 @@ fn mouse_drag_border_resizes_inside_three_pane_layout() -> Result<(), Box<dyn Er
     let y = top_left.top.saturating_add(1);
 
     let mut attach = AttachGuard::spawn(&label, session, false)?;
-    attach.write_mouse_drag(border_x, y, border_x.saturating_add(4), y)?;
-    thread::sleep(MOUSE_SETTLE_DELAY);
-
-    let after = pane_geometries(&label, session)?;
+    let after = drag_until_geometry_changes(
+        &mut attach,
+        &label,
+        session,
+        &before,
+        MouseDrag::new(border_x, y, border_x.saturating_add(4), y),
+    )?;
     assert_eq!(after.len(), 3, "border drag must not create or drop panes");
     assert_ne!(
         before, after,
@@ -376,6 +389,48 @@ fn pane_by_index(panes: &[PaneGeometry], index: u16) -> Result<PaneGeometry, Box
         .copied()
         .find(|pane| pane.index == index)
         .ok_or_else(|| format!("missing pane index {index}; panes={panes:?}").into())
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MouseDrag {
+    start_x: u16,
+    start_y: u16,
+    end_x: u16,
+    end_y: u16,
+}
+
+impl MouseDrag {
+    fn new(start_x: u16, start_y: u16, end_x: u16, end_y: u16) -> Self {
+        Self {
+            start_x,
+            start_y,
+            end_x,
+            end_y,
+        }
+    }
+}
+
+fn drag_until_geometry_changes(
+    attach: &mut AttachGuard,
+    label: &str,
+    session: &str,
+    before: &[PaneGeometry],
+    drag: MouseDrag,
+) -> Result<Vec<PaneGeometry>, Box<dyn Error>> {
+    let deadline = Instant::now() + MOUSE_GEOMETRY_CHANGE_TIMEOUT;
+    let mut after = before.to_vec();
+
+    while Instant::now() < deadline {
+        attach.write_mouse_drag(drag.start_x, drag.start_y, drag.end_x, drag.end_y)?;
+        thread::sleep(MOUSE_SETTLE_DELAY);
+        after = pane_geometries(label, session)?;
+        if after != before {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    Ok(after)
 }
 
 fn wait_for_attach_client(

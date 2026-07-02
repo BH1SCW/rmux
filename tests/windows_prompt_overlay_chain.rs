@@ -18,22 +18,31 @@ mod windows_cli_serial;
 const ATTACH_READY_TIMEOUT: Duration = Duration::from_secs(4);
 const ATTACH_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const WINDOWS_ATTACH_PROBE_ATTEMPTS: usize = 3;
+const WINDOWS_ATTACH_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 #[test]
 fn command_prompt_can_chain_choose_tree_through_windows_attach() -> Result<(), Box<dyn Error>> {
     let _serial_guard = windows_cli_serial::acquire("prompt-overlay-chain")?;
-    let label = unique_label("prompt-overlay-chain")?;
-    let _server = ServerGuard::new(label.clone());
+    run_windows_attach_probe_with_retries("prompt-overlay-chain", |label| {
+        command_prompt_can_chain_choose_tree_through_windows_attach_once(label)
+    })
+}
+
+fn command_prompt_can_chain_choose_tree_through_windows_attach_once(
+    label: &str,
+) -> Result<(), Box<dyn Error>> {
+    let _server = ServerGuard::new(label.to_owned());
 
     assert_success(
-        rmux_command(&label)
+        rmux_command(label)
             .args(["new-session", "-d", "-s", "alpha", "cmd.exe", "/D", "/K"])
             .stdin(Stdio::null())
             .output()?,
         "create alpha",
     )?;
     assert_success(
-        rmux_command(&label)
+        rmux_command(label)
             .args([
                 "bind-key",
                 "X",
@@ -47,7 +56,7 @@ fn command_prompt_can_chain_choose_tree_through_windows_attach() -> Result<(), B
         "bind prompt chain",
     )?;
 
-    let attach = AttachGuard::spawn(&label, "alpha")?;
+    let attach = AttachGuard::spawn(label, "alpha")?;
     let io = attach.child.master().try_clone_io()?;
     io.write_all(b"\x02X")?;
     wait_for_output_containing_all(&io, &["name:"], IO_TIMEOUT)?;
@@ -66,39 +75,46 @@ fn command_prompt_can_chain_choose_tree_through_windows_attach() -> Result<(), B
 #[test]
 fn ctrl_semicolon_prefix_dispatches_through_windows_attach() -> Result<(), Box<dyn Error>> {
     let _serial_guard = windows_cli_serial::acquire("ctrl-semicolon-prefix")?;
-    let label = unique_label("ctrl-semicolon-prefix")?;
-    let _server = ServerGuard::new(label.clone());
+    run_windows_attach_probe_with_retries("ctrl-semicolon-prefix", |label| {
+        ctrl_semicolon_prefix_dispatches_through_windows_attach_once(label)
+    })
+}
+
+fn ctrl_semicolon_prefix_dispatches_through_windows_attach_once(
+    label: &str,
+) -> Result<(), Box<dyn Error>> {
+    let _server = ServerGuard::new(label.to_owned());
 
     assert_success(
-        rmux_command(&label)
+        rmux_command(label)
             .args(["new-session", "-d", "-s", "alpha", "cmd.exe", "/D", "/K"])
             .stdin(Stdio::null())
             .output()?,
         "create alpha",
     )?;
     assert_success(
-        rmux_command(&label)
+        rmux_command(label)
             .args(["set-option", "-g", "prefix", r"C-\;"])
             .stdin(Stdio::null())
             .output()?,
         "set Ctrl+semicolon prefix",
     )?;
     assert_success(
-        rmux_command(&label)
+        rmux_command(label)
             .args(["bind-key", "X", "new-window", "-d", "-n", "ctrlsemi"])
             .stdin(Stdio::null())
             .output()?,
         "bind prefix X",
     )?;
 
-    let attach = AttachGuard::spawn(&label, "alpha")?;
+    let attach = AttachGuard::spawn(label, "alpha")?;
     let io = attach.child.master().try_clone_io()?;
     write_windows_console_key(
         attach.child.child().pid(),
         WindowsConsoleKeyEvent::new(0xba, 0x27, b';' as u16, LEFT_CTRL_PRESSED, 1),
     )?;
     io.write_all(b"X")?;
-    wait_for_window_name(&label, "ctrlsemi", IO_TIMEOUT)?;
+    wait_for_window_name(label, "ctrlsemi", IO_TIMEOUT)?;
 
     Ok(())
 }
@@ -162,6 +178,45 @@ impl Drop for ServerGuard {
     }
 }
 
+fn run_windows_attach_probe_with_retries<F>(
+    prefix: &str,
+    mut probe: F,
+) -> Result<(), Box<dyn Error>>
+where
+    F: FnMut(&str) -> Result<(), Box<dyn Error>>,
+{
+    for attempt in 1..=WINDOWS_ATTACH_PROBE_ATTEMPTS {
+        let label = unique_label(prefix)?;
+        match probe(&label) {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if attempt < WINDOWS_ATTACH_PROBE_ATTEMPTS
+                    && is_transient_windows_attach_error(error.as_ref()) =>
+            {
+                thread::sleep(WINDOWS_ATTACH_RETRY_DELAY);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    Err("Windows attach probe retries were exhausted".into())
+}
+
+fn is_transient_windows_attach_error(error: &(dyn Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(error) = current {
+        if let Some(io_error) = error.downcast_ref::<io::Error>() {
+            if io_error.kind() == io::ErrorKind::PermissionDenied
+                || io_error.raw_os_error() == Some(5)
+            {
+                return true;
+            }
+        }
+        current = error.source();
+    }
+    false
+}
+
 fn wait_for_output_containing_all(
     io: &rmux_pty::PtyIo,
     needles: &[&str],
@@ -199,7 +254,7 @@ fn wait_for_output_containing_all(
                     }
                 }
                 Err(error) => {
-                    let _ = tx.send(Err(error.to_string()));
+                    let _ = tx.send(Err(error));
                     return;
                 }
             }
@@ -218,7 +273,7 @@ fn wait_for_output_containing_all(
                     return Ok(last_output);
                 }
             }
-            Ok(Err(error)) => return Err(io::Error::other(error).into()),
+            Ok(Err(error)) => return Err(error.into()),
             Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() >= deadline => {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
