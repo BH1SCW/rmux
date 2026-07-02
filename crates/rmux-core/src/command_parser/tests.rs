@@ -305,6 +305,24 @@ fn serializes_dollar_arguments_for_lossless_reparse() {
 }
 
 #[test]
+fn to_tmux_string_round_trip_preserves_dollar_anchor_in_substitution() {
+    let commands = CommandParser::new()
+        .parse(r#"display-message -p '#{s/$/Z/:session_name}'"#)
+        .expect("command parses");
+    let serialized = commands.to_tmux_string();
+
+    assert!(
+        serialized.contains("#{s/$/Z/:session_name}"),
+        "dollar anchor should not be backslash-escaped in {serialized:?}"
+    );
+
+    let reparsed = CommandParser::new()
+        .parse(&serialized)
+        .expect("serialized command reparses");
+    assert_eq!(reparsed, commands);
+}
+
+#[test]
 fn records_command_start_lines_from_token_stream() {
     let commands = CommandParser::new()
         .parse("list-sessions\n\ndisplay-message ok")

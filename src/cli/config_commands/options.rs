@@ -194,16 +194,8 @@ fn resolve_set_option_scope(
         .split('[')
         .next()
         .is_some_and(|base| base.starts_with('@'));
-    let supports_scope = |scope: &OptionScopeSelector| {
-        rmux_core::validate_option_name_mutation(
-            request.option,
-            scope,
-            SetOptionMode::Replace,
-            None,
-            true,
-        )
-        .is_ok()
-    };
+    let supports_scope =
+        |scope: &OptionScopeSelector| option_name_supports_scope(request.option, scope);
 
     if request.global
         && !request.server
@@ -246,24 +238,12 @@ fn resolve_set_option_scope(
             ));
         };
         let scope = OptionScopeSelector::Pane(target);
-        if !is_user && !supports_scope(&scope) {
-            return Err(ExitFailure::new(
-                1,
-                "pane scope is not supported for this option",
-            ));
-        }
         return Ok(scope.into());
     }
 
     if request.window || force_window {
         if request.global {
             let scope = OptionScopeSelector::WindowGlobal;
-            if !is_user && !supports_scope(&scope) {
-                return Err(ExitFailure::new(
-                    1,
-                    "window scope is not supported for this option",
-                ));
-            }
             return Ok(scope.into());
         }
 
@@ -281,12 +261,6 @@ fn resolve_set_option_scope(
                 target.window_index(),
             )),
         };
-        if !is_user && !supports_scope(&scope) {
-            return Err(ExitFailure::new(
-                1,
-                "window scope is not supported for this option",
-            ));
-        }
         return Ok(scope.into());
     }
 
@@ -374,6 +348,12 @@ fn resolve_set_option_scope(
     }
 
     Ok(scope.into())
+}
+
+fn option_name_supports_scope(option: &str, scope: &OptionScopeSelector) -> bool {
+    rmux_core::resolve_option_name(option)
+        .map(|query| query.supports_scope(scope))
+        .unwrap_or(false)
 }
 
 fn target_type_for_scope(scope: &OptionScopeSelector) -> ResolveTargetType {

@@ -35,20 +35,38 @@ fn render_show_value(value: &str) -> String {
         return value.to_owned();
     }
 
-    let escaped = value
-        .chars()
-        .flat_map(|character| match character {
-            '"' | '$' | '\\' => ['\\', character].into_iter().collect::<Vec<_>>(),
-            other => [other].into_iter().collect::<Vec<_>>(),
-        })
-        .collect::<String>();
+    let mut escaped = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            '"' | '\\' => {
+                escaped.push('\\');
+                escaped.push(character);
+            }
+            '$' if chars
+                .peek()
+                .is_some_and(|next| dollar_starts_variable(*next)) =>
+            {
+                escaped.push_str(r"\$");
+            }
+            other => escaped.push(other),
+        }
+    }
     format!("\"{escaped}\"")
 }
 
 fn show_value_needs_quotes(value: &str) -> bool {
-    value
-        .chars()
-        .any(|character| character.is_whitespace() || matches!(character, '#' | '$' | '"' | '\\'))
+    value.chars().any(|character| {
+        character.is_whitespace()
+            || matches!(
+                character,
+                '"' | '#' | '\'' | ';' | '$' | '%' | '{' | '}' | '\\'
+            )
+    })
+}
+
+fn dollar_starts_variable(character: char) -> bool {
+    character == '{' || character == '_' || character.is_ascii_alphabetic()
 }
 
 pub(super) fn show_option_name(name: &str, index: Option<u32>) -> String {

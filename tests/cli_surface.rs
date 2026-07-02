@@ -2270,6 +2270,122 @@ fn set_option_append_without_server_matches_tmux_connect_surface() -> Result<(),
 }
 
 #[test]
+fn set_option_combined_scope_flags_use_last_scope_like_tmux() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("set-option-combined-scope-last-wins")?;
+    let _daemon = harness.start_hidden_daemon()?;
+
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
+
+    let window_wins = harness.run(&["set-option", "-sw", "-t", "alpha", "status", "off"])?;
+    assert_success(&window_wins);
+    let window_status = harness.run(&["show-options", "-wv", "-t", "alpha", "status"])?;
+    assert_eq!(stdout(&window_status), "off\n");
+
+    let server_wins = harness.run(&["set-option", "-ws", "message-limit", "44"])?;
+    assert_success(&server_wins);
+    let server_limit = harness.run(&["show-options", "-sv", "message-limit"])?;
+    assert_eq!(stdout(&server_limit), "44\n");
+
+    Ok(())
+}
+
+#[test]
+fn set_option_explicit_window_and_pane_scopes_accept_known_options() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("set-option-explicit-scope-known-options")?;
+    let _daemon = harness.start_hidden_daemon()?;
+
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
+
+    let window_status = harness.run(&["set-option", "-w", "-t", "alpha", "status", "off"])?;
+    assert_success(&window_status);
+    let shown_window_status = harness.run(&["show-options", "-wv", "-t", "alpha", "status"])?;
+    assert_eq!(stdout(&shown_window_status), "off\n");
+
+    let pane_limit =
+        harness.run(&["set-option", "-p", "-t", "alpha:0.0", "message-limit", "77"])?;
+    assert_success(&pane_limit);
+    let shown_pane_limit =
+        harness.run(&["show-options", "-pv", "-t", "alpha:0.0", "message-limit"])?;
+    assert_eq!(stdout(&shown_pane_limit), "77\n");
+
+    Ok(())
+}
+
+#[test]
+fn set_option_bare_choice_toggles_by_index_like_tmux() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("set-option-choice-index-toggle")?;
+    let _daemon = harness.start_hidden_daemon()?;
+
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
+
+    assert_success(&harness.run(&["set-option", "-w", "mode-keys"])?);
+    let mode_keys = harness.run(&["show-options", "-wqv", "mode-keys"])?;
+    assert_eq!(stdout(&mode_keys), "vi\n");
+
+    assert_success(&harness.run(&["set-option", "-g", "status-position"])?);
+    let status_position = harness.run(&["show-options", "-gqv", "status-position"])?;
+    assert_eq!(stdout(&status_position), "top\n");
+
+    assert_success(&harness.run(&["set-option", "-g", "set-clipboard", "external"])?);
+    assert_success(&harness.run(&["set-option", "-g", "set-clipboard"])?);
+    let clipboard_off = harness.run(&["show-options", "-gqv", "set-clipboard"])?;
+    assert_eq!(stdout(&clipboard_off), "off\n");
+
+    assert_success(&harness.run(&["set-option", "-g", "set-clipboard", "on"])?);
+    assert_success(&harness.run(&["set-option", "-g", "set-clipboard"])?);
+    let clipboard_on = harness.run(&["show-options", "-gqv", "set-clipboard"])?;
+    assert_eq!(stdout(&clipboard_on), "on\n");
+
+    Ok(())
+}
+
+#[test]
+fn show_options_quotes_tmux37_special_values_and_sorts_user_options_first(
+) -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("show-options-tmux37-quoting")?;
+    let _daemon = harness.start_hidden_daemon()?;
+
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
+    for (name, value) in [
+        ("@z", "1"),
+        ("@a", "2"),
+        ("@semi", "a;b"),
+        ("@brace", "a}b"),
+        ("@percent", "a%b"),
+        ("@quote", "a'b"),
+        ("@digit", "x$1y"),
+        ("@bracevar", "x${z}"),
+    ] {
+        assert_success(&harness.run(&["set-option", "-g", name, value])?);
+    }
+
+    let all = harness.run(&["show-options", "-g"])?;
+    let all_stdout = stdout(&all);
+    let mut lines = all_stdout.lines();
+    assert_eq!(lines.next(), Some("@a 2"));
+    assert_eq!(lines.next(), Some("@brace \"a}b\""));
+    assert_eq!(lines.next(), Some("@bracevar \"x\\${z}\""));
+
+    for (name, expected) in [
+        ("@semi", "@semi \"a;b\"\n"),
+        ("@percent", "@percent \"a%b\"\n"),
+        ("@quote", "@quote \"a'b\"\n"),
+        ("@digit", "@digit \"x$1y\"\n"),
+    ] {
+        let shown = harness.run(&["show-options", "-g", name])?;
+        assert_eq!(stdout(&shown), expected);
+    }
+
+    let word_separators = harness.run(&["show-options", "-g", "word-separators"])?;
+    assert_eq!(
+        stdout(&word_separators),
+        "word-separators \"!\\\"#$%&'()*+,-./:;<=>?@[\\\\]^`{|}~\"\n"
+    );
+
+    Ok(())
+}
+
+#[test]
 fn set_option_scalar_mutations_keep_product_semantics() -> Result<(), Box<dyn Error>> {
     let harness = CliHarness::new("set-option-scalar-state")?;
     let _daemon = harness.start_hidden_daemon()?;
@@ -2284,23 +2400,20 @@ fn set_option_scalar_mutations_keep_product_semantics() -> Result<(), Box<dyn Er
 
     assert_success(&harness.run(&["set-option", "-g", "history-limit", "100"])?);
     let append_scalar = harness.run(&["set-option", "-ga", "history-limit", "5"])?;
-    assert_eq!(append_scalar.status.code(), Some(1));
+    assert_success(&append_scalar);
     assert!(stdout(&append_scalar).is_empty());
-    assert_eq!(
-        stderr(&append_scalar),
-        "invalid set-option request: history-limit is not an array option\n"
-    );
+    assert!(stderr(&append_scalar).is_empty());
     let history_limit = harness.run(&["show-options", "-gqv", "history-limit"])?;
     assert_eq!(history_limit.status.code(), Some(0));
-    assert_eq!(stdout(&history_limit), "100\n");
+    assert_eq!(stdout(&history_limit), "5\n");
 
     let consultative_scope = harness.run(&["set-option", "-w", "-g", "exit-empty", "off"])?;
-    assert_eq!(consultative_scope.status.code(), Some(1));
+    assert_success(&consultative_scope);
     assert!(stdout(&consultative_scope).is_empty());
-    assert_eq!(
-        stderr(&consultative_scope),
-        "window scope is not supported for this option\n"
-    );
+    assert!(stderr(&consultative_scope).is_empty());
+    let exit_empty_window = harness.run(&["show-options", "-gwv", "exit-empty"])?;
+    assert_eq!(exit_empty_window.status.code(), Some(0));
+    assert_eq!(stdout(&exit_empty_window), "off\n");
     let exit_empty = harness.run(&["show-options", "-gqv", "exit-empty"])?;
     assert_eq!(exit_empty.status.code(), Some(0));
     assert_eq!(stdout(&exit_empty), "on\n");

@@ -209,7 +209,8 @@ fn resolve_list_panes_target(
                 Some(window_target.window_index()),
             ));
         }
-        Some(rmux_proto::Target::Pane(pane_target)) => {
+        Some(rmux_proto::Target::Pane(_)) => {
+            let pane_target = resolve_pane_target_spec(connection, &target)?;
             return Ok((
                 pane_target.session_name().clone(),
                 Some(pane_target.window_index()),
@@ -218,7 +219,7 @@ fn resolve_list_panes_target(
         _ => {}
     }
 
-    match resolve_target_spec(connection, &target, ResolveTargetType::Window, false, false)? {
+    match resolve_target_spec(connection, &target, ResolveTargetType::Pane, false, false)? {
         rmux_proto::Target::Window(window_target) => Ok((
             window_target.session_name().clone(),
             Some(window_target.window_index()),

@@ -163,6 +163,83 @@ fn show_options_quotes_whitespace_and_renders_array_indexes() {
 }
 
 #[test]
+fn show_options_matches_tmux37_quote_and_dollar_rules() {
+    let mut store = OptionStore::new();
+
+    for (name, value, expected) in [
+        ("@semi", "a;b", "@semi \"a;b\""),
+        ("@brace", "a}b", "@brace \"a}b\""),
+        ("@percent", "a%b", "@percent \"a%b\""),
+        ("@quote", "a'b", "@quote \"a'b\""),
+        ("@digit", "x$1y", "@digit \"x$1y\""),
+        ("@space", "x$ y", "@space \"x$ y\""),
+        ("@final", "x$", "@final \"x$\""),
+        ("@bracevar", "x${z}", "@bracevar \"x\\${z}\""),
+        ("@namevar", "x$_y", "@namevar \"x\\$_y\""),
+    ] {
+        store
+            .set_by_name(
+                OptionScopeSelector::SessionGlobal,
+                name,
+                Some(value.to_owned()),
+                rmux_proto::SetOptionMode::Replace,
+                false,
+                false,
+                false,
+            )
+            .expect("user option set succeeds");
+        let lines = store
+            .show_options_lines_filtered(&OptionScopeSelector::SessionGlobal, Some(name), false)
+            .expect("user option show succeeds");
+        assert_eq!(lines, vec![expected.to_owned()], "{name}");
+    }
+
+    let word_separators = store
+        .show_options_lines_filtered(
+            &OptionScopeSelector::SessionGlobal,
+            Some("word-separators"),
+            false,
+        )
+        .expect("word-separators show succeeds");
+    assert_eq!(
+        word_separators,
+        vec!["word-separators \"!\\\"#$%&'()*+,-./:;<=>?@[\\\\]^`{|}~\"".to_owned()]
+    );
+}
+
+#[test]
+fn show_options_lists_user_options_before_builtin_options_like_tmux() {
+    let mut store = OptionStore::new();
+
+    for (name, value) in [("@z", "1"), ("@a", "2")] {
+        store
+            .set_by_name(
+                OptionScopeSelector::SessionGlobal,
+                name,
+                Some(value.to_owned()),
+                rmux_proto::SetOptionMode::Replace,
+                false,
+                false,
+                false,
+            )
+            .expect("user option set succeeds");
+    }
+
+    let lines = store
+        .show_options_lines(&OptionScopeSelector::SessionGlobal, false)
+        .expect("show-options succeeds");
+    assert_eq!(lines[0], "@a 2");
+    assert_eq!(lines[1], "@z 1");
+    assert!(
+        lines
+            .iter()
+            .position(|line| line.starts_with("activity-action "))
+            .is_some_and(|index| index > 1),
+        "built-in options should follow user options: {lines:?}"
+    );
+}
+
+#[test]
 fn numeric_and_flag_values_are_canonicalized_before_storage() {
     let mut store = OptionStore::new();
     let alpha = session_name("alpha");
@@ -222,10 +299,10 @@ fn input_buffer_size_can_be_lowered_below_default() {
 }
 
 #[test]
-fn bare_non_flag_choice_options_are_rejected() {
+fn bare_choice_options_toggle_by_choice_index_like_tmux() {
     let mut store = OptionStore::new();
 
-    let error = store
+    store
         .set_by_name(
             OptionScopeSelector::WindowGlobal,
             "mode-keys",
@@ -235,12 +312,127 @@ fn bare_non_flag_choice_options_are_rejected() {
             false,
             false,
         )
-        .expect_err("bare mode-keys must not toggle between emacs and vi");
+        .expect("bare mode-keys toggles index 0 to index 1");
+    assert_eq!(store.global_value(OptionName::ModeKeys), Some("vi"));
 
-    assert!(
-        error.to_string().contains("empty value"),
-        "unexpected error: {error}"
+    store
+        .set_by_name(
+            OptionScopeSelector::SessionGlobal,
+            "status-position",
+            None,
+            SetOptionMode::Replace,
+            false,
+            false,
+            false,
+        )
+        .expect("bare status-position toggles index 1 to index 0");
+    assert_eq!(store.global_value(OptionName::StatusPosition), Some("top"));
+
+    store
+        .set_by_name(
+            OptionScopeSelector::ServerGlobal,
+            "set-clipboard",
+            Some("external".to_owned()),
+            SetOptionMode::Replace,
+            false,
+            false,
+            false,
+        )
+        .expect("set-clipboard external set succeeds");
+    store
+        .set_by_name(
+            OptionScopeSelector::ServerGlobal,
+            "set-clipboard",
+            None,
+            SetOptionMode::Replace,
+            false,
+            false,
+            false,
+        )
+        .expect("bare set-clipboard toggles index 1 to index 0");
+    assert_eq!(store.global_value(OptionName::SetClipboard), Some("off"));
+
+    store
+        .set_by_name(
+            OptionScopeSelector::ServerGlobal,
+            "set-clipboard",
+            Some("on".to_owned()),
+            SetOptionMode::Replace,
+            false,
+            false,
+            false,
+        )
+        .expect("set-clipboard on set succeeds");
+    store
+        .set_by_name(
+            OptionScopeSelector::ServerGlobal,
+            "set-clipboard",
+            None,
+            SetOptionMode::Replace,
+            false,
+            false,
+            false,
+        )
+        .expect("bare set-clipboard leaves index >=2 unchanged");
+    assert_eq!(store.global_value(OptionName::SetClipboard), Some("on"));
+}
+
+#[test]
+fn explicit_window_and_pane_scopes_store_known_options_even_when_registry_scope_differs() {
+    let mut store = OptionStore::new();
+    let alpha = session_name("alpha");
+    let window = WindowTarget::with_window(alpha.clone(), 0);
+    let pane = PaneTarget::with_window(alpha.clone(), 0, 0);
+
+    store
+        .set_by_name(
+            OptionScopeSelector::Window(window.clone()),
+            "status",
+            Some("off".to_owned()),
+            SetOptionMode::Replace,
+            false,
+            false,
+            false,
+        )
+        .expect("session-scoped option can be stored at explicit window scope");
+    store
+        .set_by_name(
+            OptionScopeSelector::Pane(pane.clone()),
+            "message-limit",
+            Some("77".to_owned()),
+            SetOptionMode::Replace,
+            false,
+            false,
+            false,
+        )
+        .expect("server-scoped option can be stored at explicit pane scope");
+
+    assert_eq!(store.window_value(&window, OptionName::Status), Some("off"));
+    assert_eq!(
+        store.pane_value(&pane, OptionName::MessageLimit),
+        Some("77")
     );
+    assert_eq!(
+        store.resolve_for_window(&alpha, 0, OptionName::Status),
+        Some("off")
+    );
+    assert_eq!(
+        store.resolve_for_pane(&alpha, 0, 0, OptionName::MessageLimit),
+        Some("77")
+    );
+
+    let shown_window = store
+        .show_options_lines_filtered(&OptionScopeSelector::Window(window), Some("status"), true)
+        .expect("window-scoped status show succeeds");
+    assert_eq!(shown_window, vec!["off".to_owned()]);
+    let shown_pane = store
+        .show_options_lines_filtered(
+            &OptionScopeSelector::Pane(pane),
+            Some("message-limit"),
+            true,
+        )
+        .expect("pane-scoped message-limit show succeeds");
+    assert_eq!(shown_pane, vec!["77".to_owned()]);
 }
 
 #[test]

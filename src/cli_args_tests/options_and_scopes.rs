@@ -118,6 +118,27 @@ fn set_option_accepts_window_scope_and_optional_value() {
 }
 
 #[test]
+fn set_option_combined_scope_flags_keep_last_scope() {
+    for (flags, server, window, pane) in [
+        ("-sw", false, true, false),
+        ("-ws", true, false, false),
+        ("-sp", false, false, true),
+        ("-ps", true, false, false),
+    ] {
+        let cli = parse_args(&["set-option", flags, "status", "off"]).unwrap();
+
+        match cli.command.expect("parsed command") {
+            super::super::Command::SetOption(args) => {
+                assert_eq!(args.server, server, "{flags}");
+                assert_eq!(args.window, window, "{flags}");
+                assert_eq!(args.pane, pane, "{flags}");
+            }
+            _ => panic!("expected SetOption command"),
+        }
+    }
+}
+
+#[test]
 fn set_option_rejects_dash_dash_before_value() {
     let error = parse_args(&["set-option", "-g", "status-left", "--", "-abc"]).unwrap_err();
     assert!(

@@ -62,15 +62,15 @@ pub(super) fn parse_set_option_invocation(
             }
             "-s" => {
                 let _ = args.optional();
-                flags.server = true;
+                flags.select_server();
             }
             "-w" if !force_window => {
                 let _ = args.optional();
-                flags.window = true;
+                flags.select_window();
             }
             "-p" if !force_window => {
                 let _ = args.optional();
-                flags.pane = true;
+                flags.select_pane();
             }
             "-q" => {
                 let _ = args.optional();
@@ -99,7 +99,7 @@ pub(super) fn parse_set_option_invocation(
                 let _ = args.optional();
                 flags.unset_pane_overrides = true;
                 flags.unset = true;
-                flags.window = true;
+                flags.select_window();
             }
             "-t" => {
                 let _ = args.optional();
@@ -236,9 +236,9 @@ impl SetOptionFlags {
         for flag in token[1..].chars() {
             match flag {
                 'g' => self.global = true,
-                's' => self.server = true,
-                'w' => self.window = true,
-                'p' => self.pane = true,
+                's' => self.select_server(),
+                'w' => self.select_window(),
+                'p' => self.select_pane(),
                 'q' => self.quiet = true,
                 'a' => self.append = true,
                 'F' => self.format = true,
@@ -247,12 +247,30 @@ impl SetOptionFlags {
                 'U' => {
                     self.unset_pane_overrides = true;
                     self.unset = true;
-                    self.window = true;
+                    self.select_window();
                 }
                 _ => return Err(unsupported_flag(command_name, &format!("-{flag}"))),
             }
         }
         Ok(())
+    }
+
+    fn select_server(&mut self) {
+        self.server = true;
+        self.window = false;
+        self.pane = false;
+    }
+
+    fn select_window(&mut self) {
+        self.server = false;
+        self.window = true;
+        self.pane = false;
+    }
+
+    fn select_pane(&mut self) {
+        self.server = false;
+        self.window = false;
+        self.pane = true;
     }
 }
 
@@ -555,10 +573,7 @@ fn resolve_set_option_scope(
         .split('[')
         .next()
         .is_some_and(|base| base.starts_with('@'));
-    let supports_scope = |scope: &OptionScopeSelector| {
-        rmux_core::validate_option_name_mutation(option, scope, SetOptionMode::Replace, None, true)
-            .is_ok()
-    };
+    let supports_scope = |scope: &OptionScopeSelector| option_name_supports_scope(option, scope);
 
     if server {
         let scope = OptionScopeSelector::ServerGlobal;
@@ -575,22 +590,12 @@ fn resolve_set_option_scope(
             ));
         };
         let scope = OptionScopeSelector::Pane(target);
-        if !is_user && !supports_scope(&scope) {
-            return Err(RmuxError::Server(
-                "pane scope is not supported for this option".to_owned(),
-            ));
-        }
         return Ok(scope.into());
     }
 
     if window {
         if global {
             let scope = OptionScopeSelector::WindowGlobal;
-            if !is_user && !supports_scope(&scope) {
-                return Err(RmuxError::Server(
-                    "window scope is not supported for this option".to_owned(),
-                ));
-            }
             return Ok(scope.into());
         }
 
@@ -609,11 +614,6 @@ fn resolve_set_option_scope(
                 target.window_index(),
             )),
         };
-        if !is_user && !supports_scope(&scope) {
-            return Err(RmuxError::Server(
-                "window scope is not supported for this option".to_owned(),
-            ));
-        }
         return Ok(scope.into());
     }
 
@@ -679,6 +679,12 @@ fn resolve_set_option_scope(
     }
 
     Ok(scope.into())
+}
+
+fn option_name_supports_scope(option: &str, scope: &OptionScopeSelector) -> bool {
+    rmux_core::resolve_option_name(option)
+        .map(|query| query.supports_scope(scope))
+        .unwrap_or(false)
 }
 
 enum ResolvedSetOptionScope {

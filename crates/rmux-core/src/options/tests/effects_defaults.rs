@@ -113,23 +113,22 @@ fn default_size_rejects_empty_width_or_height() {
 }
 
 #[test]
-fn append_on_choice_type_is_rejected() {
+fn append_on_choice_type_behaves_like_replace() {
     let mut store = OptionStore::new();
 
-    let error = store
+    store
         .set(
             ScopeSelector::Global,
             OptionName::StatusJustify,
             "centre".to_owned(),
             SetOptionMode::Append,
         )
-        .expect_err("choice append is not a real append");
+        .expect("choice append behaves like set");
 
     assert_eq!(
-        error,
-        RmuxError::InvalidSetOption("status-justify is not an array option".to_owned())
+        store.global_value(OptionName::StatusJustify),
+        Some("centre")
     );
-    assert_eq!(store.global_value(OptionName::StatusJustify), None);
 }
 
 #[test]
@@ -174,23 +173,19 @@ fn invalid_flag_value_uses_tmux_error_text() {
 }
 
 #[test]
-fn append_on_number_type_is_rejected() {
+fn append_on_number_type_behaves_like_replace() {
     let mut store = OptionStore::new();
 
-    let error = store
+    store
         .set(
             ScopeSelector::Global,
             OptionName::HistoryLimit,
             "100".to_owned(),
             SetOptionMode::Append,
         )
-        .expect_err("number append is not a real append");
+        .expect("number append behaves like set");
 
-    assert_eq!(
-        error,
-        RmuxError::InvalidSetOption("history-limit is not an array option".to_owned())
-    );
-    assert_eq!(store.global_value(OptionName::HistoryLimit), None);
+    assert_eq!(store.global_value(OptionName::HistoryLimit), Some("100"));
 }
 
 #[test]
@@ -222,6 +217,35 @@ fn invalid_number_values_use_tmux_error_text() {
         invalid,
         RmuxError::InvalidSetOption("value is invalid: abc".to_owned())
     );
+
+    for option in [
+        OptionName::BaseIndex,
+        OptionName::StatusInterval,
+        OptionName::RepeatTime,
+        OptionName::MessageLimit,
+    ] {
+        let too_large = store
+            .set(
+                ScopeSelector::Global,
+                option,
+                "2147483648".to_owned(),
+                SetOptionMode::Replace,
+            )
+            .expect_err("numbers above INT_MAX must fail");
+        assert_eq!(
+            too_large,
+            RmuxError::InvalidSetOption("value is too large: 2147483648".to_owned())
+        );
+
+        store
+            .set(
+                ScopeSelector::Global,
+                option,
+                "2147483647".to_owned(),
+                SetOptionMode::Replace,
+            )
+            .expect("INT_MAX itself is accepted");
+    }
 }
 
 #[test]

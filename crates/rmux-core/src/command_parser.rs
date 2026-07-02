@@ -803,9 +803,15 @@ fn argument_needs_quotes(ch: char) -> bool {
 
 fn escape_double_quoted_argument(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
-    for ch in value.chars() {
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
         match ch {
-            '$' => escaped.push_str(r"\$"),
+            '$' if chars
+                .peek()
+                .is_some_and(|next| dollar_starts_variable(*next)) =>
+            {
+                escaped.push_str(r"\$")
+            }
             '\\' | '"' => {
                 escaped.push('\\');
                 escaped.push(ch);
@@ -814,6 +820,10 @@ fn escape_double_quoted_argument(value: &str) -> String {
         }
     }
     escaped
+}
+
+fn dollar_starts_variable(ch: char) -> bool {
+    ch == '{' || ch == '_' || ch.is_ascii_alphabetic()
 }
 
 #[cfg(test)]
