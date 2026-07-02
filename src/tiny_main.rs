@@ -44,7 +44,7 @@ use crate::tmux_error_surface::{source_file_error_uses_stdout, tmux_cli_error_me
 #[cfg(not(windows))]
 use helper::daemon_helper_path;
 use helper::exec_full_helper;
-use output::{client_error, write_response_output_or_error, write_stdout};
+use output::{client_error, write_response_output_or_error, write_stderr, write_stdout};
 use parse::{
     parse_attach_session, parse_capture_pane, parse_display_message, parse_has_session,
     parse_join_pane, parse_kill_pane, parse_kill_session, parse_list_panes, parse_list_windows,
@@ -1334,6 +1334,9 @@ fn write_source_file_response(response: Response) -> Result<i32, String> {
 fn write_source_file_success_response(response: SourceFileResponse) -> Result<i32, String> {
     if let Some(output) = response.command_output() {
         write_stdout(output.stdout()).map_err(|error| error.to_string())?;
+    }
+    if !response.stderr().is_empty() {
+        write_stderr(response.stderr()).map_err(|error| error.to_string())?;
     }
     Ok(response.exit_status().unwrap_or(0))
 }

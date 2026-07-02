@@ -1,4 +1,4 @@
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 
 use rmux_client::connect;
@@ -807,6 +807,13 @@ fn run_source_file(
     if let Response::SourceFile(response) = &response {
         if let Some(output) = response.command_output() {
             write_command_output(output)?;
+        }
+        if !response.stderr().is_empty() {
+            std::io::stderr()
+                .write_all(response.stderr())
+                .map_err(|error| {
+                    ExitFailure::new(1, format!("failed to write source-file stderr: {error}"))
+                })?;
         }
         return Ok(response.exit_status().unwrap_or(0));
     }

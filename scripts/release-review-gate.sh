@@ -124,7 +124,7 @@ run_step "target/format acceptance matrix filter selects tests" \
 run_step "target/format acceptance matrix" \
   cargo test --locked --test acceptance_target_format_matrix -- --test-threads=1
 run_step "config corpus smoke filter selects tests" \
-  scripts/assert-cargo-filter-nonempty.sh 1 -- test --locked --test config_corpus_script
+  scripts/assert-cargo-filter-nonempty.sh 2 -- test --locked --test config_corpus_script
 run_step "config corpus parse-only smoke" \
   cargo test --locked --test config_corpus_script -- --test-threads=1
 run_step "source-file tmux oracle filter selects tests" \

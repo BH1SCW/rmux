@@ -282,6 +282,9 @@ impl<'a> Lexer<'a> {
                 Ok(LexToken::Elif)
             }
             "%endif" => Ok(LexToken::Endif),
+            _ if self.hash_format_mode == HashFormatMode::CommentOutsideCondition => {
+                Err(CommandParseError::structural(self.line, "syntax error"))
+            }
             _ => Ok(LexToken::Token(word)),
         }
     }

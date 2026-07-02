@@ -323,6 +323,23 @@ fn to_tmux_string_round_trip_preserves_dollar_anchor_in_substitution() {
 }
 
 #[test]
+fn to_tmux_string_escapes_control_whitespace_like_tmux_verbose_output() {
+    let commands = CommandParser::new()
+        .parse("display-message \"a b\\nc\" \"tab\\there\" \"car\\rret\"")
+        .expect("command parses");
+
+    assert_eq!(
+        commands.to_tmux_string(),
+        r#"display-message "a b\nc" tab\there car\rret"#
+    );
+
+    let reparsed = CommandParser::new()
+        .parse(&commands.to_tmux_string())
+        .expect("serialized command reparses");
+    assert_eq!(reparsed, commands);
+}
+
+#[test]
 fn records_command_start_lines_from_token_stream() {
     let commands = CommandParser::new()
         .parse("list-sessions\n\ndisplay-message ok")
@@ -330,6 +347,42 @@ fn records_command_start_lines_from_token_stream() {
 
     assert_eq!(commands.commands()[0].line(), 1);
     assert_eq!(commands.commands()[1].line(), 3);
+}
+
+#[test]
+fn source_file_records_command_end_lines_for_multiline_tokens() {
+    let commands = CommandParser::new()
+        .parse_source_file("display-message \"a\nb\"\nset -g @after yes\n")
+        .unwrap();
+
+    assert_eq!(commands.commands()[0].start_line(), 1);
+    assert_eq!(commands.commands()[0].line(), 2);
+    assert_eq!(commands.commands()[1].start_line(), 3);
+    assert_eq!(commands.commands()[1].line(), 3);
+}
+
+#[test]
+fn source_file_lookup_errors_report_multiline_command_end_line() {
+    let error = CommandParser::new()
+        .parse_source_file("definitely-not-a-command \"a\nb\"\n")
+        .unwrap_err();
+
+    assert_eq!(error.line(), 2);
+    assert_eq!(error.kind(), CommandParseErrorKind::Lookup);
+    assert!(error
+        .to_string()
+        .starts_with("unknown command: definitely-not-a-command"));
+}
+
+#[test]
+fn source_file_rejects_unquoted_unknown_percent_directives_as_syntax_errors() {
+    let error = CommandParser::new()
+        .parse_source_file("%word\n")
+        .unwrap_err();
+
+    assert_eq!(error.line(), 1);
+    assert_eq!(error.kind(), CommandParseErrorKind::Structural);
+    assert_eq!(error.to_string(), "syntax error");
 }
 
 #[test]

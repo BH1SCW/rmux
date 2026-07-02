@@ -168,6 +168,7 @@ pub enum CommandGrouping {
 pub struct ParsedCommand {
     name: String,
     arguments: Vec<CommandArgument>,
+    start_line: usize,
     line: usize,
 }
 
@@ -194,17 +195,39 @@ impl ParsedCommand {
         Self {
             name,
             arguments,
+            start_line: line,
+            line,
+        }
+    }
+
+    fn with_lines(
+        name: String,
+        arguments: Vec<CommandArgument>,
+        start_line: usize,
+        line: usize,
+    ) -> Self {
+        Self {
+            name,
+            arguments,
+            start_line,
             line,
         }
     }
 
     fn add_line_offset(&mut self, offset: usize) {
+        self.start_line = self.start_line.saturating_add(offset);
         self.line = self.line.saturating_add(offset);
         for argument in &mut self.arguments {
             if let CommandArgument::Commands(commands) = argument {
                 commands.add_line_offset(offset);
             }
         }
+    }
+
+    /// Returns the first one-based input line occupied by this command.
+    #[must_use]
+    pub fn start_line(&self) -> usize {
+        self.start_line
     }
 
     /// Converts this command back to a tmux-style command string.
@@ -448,8 +471,10 @@ impl CommandParser {
         &self,
         input: &str,
     ) -> Result<ParsedCommands, CommandParseError> {
-        let mut parser =
-            GrammarParser::new(Lexer::new_source_file(input, self), CommandGrouping::ByLine);
+        let mut parser = GrammarParser::new_source_file(
+            Lexer::new_source_file(input, self),
+            CommandGrouping::ByLine,
+        );
         let commands = parser.parse_all()?;
         ensure_parsed_command_lengths(&commands, self.max_command_bytes)?;
         Ok(commands)
@@ -534,7 +559,8 @@ impl CommandParser {
         no_alias: bool,
         grouping: CommandGrouping,
     ) -> Result<ParsedCommands, CommandParseError> {
-        let mut parser = GrammarParser::new(Lexer::new_source_file(input, self), grouping);
+        let mut parser =
+            GrammarParser::new_source_file(Lexer::new_source_file(input, self), grouping);
         let commands = parser.parse_all()?;
         ensure_parsed_command_lengths(&commands, self.max_command_bytes)?;
         self.expand_and_lookup(commands, no_alias)
@@ -566,6 +592,7 @@ impl CommandParser {
                         .map_err(|error| error.with_line(command.line))?;
                     for replacement_command in &mut replacement.commands {
                         replacement_command.line = command.line;
+                        replacement_command.start_line = command.start_line;
                     }
                     if let Some(last) = replacement.commands.last_mut() {
                         last.arguments.append(&mut command.arguments);
@@ -787,7 +814,7 @@ fn escape_argument(value: &str) -> String {
         return "''".to_owned();
     }
     if !value.chars().any(argument_needs_quotes) {
-        return value.replace('\\', r"\\");
+        return escape_unquoted_argument(value);
     }
 
     if value.contains('"') && !value.contains('\'') && !value.contains('$') {
@@ -798,7 +825,22 @@ fn escape_argument(value: &str) -> String {
 }
 
 fn argument_needs_quotes(ch: char) -> bool {
-    ch.is_whitespace() || matches!(ch, ';' | '{' | '}' | '\'' | '"' | '#' | '$')
+    matches!(ch, ' ' | ';' | '{' | '}' | '\'' | '"' | '#' | '$')
+        || (ch.is_whitespace() && !matches!(ch, '\n' | '\r' | '\t'))
+}
+
+fn escape_unquoted_argument(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\n' => escaped.push_str(r"\n"),
+            '\r' => escaped.push_str(r"\r"),
+            '\t' => escaped.push_str(r"\t"),
+            '\\' => escaped.push_str(r"\\"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
 }
 
 fn escape_double_quoted_argument(value: &str) -> String {
@@ -806,6 +848,9 @@ fn escape_double_quoted_argument(value: &str) -> String {
     let mut chars = value.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
+            '\n' => escaped.push_str(r"\n"),
+            '\r' => escaped.push_str(r"\r"),
+            '\t' => escaped.push_str(r"\t"),
             '$' if chars
                 .peek()
                 .is_some_and(|next| dollar_starts_variable(*next)) =>

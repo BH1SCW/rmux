@@ -499,19 +499,21 @@ fn source_file_parse_errors_report_input_line_number() -> Result<(), Box<dyn Err
         format!("{}:2: unknown command: bogus-command\n", config.display())
     );
     assert!(stderr(&output).is_empty());
-    let before = harness.run(&["show-options", "-gqv", "@before"])?;
-    assert_eq!(before.status.code(), Some(0));
-    assert_eq!(stdout(&before), "ok\n");
-    assert!(stderr(&before).is_empty());
-    let after = harness.run(&["show-options", "-gqv", "@after"])?;
-    assert_eq!(after.status.code(), Some(0));
-    assert_eq!(stdout(&after), "ok\n");
-    assert!(stderr(&after).is_empty());
+    for option in ["@before", "@after"] {
+        let output = harness.run(&["show-options", "-gqv", option])?;
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "show-options -q should stay quiet for {option}"
+        );
+        assert!(stdout(&output).is_empty(), "{option} should not be set");
+        assert!(stderr(&output).is_empty());
+    }
     Ok(())
 }
 
 #[test]
-fn source_file_config_errors_force_exit_one_even_after_command_status() -> Result<(), Box<dyn Error>>
+fn source_file_config_parse_errors_prevent_neighbor_command_execution() -> Result<(), Box<dyn Error>>
 {
     let harness = CliHarness::new("source-file-error-status")?;
     let _daemon = harness.start_hidden_daemon()?;
@@ -524,15 +526,12 @@ fn source_file_config_errors_force_exit_one_even_after_command_status() -> Resul
     let output = harness.run(&["source-file", config.to_str().expect("utf-8 config path")])?;
 
     assert_eq!(output.status.code(), Some(1));
-    assert!(
-        stdout(&output).contains("after\n"),
-        "source-file should preserve successful stdout, got {:?}",
-        stdout(&output)
-    );
-    assert!(
-        stdout(&output).contains("unknown command: definitely-not-a-command"),
-        "source-file should append config error output, got {:?}",
-        stdout(&output)
+    assert_eq!(
+        stdout(&output),
+        format!(
+            "{}:2: unknown command: definitely-not-a-command\n",
+            config.display()
+        )
     );
     assert!(stderr(&output).is_empty());
     Ok(())
@@ -718,7 +717,7 @@ fn startup_config_parse_errors_skip_bad_file_without_aborting_startup() -> Resul
 
     let option = harness.run(&["show-options", "-gqv", "@after-startup"])?;
     assert_eq!(option.status.code(), Some(0));
-    assert_eq!(stdout(&option), "yes\n");
+    assert!(stdout(&option).is_empty());
     assert!(stderr(&option).is_empty());
     Ok(())
 }
@@ -1246,7 +1245,7 @@ fn source_file_missing_path_reports_plain_no_such_file_surface() -> Result<(), B
     assert!(stdout(&output).is_empty());
     assert_eq!(
         stderr(&output),
-        format!("{}: No such file or directory\n", missing.display())
+        format!("No such file or directory: {}\n", missing.display())
     );
     Ok(())
 }
@@ -1265,7 +1264,7 @@ fn source_file_directory_is_rejected() -> Result<(), Box<dyn Error>> {
     assert!(stdout(&output).is_empty());
     assert_eq!(
         stderr(&output),
-        format!("{}: Is a directory\n", harness.tmpdir().display())
+        format!("Input/output error: {}\n", harness.tmpdir().display())
     );
     Ok(())
 }

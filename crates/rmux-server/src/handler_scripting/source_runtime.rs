@@ -29,7 +29,7 @@ use super::parser_context::command_parser_from_state;
 use super::queue::{QueueCommandAction, QueueExecutionContext, QueueInvocation, QueueMode};
 use super::request_parse::parse_queue_invocation;
 use super::source_files::{
-    default_config_paths, default_tmux_fallback_paths, source_inputs_for_path,
+    default_config_paths, default_tmux_fallback_paths, source_inputs_for_path_with_diagnostics,
     source_parse_error_with_line_offset, LoadedSourceFile, ParsedSourceFileCommand, SourceInput,
     SourceSyntax, SourcedParsedCommands,
 };
@@ -40,8 +40,8 @@ use super::tmux_compat::tmux_compat_input;
 use crate::format_runtime::render_runtime_template;
 use crate::{ConfigFileSelection, ConfigLoadOptions};
 
-const SOURCE_PARSE_RECOVERY_ERROR_LIMIT: usize = 256;
 const STARTUP_CONFIG_ERROR_LIMIT: usize = 256;
+const IMPORT_COMPAT_PARSE_RECOVERY_ERROR_LIMIT: usize = 256;
 const CONFIG_MESSAGE_MAX_BYTES: usize = 512;
 #[cfg(not(test))]
 const STARTUP_READINESS_BUDGET: Duration = Duration::from_secs(2);
@@ -189,6 +189,13 @@ impl RequestHandler {
         };
         let strict_errors = command.syntax == SourceSyntax::Rmux;
         let mut errors = Vec::new();
+        let mut stderr = Vec::new();
+        if let Some(error) = loaded.take_read_error() {
+            append_error_output(&mut stderr, &error);
+            if invoked_from_sourced_shell {
+                self.log_source_file_error_messages(&error, true).await;
+            }
+        }
         let load_error = loaded.take_error();
 
         let context = QueueExecutionContext::new(command.caller_cwd.clone());
@@ -237,24 +244,18 @@ impl RequestHandler {
             self.log_source_file_error_messages(&error, invoked_from_sourced_shell)
                 .await;
             if strict_errors {
-                if !stdout.is_empty() {
+                if !stdout.is_empty() || !stderr.is_empty() {
                     append_error_output(&mut stdout, &error);
-                    return Response::SourceFile(
-                        SourceFileResponse::from_output(CommandOutput::from_stdout(stdout))
-                            .with_exit_status(Some(1)),
-                    );
+                    return Response::SourceFile(source_file_response(stdout, stderr, Some(1)));
                 }
                 return Response::Error(ErrorResponse { error });
             }
             append_error_output(&mut stdout, &error);
         }
 
-        let response = if stdout.is_empty() {
-            SourceFileResponse::no_output()
-        } else {
-            SourceFileResponse::from_output(CommandOutput::from_stdout(stdout))
-        };
-        Response::SourceFile(response.with_exit_status(nonzero_exit_status(exit_status)))
+        let exit_status =
+            nonzero_exit_status(exit_status).or_else(|| (!stderr.is_empty()).then_some(1));
+        Response::SourceFile(source_file_response(stdout, stderr, exit_status))
     }
 
     pub(super) async fn implicit_source_file_target(
@@ -527,7 +528,7 @@ impl RequestHandler {
             } else {
                 path.clone()
             };
-            let inputs = match source_inputs_for_path(
+            let read = match source_inputs_for_path_with_diagnostics(
                 &expanded_path,
                 command.caller_cwd.as_deref(),
                 command.quiet,
@@ -536,10 +537,14 @@ impl RequestHandler {
             ) {
                 Ok(inputs) => inputs,
                 Err(error) => {
-                    loaded.push_error(error);
+                    loaded.push_read_error(error);
                     continue;
                 }
             };
+            if let Some(error) = read.error {
+                loaded.push_read_error(error);
+            }
+            let inputs = read.inputs;
             if !inputs.is_empty() {
                 loaded.record_loaded_files(inputs.len());
             }
@@ -552,7 +557,12 @@ impl RequestHandler {
                     continue;
                 }
                 let parsed = match self
-                    .parse_source_input(&input, command.target.as_ref(), command.parse_only)
+                    .parse_source_input(
+                        &input,
+                        command.target.as_ref(),
+                        command.parse_only,
+                        command.syntax,
+                    )
                     .await
                 {
                     Ok(parsed) => parsed,
@@ -565,6 +575,15 @@ impl RequestHandler {
                     loaded.push_parse_error(error);
                 }
                 if parsed.has_fatal_parse_error {
+                    if command.verbose && !command.parse_only {
+                        for commands in parsed.commands {
+                            append_verbose_commands(
+                                &mut loaded.stdout,
+                                &input.current_file,
+                                &commands,
+                            );
+                        }
+                    }
                     continue;
                 }
                 for commands in parsed.commands {
@@ -656,6 +675,7 @@ impl RequestHandler {
         input: &SourceInput,
         target: Option<&PaneTarget>,
         stop_at_first_error: bool,
+        syntax: SourceSyntax,
     ) -> Result<ParsedSourceInput, RmuxError> {
         let attached_count = if let Some(target) = target {
             self.attached_count(target.session_name()).await
@@ -687,8 +707,16 @@ impl RequestHandler {
                 0,
                 &mut parsed,
             );
+        } else if syntax == SourceSyntax::TmuxCompat {
+            parse_source_fragment_recovering_for_import_compat(
+                &parser,
+                input,
+                &input.contents,
+                0,
+                &mut parsed,
+            );
         } else {
-            parse_source_fragment_recovering(&parser, input, &input.contents, 0, &mut parsed);
+            parse_source_fragment_for_execution(&parser, input, &input.contents, 0, &mut parsed);
         }
         Ok(parsed)
     }
@@ -1090,7 +1118,20 @@ fn nonzero_exit_status(exit_status: Option<i32>) -> Option<i32> {
     exit_status.filter(|status| *status != 0)
 }
 
-fn parse_source_fragment_recovering(
+fn source_file_response(
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    exit_status: Option<i32>,
+) -> SourceFileResponse {
+    let response = if stdout.is_empty() {
+        SourceFileResponse::no_output()
+    } else {
+        SourceFileResponse::from_output(CommandOutput::from_stdout(stdout))
+    };
+    response.with_stderr(stderr).with_exit_status(exit_status)
+}
+
+fn parse_source_fragment_recovering_for_import_compat(
     parser: &CommandParser,
     input: &SourceInput,
     contents: &str,
@@ -1102,9 +1143,9 @@ fn parse_source_fragment_recovering(
         if fragment.trim().is_empty() {
             continue;
         }
-        if parsed.errors.len() >= SOURCE_PARSE_RECOVERY_ERROR_LIMIT {
+        if parsed.errors.len() >= IMPORT_COMPAT_PARSE_RECOVERY_ERROR_LIMIT {
             parsed.errors.push(RmuxError::Server(format!(
-                "{}: too many config parse errors; stopped recovery after {SOURCE_PARSE_RECOVERY_ERROR_LIMIT} errors",
+                "{}: too many config parse errors; stopped recovery after {IMPORT_COMPAT_PARSE_RECOVERY_ERROR_LIMIT} errors",
                 input.current_file
             )));
             break;
@@ -1146,6 +1187,19 @@ fn parse_source_fragment_recovering(
                 }
             }
         }
+    }
+}
+
+fn parse_source_fragment_for_execution(
+    parser: &CommandParser,
+    input: &SourceInput,
+    contents: &str,
+    line_offset: usize,
+    parsed: &mut ParsedSourceInput,
+) {
+    parse_source_fragment_until_first_error(parser, input, contents, line_offset, parsed);
+    if !parsed.errors.is_empty() {
+        parsed.has_fatal_parse_error = true;
     }
 }
 
@@ -1206,10 +1260,10 @@ fn split_around_source_command<'a>(
     let structure = parser.parse_source_file_structure(contents).ok()?;
     let commands = structure.commands();
     let (index, command) = commands.iter().enumerate().find(|(index, command)| {
-        let start_line = command.line();
+        let start_line = command.start_line();
         let next_line = commands
             .get(index.saturating_add(1))
-            .map(ParsedCommand::line)
+            .map(ParsedCommand::start_line)
             .unwrap_or_else(|| {
                 contents
                     .lines()
@@ -1219,10 +1273,10 @@ fn split_around_source_command<'a>(
             });
         start_line <= line && line < next_line
     })?;
-    let start = line_start_byte(contents, command.line())?;
+    let start = line_start_byte(contents, command.start_line())?;
     let end_line = commands
         .get(index.saturating_add(1))
-        .map(ParsedCommand::line)
+        .map(ParsedCommand::start_line)
         .unwrap_or_else(|| contents.lines().count().saturating_add(1));
     let end = line_start_byte(contents, end_line).unwrap_or(contents.len());
     if start >= end || start > contents.len() || end > contents.len() {
