@@ -2,7 +2,7 @@ use std::io;
 
 use rmux_core::{input::mode, key_code_lookup_bits};
 #[cfg(windows)]
-use rmux_core::{KEYC_CTRL, KEYC_IMPLIED_META, KEYC_META, KEYC_SHIFT};
+use rmux_core::{key_string_lookup_string, KEYC_CTRL, KEYC_IMPLIED_META, KEYC_META, KEYC_SHIFT};
 use rmux_proto::{AttachedKeystroke, PaneTarget, Response};
 #[cfg(unix)]
 use rmux_pty::PtyMaster;
@@ -152,6 +152,23 @@ impl RequestHandler {
         let target_bracketed_paste = target_mode & mode::MODE_BRACKETPASTE != 0;
         let target_focus_events = target_mode & mode::MODE_FOCUSON != 0;
         let backspace = self.attached_backspace_byte().await;
+
+        #[cfg(windows)]
+        if pending_input.is_empty() && bytes == b"\x04" {
+            if let Some(key) = windows_key_code_named("C-d") {
+                let handled = self
+                    .handle_attached_live_key_inner(
+                        attach_pid,
+                        key,
+                        super::AttachedPaneForward::WindowsConsoleKey {
+                            key: WindowsConsoleKeyEvent::ctrl_d(),
+                            bytes,
+                        },
+                    )
+                    .await?;
+                return Ok(!handled);
+            }
+        }
 
         #[cfg(windows)]
         if let Some(key_event) = windows_console_key.filter(|_| pending_input.is_empty()) {
@@ -326,12 +343,15 @@ impl RequestHandler {
                             .await?;
                         }
                         #[cfg(windows)]
-                        let handled = if let Some(key_event) = windows_console_key.filter(|_| {
-                            raw_start == offset
-                                && offset == 0
-                                && size == pending_input.len()
-                                && size == bytes.len()
-                        }) {
+                        let handled = if let Some(key_event) = windows_console_key
+                            .filter(|_| {
+                                raw_start == offset
+                                    && offset == 0
+                                    && size == pending_input.len()
+                                    && size == bytes.len()
+                            })
+                            .or_else(|| windows_synthetic_console_key_for_decoded_key(key))
+                        {
                             let key = windows_console_binding_key(key, key_event);
                             self.handle_attached_live_key_inner(
                                 attach_pid,
@@ -428,12 +448,15 @@ impl RequestHandler {
                         forwarded_to_pane = true;
                     }
                     #[cfg(windows)]
-                    let handled = if let Some(key_event) = windows_console_key.filter(|_| {
-                        raw_start == offset
-                            && offset == 0
-                            && size == pending_input.len()
-                            && size == bytes.len()
-                    }) {
+                    let handled = if let Some(key_event) = windows_console_key
+                        .filter(|_| {
+                            raw_start == offset
+                                && offset == 0
+                                && size == pending_input.len()
+                                && size == bytes.len()
+                        })
+                        .or_else(|| windows_synthetic_console_key_for_decoded_key(key))
+                    {
                         let key = windows_console_binding_key(key, key_event);
                         self.handle_attached_live_key_inner(
                             attach_pid,
@@ -931,6 +954,13 @@ fn windows_console_binding_key(
 }
 
 #[cfg(windows)]
+fn windows_synthetic_console_key_for_decoded_key(
+    decoded: rmux_core::KeyCode,
+) -> Option<WindowsConsoleKeyEvent> {
+    key_matches_name(decoded, "C-d").then(WindowsConsoleKeyEvent::ctrl_d)
+}
+
+#[cfg(windows)]
 fn windows_console_binding_override_key(
     decoded: rmux_core::KeyCode,
     key: WindowsConsoleKeyEvent,
@@ -960,6 +990,16 @@ fn windows_console_binding_override_key(
 
     let preserved_modifiers = decoded & (KEYC_META | KEYC_IMPLIED_META | KEYC_SHIFT);
     Some(character.to_ascii_lowercase() as rmux_core::KeyCode | KEYC_CTRL | preserved_modifiers)
+}
+
+#[cfg(windows)]
+fn key_matches_name(key: rmux_core::KeyCode, name: &str) -> bool {
+    windows_key_code_named(name).is_some_and(|expected| expected == key)
+}
+
+#[cfg(windows)]
+fn windows_key_code_named(name: &str) -> Option<rmux_core::KeyCode> {
+    key_string_lookup_string(name).map(key_code_lookup_bits)
 }
 
 #[cfg(all(test, windows))]

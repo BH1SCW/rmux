@@ -24,6 +24,7 @@ const PYTHON_FOREGROUND_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 const CTRL_C_SYNTHETIC_ATTEMPTS: usize = 3;
 const CTRL_C_SYNTHETIC_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
+const CTRL_D_SYNTHETIC_ATTEMPTS: usize = 3;
 const EXIT_LATENCY_TIMEOUT: Duration = Duration::from_secs(2);
 const EXIT_LATENCY_BUDGET: Duration = Duration::from_millis(250);
 const EXIT_LATENCY_REGRESSION_BUDGET: Duration = Duration::from_millis(1_500);
@@ -193,6 +194,61 @@ fn windows_full_helper_client_shell_handoff_starts_power_shell_pane_when_availab
         "helper shell handoff should start a PowerShell pane, got {command_name:?}"
     );
 
+    Ok(())
+}
+
+#[test]
+fn windows_explicit_cmd_shim_pane_command_runs_through_cmd_wrapper() -> Result<(), Box<dyn Error>> {
+    let _serial = lock_windows_console_test();
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_rmux"));
+    let label = unique_label("win-cmd-shim-pane-command");
+    let case_dir = std::env::temp_dir().join(&label);
+    fs::create_dir_all(&case_dir)?;
+    let script = case_dir.join("opencode.cmd");
+    fs::write(
+        &script,
+        "@echo off\r\n\
+         echo RMUX_CMD_SHIM_READY\r\n\
+         echo RMUX_CMD_SHIM_ARG1:%~1\r\n\
+         echo RMUX_CMD_SHIM_ARG2:%~2\r\n\
+         ping -n 30 127.0.0.1 >NUL\r\n",
+    )?;
+    let _guard = RmuxServerGuard::new(&binary, label.clone());
+
+    let status = Command::new(&binary)
+        .arg("-L")
+        .arg(&label)
+        .args(["new-session", "-d", "-s", "cmdshim"])
+        .arg(&script)
+        .args(["--pure", "RMUX_ARG_OK"])
+        .status()?;
+    assert!(
+        status.success(),
+        "new-session should spawn a .cmd shim pane command through cmd.exe, got {status}"
+    );
+
+    wait_for_capture_contains(
+        &binary,
+        &label,
+        "cmdshim:0.0",
+        b"RMUX_CMD_SHIM_READY",
+        SETUP_TIMEOUT,
+    )?;
+    let output = wait_for_capture_contains(
+        &binary,
+        &label,
+        "cmdshim:0.0",
+        b"RMUX_CMD_SHIM_ARG2:RMUX_ARG_OK",
+        SETUP_TIMEOUT,
+    )?;
+    assert!(
+        output_contains(&output, b"RMUX_CMD_SHIM_ARG1:--pure")
+            && output_contains(&output, b"RMUX_CMD_SHIM_ARG2:RMUX_ARG_OK"),
+        ".cmd shim arguments were not forwarded correctly; observed output: {}",
+        escaped_output(&output)
+    );
+
+    let _ = fs::remove_dir_all(case_dir);
     Ok(())
 }
 
@@ -763,6 +819,384 @@ fn windows_send_keys_ctrl_d_releases_cmd_timeout() -> Result<(), Box<dyn Error>>
     );
 
     Ok(())
+}
+
+#[test]
+fn windows_send_keys_ctrl_d_does_not_release_pwsh_timeout() -> Result<(), Box<dyn Error>> {
+    let _serial = lock_windows_console_test();
+    if !pwsh_available() {
+        eprintln!("skipping pwsh Ctrl-D timeout parity probe because pwsh.exe is unavailable");
+        return Ok(());
+    }
+
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_rmux"));
+    let label = unique_label("win-send-ctrl-d-pwsh-timeout");
+    let _guard = RmuxServerGuard::new(&binary, label.clone());
+    let target = "ctrldpwshtimeout:0.0";
+    let prompt = b"RMUX_TIMEOUT_READY>";
+
+    run_rmux(
+        &binary,
+        &label,
+        [
+            "new-session",
+            "-d",
+            "-s",
+            "ctrldpwshtimeout",
+            "pwsh.exe -NoLogo -NoProfile",
+        ],
+    )?;
+    run_rmux(&binary, &label, ["set-option", "-g", "status", "off"])?;
+
+    run_rmux(
+        &binary,
+        &label,
+        [
+            "send-keys",
+            "-t",
+            target,
+            "function global:prompt { 'RMUX_' + 'TIMEOUT_READY>' }",
+            "Enter",
+        ],
+    )?;
+    wait_for_capture_contains(&binary, &label, target, prompt, SETUP_TIMEOUT)?;
+
+    run_rmux(
+        &binary,
+        &label,
+        ["send-keys", "-t", target, "timeout.exe /T 10000", "Enter"],
+    )?;
+    wait_for_timeout_countdown_started(&binary, &label, target)?;
+    run_rmux(&binary, &label, ["send-keys", "-t", target, "C-d"])?;
+
+    let (returned, output) =
+        capture_until_occurrences(&binary, &label, target, prompt, 2, Duration::from_secs(2))?;
+    assert!(
+        !returned,
+        "send-keys C-d unexpectedly released pwsh.exe/timeout.exe; observed output: {}",
+        escaped_output(&output)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn windows_send_keys_ctrl_d_releases_wsl_python_stdin_under_pwsh_when_available(
+) -> Result<(), Box<dyn Error>> {
+    let _serial = lock_windows_console_test();
+    if !pwsh_available() || !wsl_python_available() {
+        eprintln!(
+            "skipping pwsh -> WSL Ctrl-D stdin probe because pwsh.exe or WSL python3 is unavailable"
+        );
+        return Ok(());
+    }
+
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_rmux"));
+    let label = unique_label("win-send-ctrl-d-pwsh-wsl");
+    let case_dir = std::env::temp_dir().join(&label);
+    fs::create_dir_all(&case_dir)?;
+    let script = case_dir.join("wsl_stdin.py");
+    let start_marker = case_dir.join("wsl.start");
+    let wsl_script = windows_path_to_wsl(&script)?;
+    let wsl_start_marker = windows_path_to_wsl(&start_marker)?;
+    fs::write(
+        &script,
+        format!(
+            "import pathlib\nimport sys\npathlib.Path({}).write_text('START')\nprint('RMUX_WSL_STDIN_READY', flush=True)\nsys.stdin.read()\nprint('RMUX_WSL_EOF_DONE', flush=True)\n",
+            python_literal(&wsl_start_marker)
+        ),
+    )?;
+
+    let _guard = RmuxServerGuard::new(&binary, label.clone());
+    let target = "ctrldpwshwsl:0.0";
+    run_rmux(
+        &binary,
+        &label,
+        [
+            "new-session",
+            "-d",
+            "-s",
+            "ctrldpwshwsl",
+            "pwsh.exe -NoLogo -NoProfile",
+        ],
+    )?;
+    run_rmux(&binary, &label, ["set-option", "-g", "status", "off"])?;
+    run_rmux(
+        &binary,
+        &label,
+        [
+            "send-keys",
+            "-t",
+            target,
+            format!(
+                "wsl.exe --exec python3 '{}'",
+                wsl_script.replace('\'', "''")
+            )
+            .as_str(),
+            "Enter",
+        ],
+    )?;
+    wait_for_capture_contains(
+        &binary,
+        &label,
+        target,
+        b"RMUX_WSL_STDIN_READY",
+        SETUP_TIMEOUT,
+    )?;
+    run_rmux(&binary, &label, ["send-keys", "-t", target, "C-d"])?;
+
+    let (returned, output) =
+        capture_until_contains(&binary, &label, target, b"RMUX_WSL_EOF_DONE", EXIT_TIMEOUT)?;
+    assert!(
+        returned,
+        "send-keys C-d did not deliver EOF to WSL stdin under pwsh.exe; observed output: {}",
+        escaped_output(&output)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn windows_send_keys_ctrl_d_multi_token_does_not_leak_following_key_after_pwsh_timeout(
+) -> Result<(), Box<dyn Error>> {
+    let _serial = lock_windows_console_test();
+    if !pwsh_available() {
+        eprintln!("skipping pwsh multi-token Ctrl-D timeout probe because pwsh.exe is unavailable");
+        return Ok(());
+    }
+
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_rmux"));
+    let label = unique_label("win-send-ctrl-d-pwsh-multi");
+    let _guard = RmuxServerGuard::new(&binary, label.clone());
+    let target = "ctrldpwshmulti:0.0";
+    let prompt = b"RMUX_TIMEOUT_READY>";
+
+    run_rmux(
+        &binary,
+        &label,
+        [
+            "new-session",
+            "-d",
+            "-s",
+            "ctrldpwshmulti",
+            "pwsh.exe -NoLogo -NoProfile",
+        ],
+    )?;
+    run_rmux(&binary, &label, ["set-option", "-g", "status", "off"])?;
+
+    run_rmux(
+        &binary,
+        &label,
+        [
+            "send-keys",
+            "-t",
+            target,
+            "function global:prompt { 'RMUX_' + 'TIMEOUT_READY>' }",
+            "Enter",
+        ],
+    )?;
+    wait_for_capture_contains(&binary, &label, target, prompt, SETUP_TIMEOUT)?;
+
+    run_rmux(
+        &binary,
+        &label,
+        ["send-keys", "-t", target, "timeout.exe /T 10000", "Enter"],
+    )?;
+    wait_for_timeout_countdown_started(&binary, &label, target)?;
+    run_rmux(&binary, &label, ["send-keys", "-t", target, "C-d", "A"])?;
+
+    let (_, output) =
+        capture_until_occurrences(&binary, &label, target, prompt, 2, Duration::from_secs(3))?;
+    assert!(
+        !output_contains(&output, b"RMUX_TIMEOUT_READY>A"),
+        "send-keys C-d released pwsh.exe/timeout.exe before the following A; observed output: {}",
+        escaped_output(&output)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn windows_send_keys_ctrl_d_recomputes_shell_policy_for_each_synchronized_pane(
+) -> Result<(), Box<dyn Error>> {
+    let _serial = lock_windows_console_test();
+    if !pwsh_available() {
+        eprintln!("skipping mixed-shell synchronized Ctrl-D probe because pwsh.exe is unavailable");
+        return Ok(());
+    }
+
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_rmux"));
+    let label = unique_label("win-sync-mixed-ctrl-d");
+    let _guard = RmuxServerGuard::new(&binary, label.clone());
+
+    assert_mixed_shell_synchronized_ctrl_d(&binary, &label, "syncmixpwsh", "syncmixpwsh:0.1")?;
+    assert_mixed_shell_synchronized_ctrl_d(&binary, &label, "syncmixcmd", "syncmixcmd:0.0")?;
+
+    Ok(())
+}
+
+fn assert_mixed_shell_synchronized_ctrl_d(
+    binary: &Path,
+    label: &str,
+    session: &str,
+    control_target: &str,
+) -> Result<(), Box<dyn Error>> {
+    let cmd_target = format!("{session}:0.0");
+    let pwsh_target = format!("{session}:0.1");
+    let cmd_prompt = b"CMD_TIMEOUT_READY>";
+    let pwsh_prompt = b"PWSH_TIMEOUT_READY>";
+
+    run_rmux(
+        binary,
+        label,
+        [
+            "new-session",
+            "-d",
+            "-s",
+            session,
+            "cmd.exe",
+            "/D",
+            "/Q",
+            "/K",
+        ],
+    )?;
+    run_rmux(
+        binary,
+        label,
+        [
+            "split-window",
+            "-h",
+            "-t",
+            cmd_target.as_str(),
+            "pwsh.exe -NoLogo -NoProfile",
+        ],
+    )?;
+    run_rmux(binary, label, ["set-option", "-g", "status", "off"])?;
+
+    run_rmux(
+        binary,
+        label,
+        [
+            "send-keys",
+            "-t",
+            cmd_target.as_str(),
+            "prompt CMD_TIMEOUT_READY$G",
+            "Enter",
+        ],
+    )?;
+    wait_for_capture_contains(
+        binary,
+        label,
+        cmd_target.as_str(),
+        cmd_prompt,
+        SETUP_TIMEOUT,
+    )?;
+    run_rmux(
+        binary,
+        label,
+        [
+            "send-keys",
+            "-t",
+            pwsh_target.as_str(),
+            "function global:prompt { 'PWSH_' + 'TIMEOUT_READY>' }",
+            "Enter",
+        ],
+    )?;
+    wait_for_capture_contains(
+        binary,
+        label,
+        pwsh_target.as_str(),
+        pwsh_prompt,
+        SETUP_TIMEOUT,
+    )?;
+
+    run_rmux(
+        binary,
+        label,
+        [
+            "set-window-option",
+            "-t",
+            format!("{session}:0").as_str(),
+            "synchronize-panes",
+            "on",
+        ],
+    )?;
+    run_rmux(
+        binary,
+        label,
+        [
+            "send-keys",
+            "-t",
+            cmd_target.as_str(),
+            "timeout.exe /T 10000",
+            "Enter",
+        ],
+    )?;
+    wait_for_timeout_countdown_started(binary, label, cmd_target.as_str())?;
+    wait_for_timeout_countdown_started(binary, label, pwsh_target.as_str())?;
+
+    let (cmd_returned, cmd_output) = send_synchronized_ctrl_d_until_cmd_timeout_releases(
+        binary,
+        label,
+        control_target,
+        cmd_target.as_str(),
+        cmd_prompt,
+        pwsh_target.as_str(),
+        pwsh_prompt,
+    )?;
+    assert!(
+        cmd_returned,
+        "synchronized C-d targeted at {control_target} did not release cmd.exe/timeout.exe; observed cmd output: {}",
+        escaped_output(&cmd_output)
+    );
+
+    Ok(())
+}
+
+fn send_synchronized_ctrl_d_until_cmd_timeout_releases(
+    binary: &Path,
+    label: &str,
+    control_target: &str,
+    cmd_target: &str,
+    cmd_prompt: &[u8],
+    pwsh_target: &str,
+    pwsh_prompt: &[u8],
+) -> Result<(bool, Vec<u8>), Box<dyn Error>> {
+    let mut last_cmd_output = Vec::new();
+
+    for attempt in 1..=CTRL_D_SYNTHETIC_ATTEMPTS {
+        run_rmux(binary, label, ["send-keys", "-t", control_target, "C-d"])?;
+
+        let (cmd_returned, cmd_output) = capture_until_occurrences(
+            binary,
+            label,
+            cmd_target,
+            cmd_prompt,
+            2,
+            Duration::from_secs(2),
+        )?;
+        last_cmd_output = cmd_output;
+
+        let (pwsh_returned, pwsh_output) = capture_until_occurrences(
+            binary,
+            label,
+            pwsh_target,
+            pwsh_prompt,
+            2,
+            Duration::from_millis(500),
+        )?;
+        assert!(
+            !pwsh_returned,
+            "synchronized C-d attempt {attempt} targeted at {control_target} unexpectedly released pwsh.exe/timeout.exe; observed pwsh output: {}",
+            escaped_output(&pwsh_output)
+        );
+
+        if cmd_returned {
+            return Ok((true, last_cmd_output));
+        }
+    }
+
+    Ok((false, last_cmd_output))
 }
 
 #[test]
@@ -1365,6 +1799,26 @@ fn capture_until_occurrences(
     Ok((false, last))
 }
 
+fn wait_for_timeout_countdown_started(
+    binary: &Path,
+    label: &str,
+    target: &str,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let (ready, output) =
+        capture_until_occurrences(binary, label, target, b"10000", 2, SETUP_TIMEOUT)?;
+    if ready {
+        return Ok(output);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!(
+            "timed out waiting for timeout.exe countdown to start in {target}; last capture: {}",
+            escaped_output(&output)
+        ),
+    )
+    .into())
+}
+
 fn count_occurrences(haystack: &[u8], needle: &[u8]) -> usize {
     haystack
         .windows(needle.len())
@@ -1467,6 +1921,40 @@ fn python_available() -> bool {
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|status| status.success())
+}
+
+fn wsl_python_available() -> bool {
+    Command::new("wsl.exe")
+        .args(["--exec", "python3", "--version"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn windows_path_to_wsl(path: &Path) -> Result<String, Box<dyn Error>> {
+    let canonical = if path.exists() {
+        fs::canonicalize(path)?
+    } else if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let path = canonical.to_string_lossy().replace('\\', "/");
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3 && bytes[1] == b':' && bytes[2] == b'/' && bytes[0].is_ascii_alphabetic() {
+        let drive = char::from(bytes[0]).to_ascii_lowercase();
+        return Ok(format!("/mnt/{drive}/{}", &path[3..]));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("cannot convert Windows path to WSL path: {path}"),
+    )
+    .into())
+}
+
+fn python_literal(value: &str) -> String {
+    format!("{value:?}")
 }
 
 fn write_raw_console_probe_script(label: &str) -> Result<PathBuf, Box<dyn Error>> {

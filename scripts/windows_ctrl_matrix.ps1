@@ -712,7 +712,8 @@ function Invoke-SendKeysCase([string]$Shell, [string]$Program, [string]$Key, [st
         }
         Start-Sleep -Milliseconds (Post-StartDelayMs $Program)
         if ($Program -eq "line idle") {
-            & $Rmux -L $Label send-keys -t $target -- (Line-ProbeText $Key) *> $null
+            $probe = if ($Key -eq "Ctrl-H") { "x" } else { Line-ProbeText $Key }
+            & $Rmux -L $Label send-keys -t $target -- $probe *> $null
             Start-Sleep -Milliseconds 150
         }
         $tokens = SendKeys-ControlTokens $Key

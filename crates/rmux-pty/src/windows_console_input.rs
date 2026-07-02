@@ -66,7 +66,7 @@ impl WindowsConsoleKeyEvent {
     /// Creates a Ctrl-D event carrying the POSIX EOT byte.
     #[must_use]
     pub const fn ctrl_d_eot() -> Self {
-        Self::ctrl_d()
+        Self::new(b'D' as u16, 0, 0x04, LEFT_CTRL_PRESSED, 1)
     }
 
     /// Creates a Ctrl-Z keyboard event.
@@ -534,6 +534,31 @@ fn mouse_input_record(x: i16, y: i16, button_state: u32, event_flags: u32) -> IN
                 dwEventFlags: event_flags,
             },
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ctrl_d_eot_is_suppressible_cooked_event_without_scan_code() {
+        let key = WindowsConsoleKeyEvent::ctrl_d_eot();
+
+        assert_eq!(key.virtual_key_code, b'D' as u16);
+        assert_eq!(key.virtual_scan_code, 0);
+        assert_eq!(key.unicode_char, 0x04);
+        assert_eq!(key.control_key_state & LEFT_CTRL_PRESSED, LEFT_CTRL_PRESSED);
+    }
+
+    #[test]
+    fn ctrl_d_keeps_native_scan_code_for_cmd_console_keys() {
+        let key = WindowsConsoleKeyEvent::ctrl_d();
+
+        assert_eq!(key.virtual_key_code, b'D' as u16);
+        assert_eq!(key.virtual_scan_code, 0x20);
+        assert_eq!(key.unicode_char, 0x04);
+        assert_eq!(key.control_key_state & LEFT_CTRL_PRESSED, LEFT_CTRL_PRESSED);
     }
 }
 

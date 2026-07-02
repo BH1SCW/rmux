@@ -2,14 +2,14 @@ use rmux_proto::{ErrorResponse, PaneTarget, Response, RmuxError, SendKeysRespons
 
 use super::super::RequestHandler;
 use super::pane_io_encoding::{
-    prepare_attached_pane_console_input_writes, prepare_pane_console_input_write,
+    prepare_pane_console_input_write, synchronized_input_targets,
     tokens_emulate_windows_cmd_select_all, tokens_route_windows_control_as_pty_bytes,
-    windows_console_input_for_token, write_windows_console_input_action_to_target_io,
-    PaneConsoleInputWrite, WindowsConsoleInputAction,
+    windows_console_input_for_target_tokens, windows_console_input_for_token,
+    write_windows_console_input_action_to_target_io, PaneConsoleInputWrite,
+    WindowsConsoleInputAction,
 };
 use super::{
-    encode_tokens_for_target, prepare_pane_input_write, prepare_synchronized_pane_input_writes,
-    write_bytes_to_targets, PaneInputWrite,
+    encode_tokens_for_target, prepare_pane_input_write, write_bytes_to_targets, PaneInputWrite,
 };
 use crate::limits::bounded_repeat_count;
 use crate::pane_terminals::HandlerState;
@@ -69,7 +69,7 @@ fn prepare_windows_console_input_sequence_for_scope(
     repeat_count: Option<usize>,
     scope: WindowsConsoleInputScope,
 ) -> Result<Option<Vec<PreparedWindowsConsoleInputStep>>, RmuxError> {
-    if tokens.len() <= 1 || !tokens_contain_windows_console_input(tokens) {
+    if tokens.is_empty() || !tokens_contain_windows_console_input(tokens) {
         return Ok(None);
     }
 
@@ -77,31 +77,51 @@ fn prepare_windows_console_input_sequence_for_scope(
     let mut steps = Vec::with_capacity(tokens.len().saturating_mul(repeat_count));
     for _ in 0..repeat_count {
         for token in tokens {
-            let single_token = [token.clone()];
-            if !tokens_emulate_windows_cmd_select_all(state, target, &single_token) {
-                if let Some((action, console_bytes)) = windows_console_input_for_token(token, 1) {
-                    if tokens_route_windows_control_as_pty_bytes(state, target, &single_token) {
-                        let writes = prepare_bytes_writes(state, target, &console_bytes, scope)?;
-                        steps.push(PreparedWindowsConsoleInputStep::Bytes {
-                            writes,
-                            bytes: console_bytes,
-                        });
-                    } else {
-                        let writes =
-                            prepare_console_writes(state, target, &console_bytes, action, scope)?;
-                        steps.push(PreparedWindowsConsoleInputStep::Console {
-                            writes,
-                            action,
-                            wrote_bytes: !console_bytes.is_empty(),
-                        });
+            for input_target in input_targets_for_scope(state, target, scope)? {
+                let single_token = [token.clone()];
+                if !tokens_emulate_windows_cmd_select_all(state, &input_target, &single_token) {
+                    if let Some((action, console_bytes)) = windows_console_input_for_target_tokens(
+                        state,
+                        &input_target,
+                        &single_token,
+                        1,
+                    ) {
+                        if tokens_route_windows_control_as_pty_bytes(
+                            state,
+                            &input_target,
+                            &single_token,
+                        ) {
+                            let write =
+                                prepare_pane_input_write(state, &input_target, &console_bytes)?;
+                            steps.push(PreparedWindowsConsoleInputStep::Bytes {
+                                writes: vec![write],
+                                bytes: console_bytes,
+                            });
+                        } else {
+                            let wrote_bytes = !console_bytes.is_empty();
+                            let write = prepare_pane_console_input_write(
+                                state,
+                                &input_target,
+                                &console_bytes,
+                                action,
+                            )?;
+                            steps.push(PreparedWindowsConsoleInputStep::Console {
+                                writes: vec![write],
+                                action,
+                                wrote_bytes,
+                            });
+                        }
+                        continue;
                     }
-                    continue;
                 }
-            }
 
-            let bytes = encode_tokens_for_target(state, target, &single_token)?;
-            let writes = prepare_bytes_writes(state, target, &bytes, scope)?;
-            steps.push(PreparedWindowsConsoleInputStep::Bytes { writes, bytes });
+                let bytes = encode_tokens_for_target(state, &input_target, &single_token)?;
+                let write = prepare_pane_input_write(state, &input_target, &bytes)?;
+                steps.push(PreparedWindowsConsoleInputStep::Bytes {
+                    writes: vec![write],
+                    bytes,
+                });
+            }
         }
     }
 
@@ -114,36 +134,14 @@ fn tokens_contain_windows_console_input(tokens: &[String]) -> bool {
         .any(|token| windows_console_input_for_token(token, 1).is_some())
 }
 
-fn prepare_bytes_writes(
-    state: &mut HandlerState,
+fn input_targets_for_scope(
+    state: &HandlerState,
     target: &PaneTarget,
-    bytes: &[u8],
     scope: WindowsConsoleInputScope,
-) -> Result<Vec<PaneInputWrite>, RmuxError> {
+) -> Result<Vec<PaneTarget>, RmuxError> {
     match scope {
-        WindowsConsoleInputScope::Synchronized => {
-            prepare_synchronized_pane_input_writes(state, target, bytes)
-        }
-        WindowsConsoleInputScope::SinglePane => {
-            Ok(vec![prepare_pane_input_write(state, target, bytes)?])
-        }
-    }
-}
-
-fn prepare_console_writes(
-    state: &mut HandlerState,
-    target: &PaneTarget,
-    bytes: &[u8],
-    action: WindowsConsoleInputAction,
-    scope: WindowsConsoleInputScope,
-) -> Result<Vec<PaneConsoleInputWrite>, RmuxError> {
-    match scope {
-        WindowsConsoleInputScope::Synchronized => {
-            prepare_attached_pane_console_input_writes(state, target, bytes, action)
-        }
-        WindowsConsoleInputScope::SinglePane => Ok(vec![prepare_pane_console_input_write(
-            state, target, bytes, action,
-        )?]),
+        WindowsConsoleInputScope::Synchronized => synchronized_input_targets(state, target),
+        WindowsConsoleInputScope::SinglePane => Ok(vec![target.clone()]),
     }
 }
 

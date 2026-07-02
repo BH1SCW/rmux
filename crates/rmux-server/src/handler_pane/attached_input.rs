@@ -209,7 +209,12 @@ impl RequestHandler {
                             bytes: encoded,
                         }
                     } else {
-                        let action = windows_console_input_for_attached_key(console_key);
+                        let action = windows_console_input_for_attached_key(
+                            &state,
+                            &target,
+                            key,
+                            console_key,
+                        );
                         let writes = prepare_attached_pane_console_input_writes(
                             &mut state, &target, bytes, action,
                         )

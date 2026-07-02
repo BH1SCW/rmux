@@ -69,6 +69,7 @@ pub(super) enum WindowsConsoleInputAction {
     Key(WindowsConsoleKeyEvent),
     KeyThenInterrupt(WindowsConsoleKeyEvent),
     Interrupt,
+    Noop,
 }
 
 #[cfg(windows)]
@@ -80,6 +81,7 @@ impl WindowsConsoleInputAction {
                 DeferredInitialPaneConsoleInputAction::KeyThenInterrupt(key)
             }
             Self::Interrupt => DeferredInitialPaneConsoleInputAction::Interrupt,
+            Self::Noop => DeferredInitialPaneConsoleInputAction::Noop,
         }
     }
 }
@@ -173,6 +175,15 @@ pub(super) fn prepare_pane_console_input_write(
             sink: PaneConsoleInputSink::Disabled,
         });
     }
+    if matches!(action, WindowsConsoleInputAction::Noop) {
+        let _ = bytes;
+        return Ok(PaneConsoleInputWrite {
+            session_name,
+            window_index,
+            pane_index,
+            sink: PaneConsoleInputSink::Disabled,
+        });
+    }
     #[cfg(test)]
     if state.append_pane_input_capture_for_test(target, bytes) {
         return Ok(PaneConsoleInputWrite {
@@ -208,6 +219,23 @@ pub(super) fn prepare_pane_console_input_write(
 
 #[cfg(windows)]
 pub(super) fn windows_console_input_for_attached_key(
+    state: &HandlerState,
+    target: &PaneTarget,
+    decoded_key: rmux_core::KeyCode,
+    console_key: WindowsConsoleKeyEvent,
+) -> WindowsConsoleInputAction {
+    if key_matches_name(decoded_key, "C-d")
+        && !target_routes_windows_ctrl_d_as_posix_eot(state, target)
+        && !target_uses_windows_cmd_console_ctrl_d(state, target)
+    {
+        return WindowsConsoleInputAction::Noop;
+    }
+
+    windows_console_input_for_attached_key_event(console_key)
+}
+
+#[cfg(windows)]
+fn windows_console_input_for_attached_key_event(
     console_key: WindowsConsoleKeyEvent,
 ) -> WindowsConsoleInputAction {
     if console_key.virtual_key_code() == b'C' as u16 && console_key.unicode_char() == 0x03 {
@@ -222,10 +250,46 @@ pub(super) fn windows_console_input_for_tokens(
     tokens: &[String],
     repeat_count: usize,
 ) -> Option<(WindowsConsoleInputAction, Vec<u8>)> {
+    windows_console_input_for_tokens_with_ctrl_d(
+        tokens,
+        repeat_count,
+        WindowsConsoleKeyEvent::ctrl_d(),
+    )
+}
+
+#[cfg(windows)]
+pub(super) fn windows_console_input_for_target_tokens(
+    state: &HandlerState,
+    target: &PaneTarget,
+    tokens: &[String],
+    repeat_count: usize,
+) -> Option<(WindowsConsoleInputAction, Vec<u8>)> {
+    if tokens_are_windows_ctrl_d(tokens) {
+        if !target_routes_windows_ctrl_d_as_posix_eot(state, target)
+            && !target_uses_windows_cmd_console_ctrl_d(state, target)
+        {
+            return Some((WindowsConsoleInputAction::Noop, Vec::new()));
+        }
+    }
+
+    let ctrl_d = if target_uses_windows_cmd_console_ctrl_d(state, target) {
+        WindowsConsoleKeyEvent::ctrl_d()
+    } else {
+        WindowsConsoleKeyEvent::ctrl_d_eot()
+    };
+    windows_console_input_for_tokens_with_ctrl_d(tokens, repeat_count, ctrl_d)
+}
+
+#[cfg(windows)]
+fn windows_console_input_for_tokens_with_ctrl_d(
+    tokens: &[String],
+    repeat_count: usize,
+    ctrl_d: WindowsConsoleKeyEvent,
+) -> Option<(WindowsConsoleInputAction, Vec<u8>)> {
     let [token] = tokens else {
         return None;
     };
-    windows_console_input_for_token(token, repeat_count)
+    windows_console_input_for_token_with_ctrl_d(token, repeat_count, ctrl_d)
 }
 
 #[cfg(windows)]
@@ -233,10 +297,23 @@ pub(super) fn windows_console_input_for_token(
     token: &str,
     repeat_count: usize,
 ) -> Option<(WindowsConsoleInputAction, Vec<u8>)> {
+    windows_console_input_for_token_with_ctrl_d(
+        token,
+        repeat_count,
+        WindowsConsoleKeyEvent::ctrl_d(),
+    )
+}
+
+#[cfg(windows)]
+fn windows_console_input_for_token_with_ctrl_d(
+    token: &str,
+    repeat_count: usize,
+    ctrl_d: WindowsConsoleKeyEvent,
+) -> Option<(WindowsConsoleInputAction, Vec<u8>)> {
     let key = key_code_lookup_bits(parse_key_code(token)?);
     let repeat_count = repeat_count.min(usize::from(u16::MAX)).max(1);
     let repeat_count_u16 = repeat_count as u16;
-    let (key_event, byte) = windows_console_ctrl_letter_for_key(key)?;
+    let (key_event, byte) = windows_console_ctrl_letter_for_key(key, ctrl_d)?;
     let key_event = key_event.with_repeat_count(repeat_count_u16);
     let action = if key_matches_name(key, "C-c") {
         WindowsConsoleInputAction::KeyThenInterrupt(key_event)
@@ -244,6 +321,14 @@ pub(super) fn windows_console_input_for_token(
         WindowsConsoleInputAction::Key(key_event)
     };
     Some((action, vec![byte; repeat_count]))
+}
+
+#[cfg(windows)]
+fn tokens_are_windows_ctrl_d(tokens: &[String]) -> bool {
+    let [token] = tokens else {
+        return false;
+    };
+    parse_key_code(token).is_some_and(|key| key_matches_name(key_code_lookup_bits(key), "C-d"))
 }
 
 #[cfg(windows)]
@@ -258,13 +343,14 @@ pub(super) fn tokens_contain_windows_console_interrupt(tokens: &[String]) -> boo
 #[cfg(windows)]
 fn windows_console_ctrl_letter_for_key(
     key: rmux_core::KeyCode,
+    ctrl_d: WindowsConsoleKeyEvent,
 ) -> Option<(WindowsConsoleKeyEvent, u8)> {
     for letter in b'A'..=b'Z' {
         let name = format!("C-{}", char::from(letter.to_ascii_lowercase()));
         if Some(key) == key_string_lookup_string(&name).map(key_code_lookup_bits) {
             let event = match letter {
                 b'C' => WindowsConsoleKeyEvent::ctrl_c(),
-                b'D' => WindowsConsoleKeyEvent::ctrl_d(),
+                b'D' => ctrl_d,
                 b'Z' => WindowsConsoleKeyEvent::ctrl_z(),
                 _ => WindowsConsoleKeyEvent::ctrl_letter(letter)?,
             };
@@ -302,8 +388,10 @@ pub(super) fn should_route_windows_control_as_pty_bytes(
     target: &PaneTarget,
     key: rmux_core::KeyCode,
 ) -> bool {
-    (key_matches_name(key, "C-c") || key_matches_name(key, "C-d"))
-        && target_uses_wsl_host_process(state, target)
+    if key_matches_name(key, "C-d") {
+        return target_routes_windows_ctrl_d_as_posix_eot(state, target);
+    }
+    key_matches_name(key, "C-c") && target_uses_wsl_host_process(state, target)
 }
 
 #[cfg(windows)]
@@ -348,6 +436,65 @@ fn target_uses_windows_cmd_shell(state: &HandlerState, target: &PaneTarget) -> b
 }
 
 #[cfg(windows)]
+fn target_uses_windows_cmd_console_ctrl_d(state: &HandlerState, target: &PaneTarget) -> bool {
+    if let Some(start_command_is_cmd) = pane_id_for_input_target(state, target)
+        .ok()
+        .and_then(|pane_id| state.pane_start_command_for_id(pane_id))
+        .and_then(|command| command_prefers_windows_cmd_console_ctrl_d(&command))
+    {
+        return start_command_is_cmd;
+    }
+
+    if let Some(profile_shell_is_cmd) = state
+        .pane_profile_in_window(
+            target.session_name(),
+            target.window_index(),
+            target.pane_index(),
+        )
+        .ok()
+        .and_then(|profile| {
+            profile
+                .shell()
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(is_windows_cmd_name)
+        })
+    {
+        return profile_shell_is_cmd;
+    }
+
+    state
+        .pane_pid_in_window(
+            target.session_name(),
+            target.window_index(),
+            target.pane_index(),
+        )
+        .ok()
+        .and_then(rmux_os::process::command_name)
+        .as_deref()
+        .is_some_and(is_windows_cmd_name)
+}
+
+#[cfg(windows)]
+fn command_prefers_windows_cmd_console_ctrl_d(command: &[String]) -> Option<bool> {
+    let head = command
+        .iter()
+        .find_map(|part| part.split_whitespace().next())?;
+    let trimmed = head.trim_matches(['"', '\'']);
+    let name = std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(trimmed);
+    if is_windows_cmd_name(name) {
+        return Some(true);
+    }
+    if is_windows_powershell_name(name) {
+        return Some(false);
+    }
+    None
+}
+
+#[cfg(windows)]
 fn target_uses_wsl_host_process(state: &HandlerState, target: &PaneTarget) -> bool {
     let lifecycle_command = pane_id_for_input_target(state, target)
         .ok()
@@ -368,6 +515,44 @@ fn target_uses_wsl_host_process(state: &HandlerState, target: &PaneTarget) -> bo
     }
 
     process_matches
+}
+
+#[cfg(windows)]
+fn target_routes_windows_ctrl_d_as_posix_eot(state: &HandlerState, target: &PaneTarget) -> bool {
+    target_uses_wsl_host_process(state, target) || target_has_wsl_descendant_process(state, target)
+}
+
+#[cfg(windows)]
+fn target_has_wsl_descendant_process(state: &HandlerState, target: &PaneTarget) -> bool {
+    let Some(pane_pid) = state
+        .pane_pid_in_window(
+            target.session_name(),
+            target.window_index(),
+            target.pane_index(),
+        )
+        .ok()
+    else {
+        return false;
+    };
+
+    let descendant_matches = rmux_os::process::descendant_command_names(pane_pid)
+        .iter()
+        .any(|name| is_wsl_host_name(name));
+    trace_windows_wsl_descendant_detection(pane_pid, descendant_matches);
+    descendant_matches
+}
+
+#[cfg(windows)]
+fn trace_windows_wsl_descendant_detection(pane_pid: u32, descendant_matches: bool) {
+    if std::env::var_os("RMUX_TRACE_WINDOWS_KEYS").is_none() {
+        return;
+    }
+    tracing::debug!(
+        target: "rmux::windows_keys",
+        pane_pid,
+        descendant_matches,
+        "detect Windows WSL descendant control-key routing"
+    );
 }
 
 #[cfg(windows)]
@@ -423,6 +608,14 @@ fn is_windows_cmd_name(name: &str) -> bool {
 }
 
 #[cfg(windows)]
+fn is_windows_powershell_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe"
+    )
+}
+
+#[cfg(windows)]
 fn windows_cmd_select_all_sequence(
     state: &HandlerState,
     target: &PaneTarget,
@@ -457,7 +650,7 @@ pub(super) fn prepare_synchronized_pane_input_writes(
         .collect()
 }
 
-fn synchronized_input_targets(
+pub(super) fn synchronized_input_targets(
     state: &HandlerState,
     target: &PaneTarget,
 ) -> Result<Vec<PaneTarget>, RmuxError> {
@@ -593,6 +786,7 @@ pub(super) async fn write_windows_console_input_action_to_target_io(
                 WindowsConsoleInputAction::Interrupt => {
                     rmux_pty::send_windows_console_interrupt(pid)
                 }
+                WindowsConsoleInputAction::Noop => Ok(()),
             })
             .await
             .map_err(|error| RmuxError::Server(format!("pane console input task failed: {error}")))?
@@ -869,7 +1063,7 @@ mod windows_tests {
             ))
         );
         assert_eq!(
-            super::windows_console_input_for_attached_key(WindowsConsoleKeyEvent::ctrl_c()),
+            super::windows_console_input_for_attached_key_event(WindowsConsoleKeyEvent::ctrl_c()),
             super::WindowsConsoleInputAction::KeyThenInterrupt(WindowsConsoleKeyEvent::ctrl_c())
         );
         assert_eq!(
@@ -918,6 +1112,34 @@ mod windows_tests {
         assert_eq!(
             super::WindowsConsoleInputAction::Interrupt.deferred(),
             DeferredInitialPaneConsoleInputAction::Interrupt
+        );
+        assert_eq!(
+            super::WindowsConsoleInputAction::Noop.deferred(),
+            DeferredInitialPaneConsoleInputAction::Noop
+        );
+    }
+
+    #[test]
+    fn windows_ctrl_d_shell_detection_prefers_explicit_start_command() {
+        assert_eq!(
+            super::command_prefers_windows_cmd_console_ctrl_d(&["cmd.exe /D /Q /K".to_owned()]),
+            Some(true)
+        );
+        assert_eq!(
+            super::command_prefers_windows_cmd_console_ctrl_d(&[
+                "pwsh.exe -NoLogo -NoProfile".to_owned()
+            ]),
+            Some(false)
+        );
+        assert_eq!(
+            super::command_prefers_windows_cmd_console_ctrl_d(&[
+                "powershell.exe -NoLogo -NoProfile".to_owned()
+            ]),
+            Some(false)
+        );
+        assert_eq!(
+            super::command_prefers_windows_cmd_console_ctrl_d(&["python.exe".to_owned()]),
+            None
         );
     }
 }

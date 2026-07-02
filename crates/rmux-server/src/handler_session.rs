@@ -653,6 +653,7 @@ impl RequestHandler {
                 crate::pane_terminals::DeferredInitialPaneConsoleInputAction::Interrupt => {
                     rmux_pty::send_windows_console_interrupt(pane_pid)
                 }
+                crate::pane_terminals::DeferredInitialPaneConsoleInputAction::Noop => Ok(()),
             };
             match result {
                 Ok(()) => return Ok(()),

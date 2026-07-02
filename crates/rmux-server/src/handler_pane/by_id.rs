@@ -9,7 +9,7 @@ use super::super::{prepare_lifecycle_event, RequestHandler};
 #[cfg(windows)]
 use super::pane_io_encoding::{
     prepare_pane_console_input_write, tokens_emulate_windows_cmd_select_all,
-    tokens_route_windows_control_as_pty_bytes, windows_console_input_for_tokens,
+    tokens_route_windows_control_as_pty_bytes, windows_console_input_for_target_tokens,
     write_windows_console_input_action_to_target_io,
 };
 #[cfg(windows)]
@@ -64,7 +64,7 @@ impl RequestHandler {
                     Err(error) => return Response::Error(ErrorResponse { error }),
                 }
                 if let Some((action, console_bytes)) =
-                    windows_console_input_for_tokens(&request.keys, 1)
+                    windows_console_input_for_target_tokens(&state, &target, &request.keys, 1)
                 {
                     if tokens_route_windows_control_as_pty_bytes(&state, &target, &request.keys) {
                         let write = match prepare_pane_input_write(&mut state, &target, &bytes) {
