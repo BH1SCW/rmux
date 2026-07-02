@@ -1081,6 +1081,8 @@ fn infer_client_utf8_from_env() -> bool {
 #[cfg(windows)]
 const RMUX_CLIENT_SHELL_ENV: &str = "RMUX_CLIENT_SHELL";
 #[cfg(windows)]
+const INTERNAL_CLIENT_SHELL_ENV: &str = "RMUX_INTERNAL_CLIENT_SHELL";
+#[cfg(windows)]
 const INTERNAL_TMUX_COMPAT_ENV: &str = "RMUX_INTERNAL_INVOKED_AS_TMUX";
 
 #[cfg(windows)]
@@ -1106,6 +1108,7 @@ where
         })
         .filter(|(name, _)| !name.starts_with('='))
         .filter(|(name, _)| !name.eq_ignore_ascii_case(RMUX_CLIENT_SHELL_ENV))
+        .filter(|(name, _)| !name.eq_ignore_ascii_case(INTERNAL_CLIENT_SHELL_ENV))
         .filter(|(name, _)| !name.eq_ignore_ascii_case(INTERNAL_TMUX_COMPAT_ENV))
         .map(|(name, value)| format!("{name}={value}"))
         .collect::<Vec<_>>();
@@ -1118,7 +1121,7 @@ where
 }
 
 #[cfg(windows)]
-fn invoking_client_shell() -> Option<String> {
+pub(super) fn invoking_client_shell() -> Option<String> {
     let parent_pid = rmux_os::process::parent_pid(std::process::id())?;
     let parent_name = rmux_os::process::command_name(parent_pid)?;
     windows_client_shell_for_parent_name(&parent_name)

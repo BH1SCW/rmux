@@ -461,6 +461,10 @@ fn new_session_tiny_windows_replaces_inherited_client_shell_hint() {
                 OsString::from("1"),
             ),
             (
+                OsString::from("RMUX_INTERNAL_CLIENT_SHELL"),
+                OsString::from("stale-internal.exe"),
+            ),
+            (
                 OsString::from("USERPROFILE"),
                 OsString::from("C:\\Users\\Shadow"),
             ),
@@ -478,6 +482,9 @@ fn new_session_tiny_windows_replaces_inherited_client_shell_hint() {
     assert!(!environment
         .iter()
         .any(|entry| entry == "RMUX_CLIENT_SHELL=stale.exe"));
+    assert!(!environment
+        .iter()
+        .any(|entry| entry.starts_with("RMUX_INTERNAL_CLIENT_SHELL=")));
     assert!(!environment
         .iter()
         .any(|entry| entry.starts_with("RMUX_INTERNAL_INVOKED_AS_TMUX=")));

@@ -148,6 +148,55 @@ fn windows_attach_exit_emits_exited_banner() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn windows_full_helper_client_shell_handoff_starts_power_shell_pane_when_available(
+) -> Result<(), Box<dyn Error>> {
+    let _serial = lock_windows_console_test();
+    if !pwsh_available() {
+        eprintln!("skipping full-helper shell handoff probe because pwsh.exe is unavailable");
+        return Ok(());
+    }
+
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_rmux"));
+    let label = unique_label("win-helper-shell-handoff");
+    let _guard = RmuxServerGuard::new(&binary, label.clone());
+
+    let output = Command::new(&binary)
+        .arg("-L")
+        .arg(&label)
+        .args(["new-session", "-d", "-s", "handoff"])
+        .env("RMUX_INTERNAL_PUBLIC_BINARY_PATH", &binary)
+        .env("RMUX_INTERNAL_CLIENT_SHELL", "pwsh.exe")
+        .output()?;
+    assert!(
+        output.status.success(),
+        "new-session with helper shell handoff failed: {:?}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let current = run_rmux_output(
+        &binary,
+        &label,
+        [
+            "display-message",
+            "-p",
+            "-t",
+            "handoff:0.0",
+            "#{pane_current_command}",
+        ],
+    )?;
+    let command_name = String::from_utf8_lossy(&current.stdout);
+    let command_name = command_name.trim();
+    assert!(
+        command_name.eq_ignore_ascii_case("pwsh.exe") || command_name.eq_ignore_ascii_case("pwsh"),
+        "helper shell handoff should start a PowerShell pane, got {command_name:?}"
+    );
+
+    Ok(())
+}
+
+#[test]
 #[ignore = "timing-sensitive Windows attach latency probe"]
 fn windows_attach_exit_command_returns_under_latency_budget() -> Result<(), Box<dyn Error>> {
     let _serial = lock_windows_console_test();
