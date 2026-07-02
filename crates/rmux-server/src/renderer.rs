@@ -53,7 +53,10 @@ pub(crate) use overlay::{
     PopupRenderSpec,
 };
 pub(crate) use pane_delta::{PaneRenderDelta, PaneRenderDeltaFrame, PaneRenderSnapshot};
-pub(crate) use pane_screen::{render_pane_screen, styled_pane_screen, truncate_rendered_pane_line};
+pub(crate) use pane_screen::{
+    render_pane_screen, render_pane_screen_preserving_prompt_cursor, styled_pane_screen,
+    truncate_rendered_pane_line,
+};
 #[cfg(test)]
 use status::status_bar_runs;
 use status::{

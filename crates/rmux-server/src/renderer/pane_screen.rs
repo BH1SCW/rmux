@@ -16,6 +16,43 @@ pub(crate) fn render_pane_screen(
     pane: &Pane,
     screen: &Screen,
 ) -> Vec<u8> {
+    render_pane_screen_with_cursor_restore(
+        session,
+        options,
+        pane,
+        screen,
+        PaneScreenCursorRestore::Pane,
+    )
+}
+
+pub(crate) fn render_pane_screen_preserving_prompt_cursor(
+    session: &Session,
+    options: &OptionStore,
+    pane: &Pane,
+    screen: &Screen,
+) -> Vec<u8> {
+    render_pane_screen_with_cursor_restore(
+        session,
+        options,
+        pane,
+        screen,
+        PaneScreenCursorRestore::Prompt,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum PaneScreenCursorRestore {
+    Pane,
+    Prompt,
+}
+
+fn render_pane_screen_with_cursor_restore(
+    session: &Session,
+    options: &OptionStore,
+    pane: &Pane,
+    screen: &Screen,
+    cursor_restore: PaneScreenCursorRestore,
+) -> Vec<u8> {
     let _render_span = crate::perf_instrument::span("render_compose")
         .with_str("site", "pane_screen")
         .with_u64("pane_id", u64::from(pane.id().as_u32()))
@@ -74,9 +111,12 @@ pub(crate) fn render_pane_screen(
         }
     }
     frame.extend_from_slice(b"\x1b[0m\x1b[u");
-    frame.extend_from_slice(
-        final_pane_cursor_state(screen, pane_geometry, geometry.content_y_offset).as_slice(),
-    );
+    match cursor_restore {
+        PaneScreenCursorRestore::Pane => frame.extend_from_slice(
+            final_pane_cursor_state(screen, pane_geometry, geometry.content_y_offset).as_slice(),
+        ),
+        PaneScreenCursorRestore::Prompt => frame.extend_from_slice(b"\x1b[?25h"),
+    }
     frame
 }
 
