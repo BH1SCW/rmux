@@ -105,41 +105,16 @@ impl Session {
         inserted_before_target: bool,
     ) -> Result<(), RmuxError> {
         self.ensure_resize_target(window_index, new_pane_index)?;
-        let size = size.max(1);
-        if inserted_before_target {
-            return self.resize_pane_to_in_window(window_index, new_pane_index, direction, size);
-        }
-
         let window = self
-            .window_at(window_index)
+            .window_at_mut(window_index)
             .expect("addressed session window must exist");
-        let Some(new_position) = window.pane_position(new_pane_index) else {
-            return Err(invalid_pane_target(
-                &self.name,
-                window_index,
-                new_pane_index,
-                "pane index does not exist in session",
-            ));
-        };
-        let Some(target_position) = new_position.checked_sub(1) else {
-            return self.resize_pane_to_in_window(window_index, new_pane_index, direction, size);
-        };
-        let target_pane_index = window.panes()[target_position].index();
-        let target_geometry = window.panes()[target_position].geometry();
-        let new_geometry = window.panes()[new_position].geometry();
-        let target_size = match direction {
-            SplitDirection::Vertical => u32::from(target_geometry.cols()),
-            SplitDirection::Horizontal => u32::from(target_geometry.rows()),
-        };
-        let new_current_size = match direction {
-            SplitDirection::Vertical => u32::from(new_geometry.cols()),
-            SplitDirection::Horizontal => u32::from(new_geometry.rows()),
-        };
-        let combined_cells = target_size
-            .saturating_add(new_current_size)
-            .saturating_add(1);
-        let target_size = combined_cells.saturating_sub(1).saturating_sub(size).max(1);
-        self.resize_pane_to_in_window(window_index, target_pane_index, direction, target_size)
+        let _ = window.resize_new_split_pane_to(
+            new_pane_index,
+            direction,
+            size,
+            inserted_before_target,
+        );
+        Ok(())
     }
 
     /// Toggles zoom for the addressed pane's window.

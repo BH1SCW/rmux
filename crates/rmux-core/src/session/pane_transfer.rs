@@ -241,8 +241,20 @@ impl Session {
             .map(|pane| pane.index())
             .expect("moved pane must survive cross-window join");
         if let Some(requested_size) = requested_size {
-            let _ =
-                target_window.resize_pane_to(moved_pane_index, options.direction, requested_size);
+            if options.full_size {
+                let _ = target_window.resize_pane_to(
+                    moved_pane_index,
+                    options.direction,
+                    requested_size,
+                );
+            } else {
+                let _ = target_window.resize_new_split_pane_to(
+                    moved_pane_index,
+                    options.direction,
+                    requested_size,
+                    options.before,
+                );
+            }
         }
 
         let source_was_empty = source_window.pane_count() == 0;

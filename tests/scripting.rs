@@ -1582,6 +1582,25 @@ fn pane_died_hook_fires_for_remain_on_exit_pane() -> Result<(), Box<dyn Error>> 
     Ok(())
 }
 
+#[test]
+fn window_unlinked_hook_fires_when_last_pane_exits() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("window-unlinked-last-pane-exit")?;
+    let _daemon = harness.start_hidden_daemon()?;
+
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha", "-n", "keep"])?);
+    assert_success(&harness.run(&[
+        "set-hook",
+        "-g",
+        "window-unlinked",
+        "set-buffer -b unlinked yes",
+    ])?);
+    assert_success(&harness.run(&["new-window", "-d", "-t", "alpha:1", "-n", "gone", "exit 0"])?);
+
+    wait_for_buffer(&harness, "unlinked", "yes")?;
+
+    Ok(())
+}
+
 fn wait_for_buffer(
     harness: &CliHarness,
     buffer: &str,

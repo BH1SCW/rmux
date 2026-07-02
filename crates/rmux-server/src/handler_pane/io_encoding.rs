@@ -264,12 +264,11 @@ pub(super) fn windows_console_input_for_target_tokens(
     tokens: &[String],
     repeat_count: usize,
 ) -> Option<(WindowsConsoleInputAction, Vec<u8>)> {
-    if tokens_are_windows_ctrl_d(tokens) {
-        if !target_routes_windows_ctrl_d_as_posix_eot(state, target)
-            && !target_uses_windows_cmd_console_ctrl_d(state, target)
-        {
-            return Some((WindowsConsoleInputAction::Noop, Vec::new()));
-        }
+    if tokens_are_windows_ctrl_d(tokens)
+        && !target_routes_windows_ctrl_d_as_posix_eot(state, target)
+        && !target_uses_windows_cmd_console_ctrl_d(state, target)
+    {
+        return Some((WindowsConsoleInputAction::Noop, Vec::new()));
     }
 
     let ctrl_d = if target_uses_windows_cmd_console_ctrl_d(state, target) {
@@ -440,7 +439,7 @@ fn target_uses_windows_cmd_console_ctrl_d(state: &HandlerState, target: &PaneTar
     if let Some(start_command_is_cmd) = pane_id_for_input_target(state, target)
         .ok()
         .and_then(|pane_id| state.pane_start_command_for_id(pane_id))
-        .and_then(|command| command_prefers_windows_cmd_console_ctrl_d(&command))
+        .and_then(command_prefers_windows_cmd_console_ctrl_d)
     {
         return start_command_is_cmd;
     }

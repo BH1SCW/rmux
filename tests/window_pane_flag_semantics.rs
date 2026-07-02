@@ -973,6 +973,57 @@ fn same_window_join_and_move_pane_size_matches_tmux_target_side() -> Result<(), 
 }
 
 #[test]
+fn cross_window_join_and_move_pane_size_preserves_non_target_neighbor() -> Result<(), Box<dyn Error>>
+{
+    for command in ["join-pane", "move-pane"] {
+        let harness = CliHarness::new(&format!("cross-window-{command}-non-target-neighbor-size"))?;
+        let _cleanup = harness.auto_start_cleanup()?;
+
+        let run = |args: &[&str]| {
+            harness.run_with(args, |process| {
+                process.env(BINARY_OVERRIDE_ENV, harness.launcher_path());
+            })
+        };
+
+        assert_success(&run(&[
+            "new-session",
+            "-d",
+            "-x",
+            "200",
+            "-y",
+            "50",
+            "-s",
+            "s",
+            "-n",
+            "target",
+        ])?);
+        assert_success(&run(&["split-window", "-h", "-t", "s:0.0"])?);
+        assert_success(&run(&["new-window", "-d", "-t", "s:1", "-n", "source"])?);
+
+        assert_success(&run(&[
+            command, "-h", "-l", "30", "-s", "s:1.0", "-t", "s:0.0",
+        ])?);
+
+        let panes = run(&[
+            "list-panes",
+            "-t",
+            "s:0",
+            "-F",
+            "#{pane_index}:#{pane_width}x#{pane_height}:#{pane_active}",
+        ])?;
+        assert_eq!(panes.status.code(), Some(0), "{command}");
+        assert_eq!(
+            stdout(&panes),
+            "0:69x50:0\n1:30x50:1\n2:99x50:0\n",
+            "{command}"
+        );
+        assert!(stderr(&panes).is_empty(), "{command}");
+    }
+
+    Ok(())
+}
+
+#[test]
 fn detached_swap_pane_selects_source_at_target_position_like_tmux() -> Result<(), Box<dyn Error>> {
     let harness = CliHarness::new("detached-swap-pane-active-target")?;
     let _cleanup = harness.auto_start_cleanup()?;

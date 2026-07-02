@@ -70,6 +70,7 @@ fn mouse_context(x: u32, y: u16) -> CopyModeCommandContext {
         mouse: Some(CopyModeMouseContext {
             content_x: x,
             content_y: y,
+            selection_anchor: None,
             scroll_y: y,
             slider_mpos: -1,
         }),

@@ -352,8 +352,12 @@ pub(super) fn source_inputs_for_path(
         return Err(no_such_source_file(path));
     }
 
+    let skip_glob_directories = source_path_has_glob_metachars(path);
     let mut inputs = Vec::new();
     for entry in entries {
+        if skip_glob_directories && source_entry_is_directory(&entry) {
+            continue;
+        }
         match read_source_entry(&entry, read_policy) {
             Ok(contents) => inputs.push(SourceInput {
                 current_file: source_entry_display_path(&entry),
@@ -372,6 +376,16 @@ pub(super) fn source_inputs_for_path(
     }
 
     Ok(inputs)
+}
+
+fn source_path_has_glob_metachars(path: &str) -> bool {
+    path.chars().any(|ch| matches!(ch, '*' | '?' | '[' | ']'))
+}
+
+fn source_entry_is_directory(entry: &Path) -> bool {
+    fs::metadata(entry)
+        .map(|metadata| metadata.file_type().is_dir())
+        .unwrap_or(false)
 }
 
 fn source_io_error_message(error: &io::Error) -> String {
@@ -733,6 +747,39 @@ mod tests {
             error.to_string().contains("Is a directory"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn strict_source_glob_skips_directories_and_reads_regular_entries() {
+        let root = temp_source_path("glob-with-directory-strict-source");
+        std::fs::create_dir(&root).expect("create glob source root");
+        let first = root.join("a.conf");
+        let second = root.join("b.conf");
+        let directory = root.join("nested");
+        std::fs::write(&first, "set -g @a yes\n").expect("write first source");
+        std::fs::write(&second, "set -g @b yes\n").expect("write second source");
+        std::fs::create_dir(&directory).expect("create directory glob match");
+
+        let inputs = source_inputs_for_path(
+            &format!("{}/*", root.to_string_lossy()),
+            None,
+            false,
+            None,
+            SourceReadPolicy::Strict,
+        )
+        .expect("strict glob source should skip matched directories");
+        let _ = std::fs::remove_file(&first);
+        let _ = std::fs::remove_file(&second);
+        let _ = std::fs::remove_dir(&directory);
+        let _ = std::fs::remove_dir(&root);
+
+        let contents = inputs
+            .iter()
+            .map(|input| input.contents.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(inputs.len(), 2);
+        assert!(contents.contains(&"set -g @a yes\n"));
+        assert!(contents.contains(&"set -g @b yes\n"));
     }
 
     #[cfg(unix)]

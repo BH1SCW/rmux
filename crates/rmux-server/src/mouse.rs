@@ -410,9 +410,32 @@ pub(crate) fn copy_mode_mouse_context(
     Some(CopyModeMouseContext {
         content_x,
         content_y,
+        selection_anchor: None,
         scroll_y,
         slider_mpos,
     })
+}
+
+pub(crate) fn copy_mode_mouse_drag_start_context(
+    event: &AttachedMouseEvent,
+    pane: PaneGeometry,
+    slider_mpos: i32,
+) -> Option<CopyModeMouseContext> {
+    const MOUSE_MASK_DRAG: u16 = 32;
+
+    let mut current = copy_mode_mouse_context(event, pane, slider_mpos)?;
+    if event.raw.b & MOUSE_MASK_DRAG == 0 {
+        return Some(current);
+    }
+
+    let mut anchor_event = event.clone();
+    anchor_event.raw.b = event.raw.lb;
+    anchor_event.raw.sgr_b = event.raw.lb;
+    anchor_event.raw.x = event.raw.lx;
+    anchor_event.raw.y = event.raw.ly;
+    let anchor = copy_mode_mouse_context(&anchor_event, pane, slider_mpos)?;
+    current.selection_anchor = Some((anchor.content_x, anchor.content_y));
+    Some(current)
 }
 
 fn is_mouse_move(raw: MouseForwardEvent) -> bool {
