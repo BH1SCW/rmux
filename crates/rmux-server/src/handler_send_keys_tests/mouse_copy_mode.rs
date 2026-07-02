@@ -250,6 +250,27 @@ async fn copy_mode_mouse_drag_start_anchors_on_press_cell() {
     );
 }
 
+#[cfg(unix)]
+fn quiet_copy_mode_fixture_command() -> Vec<String> {
+    vec!["/bin/sh".to_owned(), "-c".to_owned(), "sleep 60".to_owned()]
+}
+
+#[cfg(windows)]
+fn quiet_copy_mode_fixture_command() -> Vec<String> {
+    let system_root =
+        std::env::var_os("SystemRoot").unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+    let cmd = std::path::PathBuf::from(system_root)
+        .join("System32")
+        .join("cmd.exe");
+    vec![
+        cmd.to_string_lossy().into_owned(),
+        "/d".to_owned(),
+        "/q".to_owned(),
+        "/c".to_owned(),
+        "ping -n 120 127.0.0.1 >NUL".to_owned(),
+    ]
+}
+
 #[tokio::test]
 async fn copy_mode_single_motion_drag_copies_from_press_to_motion_cell() {
     let handler = RequestHandler::new();
@@ -259,12 +280,25 @@ async fn copy_mode_single_motion_drag_copies_from_press_to_motion_cell() {
     let size = TerminalSize { cols: 20, rows: 5 };
 
     let created = handler
-        .handle(Request::NewSession(NewSessionRequest {
-            session_name: alpha.clone(),
+        .handle(Request::NewSessionExt(Box::new(NewSessionExtRequest {
+            session_name: Some(alpha.clone()),
+            working_directory: None,
             detached: true,
             size: Some(size),
             environment: None,
-        }))
+            group_target: None,
+            attach_if_exists: false,
+            detach_other_clients: false,
+            kill_other_clients: false,
+            flags: None,
+            window_name: None,
+            print_session_info: false,
+            print_format: None,
+            command: Some(quiet_copy_mode_fixture_command()),
+            process_command: None,
+            client_environment: None,
+            skip_environment_update: false,
+        })))
         .await;
     assert!(matches!(created, Response::NewSession(_)));
     replace_transcript_contents(&handler, &target, size, b"ABCDEF\r\n").await;
