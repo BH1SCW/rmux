@@ -281,10 +281,14 @@ fn status_format_array_default_resolves_tmux_entries_in_snapshot() {
     let value = snapshot
         .get(&OptionName::StatusFormat)
         .expect("status-format must be in snapshot");
-    assert!(value.contains("#[align=left"), "missing status line entry");
     assert!(
-        value.contains("#[align=centre]"),
-        "missing pane-mode status entry"
+        value.contains("#[align=left range=left"),
+        "missing primary status line entry"
+    );
+    assert!(value.contains("#{P:"), "missing pane status-format entry");
+    assert!(
+        value.contains("#{S:"),
+        "missing session status-format entry"
     );
 }
 
@@ -364,12 +368,12 @@ fn frozen_registry_scope_counts_match_tmux_partitioning() {
         .filter(|entry| entry.scope_mask() == (registry::SCOPE_WINDOW | registry::SCOPE_PANE))
         .count();
 
-    // tmux frozen: 25 server, 54 session, 67 window (49 window-only + 18 window|pane)
+    // tmux 3.7b frozen: 25 server, 54 session, 70 window (52 window-only + 18 window|pane)
     assert_eq!(server_count, 25, "server options");
     assert_eq!(session_count, 54, "session options");
     assert_eq!(
         window_only_count + window_pane_count,
-        67,
+        70,
         "window options total"
     );
     assert_eq!(window_pane_count, 18, "window|pane dual-scope options");

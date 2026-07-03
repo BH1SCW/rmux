@@ -79,3 +79,20 @@ Test/fixture: `src/cli_args_tests/pane_io.rs` covers parser acceptance only.
 Inventory impact: command signatures may accept the tmux flag for compatibility,
 but UI/runtime scrollbar behavior must stay unadvertised until implemented and
 tested in its own scoped change.
+
+### C-D34: copy-mode line-number gutters are deferred
+
+tmux 3.7b exposes `copy-mode-line-numbers`,
+`copy-mode-line-number-style`, and `copy-mode-current-line-number-style`.
+RMUX 0.9.0 Lot 6 registers these options with tmux 3.7b defaults so existing
+configuration files and `show-options` output do not fail, but the copy-mode
+screen renderer does not yet draw line-number gutters for non-`off` values.
+
+Test/fixture: `crates/rmux-core/src/options/tests/registry_metadata.rs`
+locks the accepted option names and tmux 3.7b default values. Rendering tests
+in Lot 6 continue to cover the default `off` behavior only.
+
+Inventory impact: RMUX may list these options as accepted options for config
+compatibility, but user-facing docs and help must not claim line-number gutter
+rendering until the copy-mode renderer accepts window options and has
+oracle-backed render tests.

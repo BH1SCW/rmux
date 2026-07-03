@@ -93,6 +93,51 @@ fn default_store_keeps_prefix_meta_layout_bindings() {
 }
 
 #[test]
+fn default_store_matches_tmux37_lot6_root_and_copy_bindings() {
+    let store = KeyBindingStore::default();
+    for (table, key, expected) in [
+        ("root", "MouseDown1Status", "switch-client -t ="),
+        (
+            "root",
+            "WheelUpPane",
+            r##"if-shell -F "#{||:#{alternate_on},#{pane_in_mode},#{mouse_any_flag}}" { send-keys -M } { copy-mode -e }"##,
+        ),
+        ("root", "C-MouseDown1Pane", "swap-pane -s @"),
+        ("root", "C-MouseDown1Status", "swap-window -t @"),
+        (
+            "root",
+            "MouseDown1ScrollbarUp",
+            r##"if-shell -F -t = "#{pane_in_mode}" { send-keys -X page-up } { copy-mode -u }"##,
+        ),
+        (
+            "root",
+            "MouseDown1ScrollbarDown",
+            r##"if-shell -F -t = "#{pane_in_mode}" { send-keys -X page-down } { copy-mode -d }"##,
+        ),
+        (
+            "root",
+            "MouseDrag1ScrollbarSlider",
+            r##"if-shell -F -t = "#{pane_in_mode}" { send-keys -X scroll-to-mouse } { copy-mode -S }"##,
+        ),
+        ("root", "MouseDown1Control8", "resize-pane -Z"),
+        (
+            "root",
+            "MouseDown1Control9",
+            r#"display-menu -O -T "Kill pane #{pane_index}?" -t = -x M -y M Yes y { kill-pane -t = } No n {  }"#,
+        ),
+        ("copy-mode", "C-l", "send-keys -X recentre-top-bottom"),
+        ("copy-mode", "M-l", "send-keys -X cursor-centre-horizontal"),
+    ] {
+        let binding = store
+            .list_bindings(Some(table), KeyBindingSortOrder::Key, false)
+            .into_iter()
+            .find(|binding| binding.key_string() == key)
+            .unwrap_or_else(|| panic!("missing default {table} binding for {key}"));
+        assert_eq!(binding.command_string(), expected, "{table} {key}");
+    }
+}
+
+#[test]
 fn reset_restores_defaults_from_snapshot() {
     let mut store = KeyBindingStore::default();
     let original = store

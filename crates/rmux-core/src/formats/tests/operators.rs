@@ -301,7 +301,7 @@ fn expression_non_finite_comparisons_match_tmux_sentinel() {
 }
 
 #[test]
-fn boolean_and_matches_tmux_3_4_binary_semantics() {
+fn boolean_and_matches_tmux_3_7_variadic_semantics() {
     assert_eq!(
         render_template(
             "#{&&:#{window_active},#{session_name},#{window_panes}}",
@@ -314,7 +314,7 @@ fn boolean_and_matches_tmux_3_4_binary_semantics() {
             "#{&&:#{window_active},#{window_last_flag},#{session_name}}",
             &StaticWindowValues
         ),
-        "1"
+        "0"
     );
     assert_eq!(
         render_template(
@@ -323,23 +323,24 @@ fn boolean_and_matches_tmux_3_4_binary_semantics() {
         ),
         "0"
     );
-    assert_eq!(render_template("#{&&:1}", &StaticWindowValues), "");
+    assert_eq!(render_template("#{&&:}", &StaticWindowValues), "0");
+    assert_eq!(render_template("#{&&:1}", &StaticWindowValues), "1");
     assert_eq!(render_template("#{&&:1,1,1}", &StaticWindowValues), "1");
-    assert_eq!(render_template("#{&&:1,1,0}", &StaticWindowValues), "1");
+    assert_eq!(render_template("#{&&:1,1,0}", &StaticWindowValues), "0");
     assert_eq!(
         render_template("#{&&:1,#{&&:1,0},1}", &StaticWindowValues),
-        "1"
+        "0"
     );
 }
 
 #[test]
-fn boolean_or_matches_tmux_3_4_binary_semantics() {
+fn boolean_or_matches_tmux_3_7_variadic_semantics() {
     assert_eq!(
         render_template(
             "#{||:#{window_last_flag},#{missing},#{missing2}}",
             &StaticWindowValues
         ),
-        "1"
+        "0"
     );
     assert_eq!(
         render_template(
@@ -348,13 +349,14 @@ fn boolean_or_matches_tmux_3_4_binary_semantics() {
         ),
         "1"
     );
-    assert_eq!(render_template("#{||:0}", &StaticWindowValues), "");
-    assert_eq!(render_template("#{||:1}", &StaticWindowValues), "");
-    assert_eq!(render_template("#{||:0,0,0}", &StaticWindowValues), "1");
+    assert_eq!(render_template("#{||:}", &StaticWindowValues), "0");
+    assert_eq!(render_template("#{||:0}", &StaticWindowValues), "0");
+    assert_eq!(render_template("#{||:1}", &StaticWindowValues), "1");
+    assert_eq!(render_template("#{||:0,0,0}", &StaticWindowValues), "0");
     assert_eq!(render_template("#{||:0,1,0}", &StaticWindowValues), "1");
     assert_eq!(
         render_template("#{||:0,#{||:0,0},0}", &StaticWindowValues),
-        "1"
+        "0"
     );
 }
 

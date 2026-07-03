@@ -101,12 +101,21 @@ pub(crate) fn layout_for_session(
             Some("off")
         );
     let (status_at, status_lines) = if status_enabled {
+        let status_lines = status_line_count(
+            state
+                .options
+                .resolve(Some(session_name), OptionName::Status),
+            window.size().rows,
+        );
         match state
             .options
             .resolve(Some(session_name), OptionName::StatusPosition)
         {
-            Some("top") => (Some(0), 1),
-            _ => (Some(window.size().rows.saturating_sub(1)), 1),
+            Some("top") => (Some(0), status_lines),
+            _ => (
+                Some(window.size().rows.saturating_sub(status_lines)),
+                status_lines,
+            ),
         }
     } else {
         (None, 0)
@@ -608,6 +617,14 @@ fn parse_scrollbar_style(value: Option<&str>) -> (u16, u16) {
         }
     }
     (width, pad)
+}
+
+fn status_line_count(status: Option<&str>, rows: u16) -> u16 {
+    let requested = match status {
+        Some("on") | None => 1,
+        Some(value) => value.parse::<u16>().unwrap_or(1),
+    };
+    requested.clamp(1, rows)
 }
 
 #[cfg(test)]

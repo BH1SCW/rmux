@@ -444,6 +444,7 @@ async fn copy_mode_command_table_dispatches_all_tmux_commands() {
         ("rectangle-off", &[]),
         ("rectangle-toggle", &[]),
         ("refresh-from-pane", &[]),
+        ("recentre-top-bottom", &[]),
         ("scroll-bottom", &[]),
         ("scroll-down", &[]),
         ("scroll-down-and-cancel", &[]),

@@ -233,10 +233,10 @@ fn escaped_comma_inside_conditional_value() {
 
 #[test]
 fn escaped_comma_in_boolean_operand() {
-    // tmux 3.4 requires a real top-level comma for boolean operators.
+    // Escaped commas stay inside a single truthy operand.
     assert_eq!(
         render_template("#{||:hello#,world}", &StaticWindowValues),
-        ""
+        "1"
     );
 }
 
