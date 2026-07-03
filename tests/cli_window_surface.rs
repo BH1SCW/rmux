@@ -1949,20 +1949,18 @@ fn select_layout_old_flag_reapplies_the_saved_layout() -> Result<(), Box<dyn Err
 }
 
 #[test]
-fn select_layout_rejects_mirrored_layout_names_like_tmux() -> Result<(), Box<dyn Error>> {
+fn select_layout_accepts_mirrored_layout_names_like_tmux() -> Result<(), Box<dyn Error>> {
     let _guard = window_surface_guard();
-    let harness = CliHarness::new("select-layout-mirrored-rejected")?;
+    let harness = CliHarness::new("select-layout-mirrored-accepted")?;
     let mut daemon = harness.start_hidden_daemon()?;
 
     assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
-    let output = harness.run(&["select-layout", "-t", "alpha:0", "main-horizontal-mirrored"])?;
-
-    assert_eq!(output.status.code(), Some(1));
-    assert!(stdout(&output).is_empty());
-    assert_eq!(
-        stderr(&output),
-        "invalid layout: main-horizontal-mirrored\n"
-    );
+    for layout in ["main-horizontal-mirrored", "main-vertical-mirrored"] {
+        let output = harness.run(&["select-layout", "-t", "alpha:0", layout])?;
+        assert_eq!(output.status.code(), Some(0), "layout={layout}");
+        assert!(stdout(&output).is_empty(), "layout={layout}");
+        assert!(stderr(&output).is_empty(), "layout={layout}");
+    }
 
     terminate_child(daemon.child_mut())?;
     Ok(())

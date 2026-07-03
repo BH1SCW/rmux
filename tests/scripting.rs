@@ -157,15 +157,15 @@ fn source_file_commands_follow_implicit_selected_window_context() -> Result<(), 
 }
 
 #[test]
-fn run_shell_dash_e_is_rejected_like_tmux() -> Result<(), Box<dyn Error>> {
+fn run_shell_dash_e_merges_stderr_like_tmux37() -> Result<(), Box<dyn Error>> {
     let harness = CliHarness::new("run-shell-stderr")?;
     let _daemon = harness.start_hidden_daemon()?;
 
     let output = harness.run(&["run-shell", "-E", "printf err >&2"])?;
 
-    assert_eq!(output.status.code(), Some(1));
-    assert!(stdout(&output).is_empty());
-    assert_eq!(stderr(&output), "command run-shell: unknown flag -E\n");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout(&output), "err");
+    assert!(stderr(&output).is_empty());
     Ok(())
 }
 
@@ -191,11 +191,8 @@ fn run_shell_preserves_spaced_path_arguments() -> Result<(), Box<dyn Error>> {
 
     let output = harness.run(&[
         "run-shell",
-        "env",
-        "-C",
-        harness.tmpdir().to_str().expect("utf-8 test path"),
-        "touch",
-        "name with spaces",
+        "touch \"#{1}\"",
+        spaced_path.to_str().expect("utf-8 test path"),
     ])?;
 
     assert_eq!(output.status.code(), Some(0));
@@ -396,8 +393,9 @@ fn if_shell_nested_run_shell_preserves_spaced_path_arguments() -> Result<(), Box
     let _daemon = harness.start_hidden_daemon()?;
     let spaced_path = harness.tmpdir().join("nested name with spaces");
     let nested_command = format!(
-        "run-shell env -C {} touch 'nested name with spaces'",
-        harness.tmpdir().display()
+        "run-shell {} {}",
+        shell_quote_str("touch \"#{1}\""),
+        shell_quote(&spaced_path)
     );
 
     let output = harness.run(&["if-shell", "-F", "1", &nested_command])?;
@@ -459,7 +457,7 @@ fn source_file_reports_invalid_command_flags_on_stdout_with_line_prefix(
     let config = harness.tmpdir().join("unsupported-command-flags.conf");
     fs::write(
         &config,
-        "capture-pane -M\nchoose-tree -y 1\nlist-keys -O name\nlist-keys -Oname\nlist-clients -r\nlist-buffers -O name\n",
+        "capture-pane -Z\nchoose-tree -y 1\nlist-clients -Q\nlist-buffers -Q\n",
     )?;
 
     let output = harness.run(&["source-file", config.to_str().expect("utf-8 config path")])?;
@@ -468,9 +466,7 @@ fn source_file_reports_invalid_command_flags_on_stdout_with_line_prefix(
     assert_eq!(
         stdout(&output),
         format!(
-            "{}:1: command capture-pane: unknown flag -M\n{}:2: command choose-tree: unknown flag -y\n{}:3: command list-keys: unknown flag -O\n{}:4: command list-keys: unknown flag -O\n{}:5: command list-clients: unknown flag -r\n{}:6: command list-buffers: unknown flag -O\n",
-            config.display(),
-            config.display(),
+            "{}:1: command capture-pane: unknown flag -Z\n{}:2: command choose-tree: unknown flag -y\n{}:3: command list-clients: unknown flag -Q\n{}:4: command list-buffers: unknown flag -Q\n",
             config.display(),
             config.display(),
             config.display(),

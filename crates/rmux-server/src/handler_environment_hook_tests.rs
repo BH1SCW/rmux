@@ -347,6 +347,7 @@ async fn session_closed_hooks_fire_before_session_scope_is_removed() {
                 target: session_name("alpha"),
                 kill_all_except_target: false,
                 clear_alerts: false,
+                kill_group: false,
             }))
             .await,
         Response::KillSession(rmux_proto::KillSessionResponse { existed: true })
@@ -562,6 +563,7 @@ async fn session_scoped_mutations_require_live_sessions_and_are_cleared_on_kill(
                 target: session_name("alpha"),
                 kill_all_except_target: false,
                 clear_alerts: false,
+                kill_group: false,
             }))
             .await,
         Response::KillSession(rmux_proto::KillSessionResponse { existed: true })

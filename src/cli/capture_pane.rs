@@ -46,7 +46,7 @@ pub(super) fn capture_pane_request(
         escape_ansi: args.escape_ansi,
         escape_sequences: args.escape_sequences,
         join_wrapped: args.join_wrapped,
-        use_mode_screen: false,
+        use_mode_screen: args.use_mode_screen,
         preserve_trailing_spaces: args.preserve_trailing_spaces,
         do_not_trim_spaces: args.do_not_trim_spaces,
         pending_input: args.pending_input,

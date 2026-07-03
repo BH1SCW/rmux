@@ -79,6 +79,7 @@ async fn windows_daemon_empty_session_requests_match_unix_semantics() -> io::Res
                 target,
                 kill_all_except_target: false,
                 clear_alerts: false,
+                kill_group: false,
             }),
         )?;
 

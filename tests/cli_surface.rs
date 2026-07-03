@@ -411,14 +411,15 @@ fn list_keys_help_and_inventory_match_supported_flags() -> Result<(), Box<dyn Er
 
     let help = harness.run(&["list-keys", "--help"])?;
     assert_eq!(help.status.code(), Some(0));
-    assert!(!stdout(&help).contains("-F <FORMAT>"));
-    assert!(!stdout(&help).contains("-O <SORT_ORDER>"));
-    assert!(!stdout(&help).contains("-r"));
+    assert!(stdout(&help).contains("-F <FORMAT>"));
+    assert!(stdout(&help).contains("-O <SORT_ORDER>"));
+    assert!(stdout(&help).contains("-r"));
 
     let inventory = harness.run(&["list-commands", "list-keys"])?;
     assert_eq!(inventory.status.code(), Some(0));
-    assert!(!stdout(&inventory).contains("[-F format]"));
-    assert!(!stdout(&inventory).contains("[-O"));
+    assert!(stdout(&inventory).contains("[-1aNr]"));
+    assert!(stdout(&inventory).contains("[-F format]"));
+    assert!(stdout(&inventory).contains("[-O order]"));
     assert!(stderr(&inventory).is_empty());
     Ok(())
 }
@@ -821,51 +822,34 @@ fn server_access_missing_user_is_reported_like_tmux() -> Result<(), Box<dyn Erro
 }
 
 #[test]
-fn server_access_target_flag_reports_tmux_unknown_flag() -> Result<(), Box<dyn Error>> {
+fn server_access_target_flag_is_accepted_like_tmux() -> Result<(), Box<dyn Error>> {
     let harness = CliHarness::new("server-access-target-flag")?;
+    let _daemon = harness.start_hidden_daemon()?;
 
-    let output = harness.run(&["server-access", "-t", "%0", "-l"])?;
+    let output = harness.run(&["server-access", "-t", "%0", "-l", "ignored-user"])?;
 
-    assert_eq!(output.status.code(), Some(1));
-    assert!(stdout(&output).is_empty());
-    assert_eq!(stderr(&output), "command server-access: unknown flag -t\n");
-
-    let output_with_user = harness.run(&["server-access", "-t", "%0", "root"])?;
-    assert_eq!(output_with_user.status.code(), Some(1));
-    assert!(stdout(&output_with_user).is_empty());
-    assert_eq!(
-        stderr(&output_with_user),
-        "command server-access: unknown flag -t\n"
-    );
+    assert_eq!(output.status.code(), Some(0));
+    assert!(stderr(&output).is_empty());
     Ok(())
 }
 
 #[test]
-fn tmux_invalid_listing_flags_are_rejected_by_cli_parser() -> Result<(), Box<dyn Error>> {
+fn invalid_listing_flags_are_rejected_by_cli_parser() -> Result<(), Box<dyn Error>> {
     let harness = CliHarness::new("invalid-listing-flags")?;
 
-    for (args, expected) in [
-        (
-            &["list-clients", "-r"][..],
-            "command list-clients: unknown flag -r\n",
-        ),
-        (
-            &["list-buffers", "-O", "name"][..],
-            "command list-buffers: unknown flag -O\n",
-        ),
-        (
-            &["list-keys", "-O", "name"][..],
-            "command list-keys: unknown flag -O\n",
-        ),
-        (
-            &["list-keys", "-F", "#{key_table}"][..],
-            "command list-keys: unknown flag -F\n",
-        ),
+    for args in [
+        &["list-clients", "-Q"][..],
+        &["list-buffers", "-Q"][..],
+        &["list-sessions", "-Q"][..],
     ] {
         let output = harness.run(args)?;
         assert_eq!(output.status.code(), Some(1), "args={args:?}");
         assert!(stdout(&output).is_empty(), "args={args:?}");
-        assert_eq!(stderr(&output), expected, "args={args:?}");
+        assert!(
+            stderr(&output).contains("unexpected argument '-Q'"),
+            "args={args:?}, stderr={}",
+            stderr(&output)
+        );
     }
     Ok(())
 }

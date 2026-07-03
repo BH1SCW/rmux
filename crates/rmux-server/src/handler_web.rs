@@ -483,6 +483,7 @@ impl RequestHandler {
                 target: session_target.name().clone(),
                 kill_all_except_target: false,
                 clear_alerts: false,
+                kill_group: false,
             })
             .await;
         response_to_result(response)

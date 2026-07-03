@@ -891,6 +891,7 @@ mod tests {
             list: false,
             read_only: false,
             write: false,
+            target: None,
             user: Some("someone".to_owned()),
         })
         .expect_err("Windows cannot safely map server-access users to Unix UIDs");
@@ -909,6 +910,7 @@ mod tests {
             list: true,
             read_only: false,
             write: false,
+            target: None,
             user: None,
         })
         .expect("server-access -l remains read-only and portable");

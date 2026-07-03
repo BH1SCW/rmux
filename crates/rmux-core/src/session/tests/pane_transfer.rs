@@ -329,6 +329,66 @@ fn swap_panes_across_windows_clears_last_pane_references_to_swapped_out_panes() 
 }
 
 #[test]
+fn swap_panes_across_windows_allows_incoming_index_collision() {
+    let mut session = Session::new(
+        session_name("alpha"),
+        TerminalSize {
+            cols: 120,
+            rows: 40,
+        },
+    );
+    session
+        .split_active_pane()
+        .expect("window 0 split succeeds");
+    session
+        .insert_window_with_initial_pane(
+            1,
+            TerminalSize {
+                cols: 120,
+                rows: 40,
+            },
+        )
+        .expect("window 1 insert succeeds");
+    session
+        .split_pane_in_window(1, 0)
+        .expect("window 1 split succeeds");
+
+    let source_id = session.pane_id_in_window(0, 1).expect("source pane exists");
+    let target_id = session.pane_id_in_window(1, 0).expect("target pane exists");
+
+    session
+        .swap_panes(
+            SessionPaneTarget::new(0, 1),
+            SessionPaneTarget::new(1, 0),
+            PaneSwapOptions::new(false, false),
+        )
+        .expect("cross-window swap succeeds despite temporary index collision");
+
+    assert_eq!(session.pane_id_in_window(0, 1), Some(target_id));
+    assert_eq!(session.pane_id_in_window(1, 0), Some(source_id));
+    assert_eq!(
+        session
+            .window_at(0)
+            .expect("window 0 exists")
+            .panes()
+            .iter()
+            .map(|pane| pane.index())
+            .collect::<Vec<_>>(),
+        vec![0, 1]
+    );
+    assert_eq!(
+        session
+            .window_at(1)
+            .expect("window 1 exists")
+            .panes()
+            .iter()
+            .map(|pane| pane.index())
+            .collect::<Vec<_>>(),
+        vec![0, 1]
+    );
+}
+
+#[test]
 fn break_pane_renumbers_the_detached_window_to_pane_zero() {
     let mut session = Session::new(
         session_name("alpha"),

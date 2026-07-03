@@ -430,7 +430,7 @@ fn parse_server_access_args(arguments: Vec<String>) -> Result<ServerAccessArgs, 
             continue;
         }
         for flag in flags.chars() {
-            if !matches!(flag, 'a' | 'd' | 'l' | 'r' | 'w') {
+            if !matches!(flag, 'a' | 'd' | 'l' | 'r' | 't' | 'w') {
                 return Err(clap::Error::raw(
                     clap::error::ErrorKind::UnknownArgument,
                     format!("command server-access: unknown flag -{flag}"),

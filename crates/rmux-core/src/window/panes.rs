@@ -206,12 +206,6 @@ impl Window {
         }
     }
 
-    pub(crate) fn clear_last_pane_reference(&mut self, pane_index: u32) {
-        if self.last_pane == Some(pane_index) {
-            self.last_pane = None;
-        }
-    }
-
     pub(super) fn mark_pane_active(&mut self, pane_index: u32) {
         let next_active_point = self
             .panes

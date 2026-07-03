@@ -44,6 +44,7 @@ fn every_request_variant_round_trips_through_the_frame_codec() {
             target: alpha.clone(),
             kill_all_except_target: false,
             clear_alerts: false,
+            kill_group: false,
         }),
         Request::NewWindow(Box::new(NewWindowRequest {
             target: alpha.clone(),
@@ -396,6 +397,7 @@ fn every_request_variant_round_trips_through_the_frame_codec() {
             list: true,
             read_only: false,
             write: false,
+            target: None,
             user: None,
         }),
         Request::RefreshClient(Box::new(RefreshClientRequest {
@@ -580,6 +582,7 @@ fn server_lifecycle_request_variants_append_after_spread_layout() {
                 list: true,
                 read_only: false,
                 write: false,
+                target: None,
                 user: None,
             }),
         ),
@@ -851,6 +854,7 @@ fn decoder_handles_multiple_consecutive_frames() {
         target: SessionName::new("beta").expect("valid session"),
         kill_all_except_target: false,
         clear_alerts: false,
+        kill_group: false,
     });
     let frame_a = encode_frame(&req_a).expect("encodes");
     let frame_b = encode_frame(&req_b).expect("encodes");

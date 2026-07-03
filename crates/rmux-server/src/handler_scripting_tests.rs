@@ -36,8 +36,8 @@ fn wait_for(channel: &str, mode: WaitForMode) -> Request {
 fn run_shell(command: &str, background: bool) -> Request {
     Request::RunShell(Box::new(RunShellRequest {
         command: command.to_owned(),
+        arguments: Vec::new(),
         background,
-
         as_commands: false,
         show_stderr: false,
         delay_seconds: None,
@@ -195,6 +195,19 @@ fn shell_print_then_exit_command(text: &str, code: u8) -> String {
 fn shell_print_then_exit_command(text: &str, code: u8) -> String {
     format!(
         "[Console]::Out.Write({}); exit {code}",
+        crate::test_shell::powershell_quote(text)
+    )
+}
+
+#[cfg(unix)]
+fn shell_stderr_command(text: &str) -> String {
+    format!("printf {} >&2", command_quote(text))
+}
+
+#[cfg(windows)]
+fn shell_stderr_command(text: &str) -> String {
+    format!(
+        "[Console]::Error.Write({})",
         crate::test_shell::powershell_quote(text)
     )
 }

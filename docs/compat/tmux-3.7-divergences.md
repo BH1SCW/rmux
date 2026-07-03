@@ -52,3 +52,30 @@ stdout, stderr, and exit status they encode.
 
 Inventory impact: no feature may be advertised from documentation alone unless
 the binary behavior is implemented or explicitly absent from RMUX inventory.
+
+## Deferred decisions
+
+### C-D32: floating panes and new-pane remain deferred
+
+tmux 3.7b advertises floating-pane and `new-pane` surfaces that RMUX 0.9.0 does
+not implement in Lot 5. These remain backlog items until parser, command
+inventory, runtime behavior, and differential fixtures can move together.
+
+Test/fixture: Lot 5 parser and inventory gates cover only the newly accepted
+command flags added in this lot; floating-pane and `new-pane` acceptance must
+not be inferred from this ledger entry.
+
+Inventory impact: RMUX must not advertise floating-pane or `new-pane` support
+until implementation and oracle-backed tests land in a future scoped lot.
+
+### C-D33: scrollbar rendering is deferred
+
+Lot 5 accepts tmux parser compatibility for flags such as `copy-mode -S`, but
+terminal scrollbar rendering and interactive scrollbar behavior remain outside
+this lot.
+
+Test/fixture: `src/cli_args_tests/pane_io.rs` covers parser acceptance only.
+
+Inventory impact: command signatures may accept the tmux flag for compatibility,
+but UI/runtime scrollbar behavior must stay unadvertised until implemented and
+tested in its own scoped change.

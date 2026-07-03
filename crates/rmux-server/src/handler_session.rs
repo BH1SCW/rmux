@@ -94,6 +94,7 @@ impl RequestHandler {
                     target: session_name,
                     kill_all_except_target: false,
                     clear_alerts: false,
+                    kill_group: false,
                 })
                 .await;
         }
@@ -749,6 +750,12 @@ impl RequestHandler {
                     .filter(|name| name != &session_name)
                     .collect::<Vec<_>>();
                 sessions.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+                sessions
+            } else if request.kill_group {
+                let mut sessions = state.sessions.session_group_members(&session_name);
+                if sessions.is_empty() {
+                    sessions.push(session_name.clone());
+                }
                 sessions
             } else {
                 vec![session_name.clone()]

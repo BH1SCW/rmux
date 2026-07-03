@@ -141,7 +141,7 @@ struct ShellTaskProfile {
 impl ShellTaskProfile {
     fn from_terminal_profile(profile: &TerminalProfile) -> Self {
         Self {
-            shell: profile.shell().to_path_buf(),
+            shell: tmux_job_shell(profile),
             cwd: profile.cwd().to_path_buf(),
             raw_environment: profile
                 .raw_environment()
@@ -159,6 +159,16 @@ impl ShellTaskProfile {
         }
         child
     }
+}
+
+#[cfg(unix)]
+fn tmux_job_shell(_: &TerminalProfile) -> PathBuf {
+    PathBuf::from("/bin/sh")
+}
+
+#[cfg(not(unix))]
+fn tmux_job_shell(profile: &TerminalProfile) -> PathBuf {
+    profile.shell().to_path_buf()
 }
 
 async fn run_shell_foreground_async(

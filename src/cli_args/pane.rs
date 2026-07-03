@@ -729,8 +729,8 @@ pub(crate) struct SelectPaneArgs {
 
 #[derive(Debug, Clone, Args)]
 pub(crate) struct CopyModeArgs {
-    #[arg(short = 'd', action = ArgAction::SetTrue, hide = true)]
-    unsupported_page_down: bool,
+    #[arg(short = 'd', action = ArgAction::SetTrue)]
+    pub(crate) page_down: bool,
     #[arg(short = 'e', action = ArgAction::SetTrue)]
     pub(crate) exit_on_scroll: bool,
     #[arg(short = 'H', action = ArgAction::SetTrue)]
@@ -739,8 +739,8 @@ pub(crate) struct CopyModeArgs {
     pub(crate) mouse_drag_start: bool,
     #[arg(short = 'q', action = ArgAction::SetTrue)]
     pub(crate) cancel_mode: bool,
-    #[arg(short = 'S', action = ArgAction::SetTrue, hide = true)]
-    unsupported_scrollbar_scroll: bool,
+    #[arg(short = 'S', action = ArgAction::SetTrue)]
+    pub(crate) scrollbar_scroll: bool,
     #[arg(short = 's', value_parser = parse_target_spec, allow_hyphen_values = true)]
     pub(crate) source: Option<TargetSpec>,
     #[arg(short = 't', value_parser = parse_target_spec, allow_hyphen_values = true)]
@@ -751,21 +751,8 @@ pub(crate) struct CopyModeArgs {
 
 impl CopyModeArgs {
     pub(crate) fn validate(self) -> Result<Self, clap::Error> {
-        if self.unsupported_page_down {
-            return Err(unknown_flag_error("copy-mode", "-d"));
-        }
-        if self.unsupported_scrollbar_scroll {
-            return Err(unknown_flag_error("copy-mode", "-S"));
-        }
         Ok(self)
     }
-}
-
-fn unknown_flag_error(command_name: &str, flag: &str) -> clap::Error {
-    clap::Error::raw(
-        clap::error::ErrorKind::UnknownArgument,
-        format!("command {command_name}: unknown flag {flag}"),
-    )
 }
 
 #[derive(Debug, Clone, Args)]
@@ -802,6 +789,10 @@ pub(crate) struct ListPanesArgs {
     pub(crate) json: bool,
     #[arg(short = 'f', allow_hyphen_values = true)]
     pub(crate) filter: Option<String>,
+    #[arg(short = 'O')]
+    pub(crate) sort_order: Option<String>,
+    #[arg(short = 'r', action = ArgAction::SetTrue)]
+    pub(crate) reversed: bool,
 }
 
 impl SplitWindowArgs {

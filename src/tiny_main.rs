@@ -1073,6 +1073,7 @@ fn run_kill_session(
             target: request.target,
             kill_all_except_target: false,
             clear_alerts: false,
+            kill_group: false,
         })
         .map_err(|error| error.to_string())?;
     if response_needs_session_resolution_retry(&response) {

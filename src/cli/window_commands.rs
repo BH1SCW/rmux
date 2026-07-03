@@ -1064,6 +1064,7 @@ pub(super) fn run_kill_window(
                         target: session_name,
                         kill_all_except_target: false,
                         clear_alerts: false,
+                        kill_group: false,
                     })
                     .map_err(ExitFailure::from_client)?;
                 if matches!(kill_session, Response::KillSession(_)) {

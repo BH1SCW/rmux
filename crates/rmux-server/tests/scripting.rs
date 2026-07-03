@@ -20,6 +20,7 @@ async fn run_shell_foreground_returns_status_without_stdout() -> Result<(), Box<
         &socket_path,
         &Request::RunShell(Box::new(RunShellRequest {
             command: "printf server".to_owned(),
+            arguments: Vec::new(),
             background: false,
             as_commands: false,
             show_stderr: false,

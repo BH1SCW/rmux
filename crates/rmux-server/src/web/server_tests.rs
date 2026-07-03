@@ -481,6 +481,7 @@ async fn session_share_sends_revoked_before_closing_when_session_is_killed() {
             target: session_name,
             kill_all_except_target: false,
             clear_alerts: false,
+            kill_group: false,
         }))
         .await;
     assert!(matches!(killed, Response::KillSession(_)));

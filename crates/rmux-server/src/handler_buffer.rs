@@ -103,6 +103,12 @@ impl RequestHandler {
                 });
             }
 
+            if request.name.is_none() && state.buffers.is_empty() {
+                return Response::PasteBuffer(PasteBufferResponse {
+                    buffer_name: String::new(),
+                });
+            }
+
             let (name, content, order) =
                 match state.buffers.show_with_order(request.name.as_deref()) {
                     Ok((name, content, order)) => (name.to_owned(), content.to_vec(), order),

@@ -319,6 +319,7 @@ async fn linked_windows_survive_runtime_owner_session_removal_after_rename() {
             target: gamma.clone(),
             kill_all_except_target: false,
             clear_alerts: false,
+            kill_group: false,
         }))
         .await;
     assert!(

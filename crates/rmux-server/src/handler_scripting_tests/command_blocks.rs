@@ -1,5 +1,31 @@
 use super::*;
 
+#[test]
+fn parsed_list_keys_accepts_attached_sort_order_format_and_reverse() {
+    let handler = RequestHandler::new();
+    let state = handler.state.blocking_lock();
+    let parsed = crate::handler::scripting_support::parse_request_from_parts(
+        "list-keys".to_owned(),
+        vec![
+            "-r".to_owned(),
+            "-F#{key_table}".to_owned(),
+            "-Okey".to_owned(),
+        ],
+        None,
+        &state.sessions,
+        &state.options,
+        &TargetFindContext::new(None),
+    )
+    .expect("list-keys sort flags parse like tmux");
+
+    let Request::ListKeys(request) = parsed else {
+        panic!("expected ListKeys request");
+    };
+    assert!(request.reversed);
+    assert_eq!(request.format.as_deref(), Some("#{key_table}"));
+    assert_eq!(request.sort_order.as_deref(), Some("key"));
+}
+
 #[tokio::test]
 async fn parsed_queue_bind_key_accepts_command_blocks() {
     let handler = RequestHandler::new();

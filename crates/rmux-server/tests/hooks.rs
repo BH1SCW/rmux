@@ -254,6 +254,7 @@ async fn kill_session(socket_path: &Path, name: &str) -> Result<(), Box<dyn Erro
             target: session_name(name),
             kill_all_except_target: false,
             clear_alerts: false,
+            kill_group: false,
         }),
     )
     .await?;

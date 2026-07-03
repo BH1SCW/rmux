@@ -15,15 +15,15 @@ use super::{implicit_session_name, parse_session_name};
 pub(super) fn parse_list_sessions(mut args: CommandTokens) -> Result<Request, RmuxError> {
     let mut format = None;
     let mut filter = None;
-    let sort_order = None;
-    let reversed = false;
+    let mut sort_order = None;
+    let mut reversed = false;
 
     while let Some(token) = args.optional() {
         match token.as_str() {
             "-F" => format = Some(args.required("-F format")?),
             "-f" => filter = Some(args.required("-f filter")?),
-            "-O" => return Err(unsupported_flag("list-sessions", "-O")),
-            "-r" => return Err(unsupported_flag("list-sessions", "-r")),
+            "-O" => sort_order = Some(args.required("-O order")?),
+            "-r" => reversed = true,
             flag if flag.starts_with('-') => return Err(unsupported_flag("list-sessions", flag)),
             _ => {
                 return Err(RmuxError::Server(format!(
@@ -53,6 +53,13 @@ pub(super) fn parse_list_windows(
         match token.as_str() {
             "-t" => target = Some(parse_session_name(args.required("-t target")?)?),
             "-F" => format = Some(args.required("-F format")?),
+            "-f" => {
+                let _ = args.required("-f filter")?;
+            }
+            "-O" => {
+                let _ = args.required("-O order")?;
+            }
+            "-r" => {}
             flag if flag.starts_with('-') => return Err(unsupported_flag("list-windows", flag)),
             _ => {
                 return Err(RmuxError::Server(format!(
@@ -92,6 +99,13 @@ pub(super) fn parse_list_panes(
             }
             "-F" => format = Some(args.required("-F format")?),
             "-s" => session_scope = true,
+            "-f" => {
+                let _ = args.required("-f filter")?;
+            }
+            "-O" => {
+                let _ = args.required("-O order")?;
+            }
+            "-r" => {}
             flag if flag.starts_with('-') => return Err(unsupported_flag("list-panes", flag)),
             _ => {
                 return Err(RmuxError::Server(format!(

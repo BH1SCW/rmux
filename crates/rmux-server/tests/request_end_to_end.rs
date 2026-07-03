@@ -433,6 +433,7 @@ async fn buffer_capture_and_scripting_requests_round_trip_over_real_socket(
         harness.socket_path(),
         &Request::RunShell(Box::new(RunShellRequest {
             command: "printf server-run-shell-output".to_owned(),
+            arguments: Vec::new(),
             background: false,
             as_commands: false,
             show_stderr: true,
@@ -446,10 +447,13 @@ async fn buffer_capture_and_scripting_requests_round_trip_over_real_socket(
     match shell {
         Response::RunShell(response) => {
             assert_eq!(response.exit_status(), Some(0));
+            let output = response
+                .command_output()
+                .expect("run-shell -E returns foreground command output");
             assert_eq!(
-                response.command_output(),
-                None,
-                "foreground run-shell should drain stdout without returning it"
+                output.stdout(),
+                b"server-run-shell-output",
+                "foreground run-shell -E should return stdout like tmux 3.7"
             );
         }
         other => panic!("expected run-shell response, got {other:?}"),

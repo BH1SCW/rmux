@@ -498,6 +498,9 @@ pub struct ShowMessagesRequest {
 pub struct RunShellRequest {
     /// The server-local shell command passed to `sh -c`.
     pub command: String,
+    /// Literal positional format arguments exposed as `#{1}`, `#{2}`, and so on.
+    #[serde(default)]
+    pub arguments: Vec<String>,
     /// Whether the command should run fire-and-forget without output capture.
     pub background: bool,
     /// Whether the command should be executed as tmux commands instead of `sh -c`.

@@ -14,6 +14,8 @@ pub(crate) struct DisplayMessageArgs {
     pub(crate) format: Option<String>,
     #[arg(short = 'a', action = ArgAction::SetTrue)]
     pub(crate) all_formats: bool,
+    #[arg(short = 'C', action = ArgAction::SetTrue)]
+    pub(crate) command_error: bool,
     #[arg(short = 'I', action = ArgAction::SetTrue)]
     pub(crate) stdin: bool,
     #[arg(short = 'l', action = ArgAction::SetTrue)]

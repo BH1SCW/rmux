@@ -85,6 +85,7 @@ fn fixtures() -> Vec<FullFrameFixture> {
         target: alpha(),
         kill_all_except_target: false,
         clear_alerts: false,
+        kill_group: false,
     });
     let send_keys = Request::SendKeys(SendKeysRequest {
         target: pane_alpha_2(),
@@ -503,6 +504,7 @@ fn cross_section_requests() -> Vec<Request> {
             target: alpha.clone(),
             kill_all_except_target: false,
             clear_alerts: false,
+            kill_group: false,
         }),
         Request::DetachClient(DetachClientRequest),
         Request::SendKeys(SendKeysRequest {

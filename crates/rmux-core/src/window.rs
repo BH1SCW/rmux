@@ -522,14 +522,26 @@ impl Window {
         Ok(())
     }
 
-    pub(crate) fn replace_pane(&mut self, pane_index: u32, pane: Pane) -> Result<(), RmuxError> {
+    pub(crate) fn replace_pane_for_swap(
+        &mut self,
+        pane_index: u32,
+        pane: Pane,
+    ) -> Result<(), RmuxError> {
         let position = self.pane_position(pane_index).ok_or_else(|| {
             RmuxError::Server(format!(
                 "cannot replace missing pane index {pane_index} in window {}",
                 self.id
             ))
         })?;
-        self.ensure_accepts_pane(&pane, Some(position))?;
+        for (existing_position, existing) in self.panes.iter().enumerate() {
+            if existing_position != position && existing.id() == pane.id() {
+                return Err(RmuxError::Server(format!(
+                    "pane id {} already exists in window {}",
+                    pane.id().as_u32(),
+                    self.id
+                )));
+            }
+        }
         self.bump_next_pane_index(pane.index());
         self.panes[position] = pane;
         self.apply_layout_tree();
