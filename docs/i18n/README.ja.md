@@ -34,7 +34,7 @@
   <a href="#verification"><img src="https://img.shields.io/badge/unsafe-restricted-success.svg" alt="Unsafe policy"></a>
   <a href="https://github.com/Helvesec/rmux/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://img.shields.io/github/actions/workflow/status/Helvesec/rmux/ci.yml?branch=main&amp;event=push&amp;label=CI" alt="CI"></a>
   <a href="https://www.bestpractices.dev/projects/13290"><img src="https://www.bestpractices.dev/projects/13290/badge" alt="OpenSSF Best Practices"></a>
-  <a href="https://github.com/Helvesec/rmux/releases/tag/v0.8.0"><img src="https://img.shields.io/badge/rmux-0.8.0-informational.svg" alt="rmux 0.8.0"></a>
+  <a href="https://github.com/Helvesec/rmux/releases/tag/v0.9.0"><img src="https://img.shields.io/badge/rmux-0.9.0-informational.svg" alt="rmux 0.9.0"></a>
 </p>
 
 </div>
@@ -73,7 +73,7 @@ CLI から使うことも、セッションをブラウザに共有すること�
 - 型付き自動化とターミナル状態アサーションのための公開 Rust SDK。
 - Rust ターミナルアプリケーションで RMUX pane を描画する Ratatui ウィジェット。
 - ハイブリッド・ポスト量子エンドツーエンド暗号化を備えたブラウザ Web Share。
-- GitHub Releases、APT、RPM、Homebrew、WinGet、Scoop、Chocolatey、crates.io 向けリリースパッケージング。
+- GitHub Releases、APT、RPM、Homebrew、WinGet、Scoop、Chocolatey と crates.io の公開 SDK crates 向けリリースパッケージング。
 
 <a id="quick-start"></a>
 
@@ -124,9 +124,9 @@ RMUX を何に使えるかを示す短い例です。
 | <picture><source media="(prefers-color-scheme: dark)" srcset="../install/linux.svg"><img src="../install/linux-light.svg" width="28" alt="Linux"></picture> / APT | [APT セットアップガイド](https://rmux.io/docs/get-started/)を参照 |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="../install/linux.svg"><img src="../install/linux-light.svg" width="28" alt="Linux"></picture> / DNF | [DNF セットアップガイド](https://rmux.io/docs/get-started/)を参照 |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="../install/linux.svg"><img src="../install/linux-light.svg" width="28" alt="Linux"></picture> <picture><source media="(prefers-color-scheme: dark)" srcset="../install/apple.svg"><img src="../install/apple-light.svg" width="28" alt="macOS"></picture> / Nix | `nix profile install github:Helvesec/rmux` |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="../install/rust.svg"><img src="../install/rust-light.svg" width="28" alt="Rust"></picture> / Cargo | `cargo install rmux --locked` |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="../install/rust.svg"><img src="../install/rust-light.svg" width="28" alt="Rust"></picture> / Cargo | `cargo install --git https://github.com/Helvesec/rmux --tag v0.9.0 rmux --locked` |
 
-直接ダウンロード（`.tar.gz`、`.deb`、`.rpm`、`.zip`）は [v0.8.0 GitHub Release](https://github.com/helvesec/rmux/releases/tag/v0.8.0) から利用できます。
+直接ダウンロード（`.tar.gz`、`.deb`、`.rpm`、`.zip`）は [v0.9.0 GitHub Release](https://github.com/Helvesec/rmux/releases/tag/v0.9.0) から利用できます。
 
 パッケージマネージャはレジストリ審査中に遅れることがあります。直接ダウンロードと rmux.io インストーラは現在の GitHub Release に追従します。
 
@@ -267,9 +267,9 @@ fn render(snapshot: PaneSnapshot, area: Rect, buffer: &mut Buffer) {
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://rmux.io/rmux-architecture-dark.png?v=0.8.0-web-share">
-  <source media="(prefers-color-scheme: light)" srcset="https://rmux.io/rmux-architecture-light.png?v=0.8.0-web-share">
-  <img src="https://rmux.io/rmux-architecture-dark.png?v=0.8.0-web-share" alt="RMUX ランタイムアーキテクチャ" width="800">
+  <source media="(prefers-color-scheme: dark)" srcset="https://rmux.io/rmux-architecture-dark.png?v=0.9.0-web-share">
+  <source media="(prefers-color-scheme: light)" srcset="https://rmux.io/rmux-architecture-light.png?v=0.9.0-web-share">
+  <img src="https://rmux.io/rmux-architecture-dark.png?v=0.9.0-web-share" alt="RMUX ランタイムアーキテクチャ" width="800">
 </picture>
 
 </div>

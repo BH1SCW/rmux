@@ -42,6 +42,17 @@ snap_version() {
   ' snap/snapcraft.yaml
 }
 
+root_package_publish() {
+  awk '
+    /^\[package\]$/ { in_package = 1; next }
+    /^\[/ { in_package = 0 }
+    in_package && $1 == "publish" {
+      print $3
+      exit
+    }
+  ' Cargo.toml
+}
+
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 binary=""
 
@@ -66,6 +77,10 @@ cd "$repo_root"
 
 version="$(workspace_version)"
 [ -n "$version" ] || die "unable to read workspace.package.version"
+root_publish="$(root_package_publish)"
+[ "$root_publish" = "false" ] ||
+  die "root rmux package must keep publish=false; release packages use GitHub artifacts and git-tag cargo install"
+printf 'root-publish=false\n'
 
 metadata_dir="$(mktemp -d "${TMPDIR:-/tmp}/rmux-metadata.XXXXXX")"
 metadata="$metadata_dir/metadata.json"

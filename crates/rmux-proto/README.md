@@ -1,7 +1,7 @@
 # rmux-proto
 
 Detached IPC protocol DTOs, framing, and wire-safe errors for the
-[RMUX](https://github.com/helvesec/rmux) terminal multiplexer.
+[RMUX](https://github.com/Helvesec/rmux) terminal multiplexer.
 
 Defines the local wire protocol RMUX clients use to talk to the daemon.
 All DTOs are platform-neutral, bincode-encoded, and framed by a single

@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.9.0
+
+### Compatibility
+
+- Matches tmux 3.7b format expansion, target resolution, and command parser
+  precedence for the 0.9.0 compatibility surface, backed by
+  [format oracle tests](tests/formats_tmux37_oracle.rs),
+  [target/format matrix tests](tests/acceptance_target_format_matrix.rs), and
+  [CLI matrix tests](tests/acceptance_cli_matrix.rs).
+- Matches tmux 3.7b source-file and startup config edge cases including CRLF,
+  BOM, nested includes, gpakosz/oh-my-tmux corpus handling, and parse-only
+  modes, backed by
+  [source-file oracle tests](tests/unix_source_file_tmux_oracle.rs) and
+  [source/config matrix tests](tests/acceptance_source_config_matrix.rs).
+- Matches tmux 3.7b hook lifecycle, status rendering, root mouse bindings,
+  copy-mode defaults, attach passthrough, and control-mode framing where RMUX
+  advertises support, backed by
+  [hook lifecycle tests](tests/hooks_tmux37_oracle.rs),
+  [attach flow tests](tests/cli_attach_flow.rs), and
+  [control-mode oracle rows](tests/tmux_compat_surface_matrix/client_control.rs).
+- Updated the command inventory so `list-commands`, help text, parser
+  acceptance, source-file handling, and runtime support stay coherent for the
+  tmux-compatible 0.9.0 surface.
+- Pinned the blocking product oracle to tmux 3.7b and made the differential
+  harness fail when the oracle is missing instead of silently skipping.
+
+### Reliability
+
+- Hardened Unix socket startup and cleanup, including bare relative `-S` paths,
+  daemon churn, exit-empty behavior, and worktree socket hygiene.
+- Kept native Windows daemon upgrade, shell launch, queued quoting, input, Ctrl,
+  mouse, and package smokes in the release gate so Windows regressions remain
+  review-blocking.
+- Documented the detached RPC 0.9.0 wire policy as exact-versioned and added
+  fuzz coverage for the detached frame decoder.
+- Locked SDK armed waits behind capabilities, including the Windows 250ms
+  post-ACK settle and the documented best-effort cancellation transport.
+
+### Release
+
+- Added release-0.9.0 performance baselines for attach render, large
+  source-file corpus, status format-heavy expansion, hook storm, and daemon
+  churn, with SHA, environment, and version stamps.
+- Extended resource gates to cover daemon churn process/socket leaks and
+  rejected debug-tree binaries for perf baselines and resource smokes.
+- Finalized the intentional tmux 3.7b divergence ledger and package artifact
+  checks, including release artifact smokes, package hygiene, and the
+  root-crate crates.io decision.
+
 ## 0.8.0
 
 ### Security
@@ -144,6 +193,68 @@
   prefix and smoke the installed `bin/rmux` through its packaged helper.
 - Added release-gate coverage for `rmux-server --lib` and SDK wait-cancellation
   regressions so deterministic red tests cannot pass through review-only gates.
+
+## 0.7.1
+
+### Security
+
+- Escaped control-mode window and paste-buffer names before emitting
+  notifications, preventing injected control frames from newline-bearing names.
+- Rejected overflowing and non-minimal varint frame lengths in the protocol
+  decoder while preserving the existing minimal encoder output.
+- Preserved UTF-8 character boundaries when truncating WebSocket close reasons.
+- Capped negative format padding widths before allocation to avoid pathological
+  padding requests.
+- Disabled persisted GitHub checkout credentials in the release workflow.
+
+### Reliability
+
+- Added panic-safe connection cleanup so subscriptions and SDK waits are removed
+  even if a connection task unwinds.
+- Added a Unix archive installer that preserves the tiny/full `bin` and
+  `libexec` layout and installs the public tiny binary last during upgrades.
+- Made connection subscription/wait cleanup tolerate poisoned cleanup locks.
+- Spawned popup waiters before popup readers so popup children are reaped even
+  if reader setup fails.
+- Relaxed the Windows ConPTY Ctrl-D timeout smoke when the host leaves
+  `timeout.exe` running, preserving coverage without failing on runner-specific
+  behavior.
+- Resolved tiny CLI helpers through canonical executable paths, covering
+  portable aliases such as WinGet Links while keeping packaged layouts first.
+- Resolved hidden daemon siblings through canonical executable paths so portable
+  aliases can cold-start the packaged daemon directly.
+- Resolved SDK daemon candidates from installed `rmux` binaries before falling
+  back to PATH names, avoiding extra tiny-helper hops in portable layouts.
+
+### Compatibility
+
+- Restored sparse-map deserialization defaults for `NewSessionExtRequest` and
+  related request types without changing the bincode wire layout.
+- Added a defensive `with-session` empty-command guard before lease creation.
+- Matched tmux control-mode escaping for DEL and fixed HEAD responses to omit
+  bodies.
+- Corrected `input-buffer-size` validation and rejected bare non-boolean choice
+  toggles such as `set -g mode-keys`.
+- Added `Display` and `Error` implementations for `StartServerError`, and
+  corrected public split-direction documentation.
+- Shared detected client terminal features between the full and tiny attach
+  paths, including Windows Terminal rendering and input capabilities.
+- Improved SDK and CLI daemon startup diagnostics when no daemon binary can be
+  found or a hidden daemon exits before creating its endpoint.
+
+### CI
+
+- Bumped release-facing versions to `0.7.1` across Cargo workspace metadata,
+  `Cargo.lock`, the manpage, snap metadata, README download links, and localized
+  README files.
+- Added a Windows package smoke that exercises portable alias fallback, PATH
+  resolution, and daemon startup from a WinGet-like Links layout.
+- Exposed `rmux-daemon` in the Scoop manifest and expanded package-manager
+  metadata smokes to cover the installed daemon path.
+- Added reusable installed-package smokes that force the tiny helper fallback
+  before exercising daemon startup.
+- Extended Unix archive verification to install the archive into a temporary
+  prefix and smoke the installed `bin/rmux` through its packaged helper.
 
 ## 0.7.0
 

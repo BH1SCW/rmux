@@ -90,6 +90,10 @@ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
 export RMUX_REQUIRE_TMUX="${RMUX_REQUIRE_TMUX:-1}"
 
 run_step "release versions" scripts/check-release-versions.sh
+run_step "changelog release audit" python3 scripts/check-changelog-release.py CHANGELOG.md
+run_step "tmux divergence ledger" python3 scripts/check-tmux-release-ledger.py
+run_step "feature inventory" \
+  cargo run --locked --package xtask -- feature-inventory --check
 run_step "formatting" cargo fmt --all -- --check
 run_step "perf baseline JSON" \
   bash -c 'test -s "$1" && python3 -m json.tool "$1" >/dev/null' _ "$perf_baseline"

@@ -252,6 +252,29 @@ function VerifyChecksumManifest([string]$Root, [string]$Manifest) {
     }
 }
 
+function AssertPackageHygiene([string]$Root) {
+    [char[]]$separators = @(
+        [System.IO.Path]::DirectorySeparatorChar,
+        [System.IO.Path]::AltDirectorySeparatorChar
+    )
+    $rootFull = [System.IO.Path]::GetFullPath($Root).TrimEnd($separators)
+    foreach ($entry in Get-ChildItem -LiteralPath $rootFull -Force -Recurse) {
+        $relative = $entry.FullName.Substring($rootFull.Length).TrimStart($separators)
+        $portable = $relative -replace '\\', '/'
+        $segments = $portable -split '/'
+        if ($segments -contains ".claude" -or $segments -contains ".codex") {
+            Fail "forbidden package entry: $portable"
+        }
+        if ($entry.Name -like "*.sock" -or
+            $entry.Name -like "*.tmp" -or
+            $entry.Name -like "*.bak" -or
+            $entry.Name -like "*.orig" -or
+            $entry.Name -like "*~") {
+            Fail "forbidden package entry: $portable"
+        }
+    }
+}
+
 $archiveFull = [System.IO.Path]::GetFullPath($Archive)
 if (-not (Test-Path -LiteralPath $archiveFull -PathType Leaf)) {
     Fail "archive not found: $Archive"
@@ -293,6 +316,7 @@ try {
     if (-not (Test-Path -LiteralPath $packageRoot -PathType Container)) {
         Fail "archive root directory is missing: $([System.IO.Path]::GetFileNameWithoutExtension($archiveName))"
     }
+    AssertPackageHygiene $packageRoot
 
     foreach ($required in @("rmux.exe", "libexec/rmux/rmux.exe", "rmux-daemon.exe", "SHA256SUMS.txt", "share/rmux/artifact-metadata.json", "README.md", "LICENSE-APACHE", "LICENSE-MIT", "rmux.1")) {
         if (-not (Test-Path -LiteralPath (Join-Path $packageRoot $required))) {
