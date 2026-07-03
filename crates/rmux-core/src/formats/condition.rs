@@ -42,10 +42,6 @@ where
             return expand_conditional_branch(state, true_body, variables);
         }
 
-        if !conditional_chain_name(false_body).is_some_and(|name| name.ends_with("_format")) {
-            return expand_conditional_branch(state, false_body, variables);
-        }
-
         let ConditionalParts::Full {
             condition: next_condition,
             true_body: next_true,
@@ -104,11 +100,6 @@ fn split_conditional_body(body: &str) -> ConditionalParts<'_> {
         true_body: &body[true_start..true_end],
         false_body: &body[true_end + 1..],
     }
-}
-
-fn conditional_chain_name(body: &str) -> Option<&str> {
-    let condition_end = format_skip(body.as_bytes(), b",")?;
-    Some(&body[..condition_end])
 }
 
 fn condition_value<V>(state: &ExpandState, raw: &str, variables: &V) -> String

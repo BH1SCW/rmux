@@ -199,6 +199,8 @@ where
     let mut name_exists: Option<&FormatModifier> = None;
     let mut expression: Option<&FormatModifier> = None;
     let mut search: Option<&FormatModifier> = None;
+    let mut bool_unary: Option<&FormatModifier> = None;
+    let mut repeat = false;
 
     for fm in &modifiers {
         if fm.modifier.len() == 1 {
@@ -254,12 +256,14 @@ where
                 b'e' => expression = Some(fm),
                 b'C' => search = Some(fm),
                 b'w' => display_width = true,
-                // Runtime-deferred: R
+                b'!' => bool_unary = Some(fm),
+                b'R' => repeat = true,
                 _ => {}
             }
         } else if fm.modifier.len() == 2 {
             match fm.modifier.as_str() {
                 "||" | "&&" => bool_op_n = Some(fm),
+                "!!" => bool_unary = Some(fm),
                 "==" | "!=" | "<=" | ">=" => cmp = Some(fm),
                 _ => {}
             }
@@ -309,7 +313,16 @@ where
 
     let value;
 
-    if let Some(op) = bool_op_n {
+    if let Some(op) = bool_unary {
+        let truthy = is_truthy(&format_expand1(state, body, variables));
+        value = match op.modifier.as_str() {
+            "!" => bool_value(!truthy),
+            "!!" => bool_value(truthy),
+            _ => String::new(),
+        };
+    } else if repeat {
+        value = format_repeat(state, body, variables);
+    } else if let Some(op) = bool_op_n {
         // N-ary boolean operator.
         let is_and = op.modifier == "&&";
         value = format_bool_op(state, body, is_and, variables);
@@ -456,6 +469,28 @@ fn signed_i32_abs_usize(value: i32) -> usize {
 
 fn bounded_format_padding_width(value: i32) -> usize {
     signed_i32_abs_usize(value).min(FORMAT_PADDING_LIMIT)
+}
+
+fn format_repeat<V>(state: &mut ExpandState, body: &str, variables: &V) -> String
+where
+    V: FormatVariables + ?Sized,
+{
+    let Some((unit, count)) = format_choose(state, body, variables) else {
+        return String::new();
+    };
+    let Ok(count) = count.parse::<usize>() else {
+        return String::new();
+    };
+    if count == 0 || unit.is_empty() {
+        return String::new();
+    }
+    let Some(bytes) = unit.len().checked_mul(count) else {
+        return String::new();
+    };
+    if bytes > FORMAT_PADDING_LIMIT {
+        return String::new();
+    }
+    unit.repeat(count)
 }
 
 fn split_loop_body(body: &str) -> (&str, Option<&str>) {

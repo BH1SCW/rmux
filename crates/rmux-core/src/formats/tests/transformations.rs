@@ -345,14 +345,14 @@ fn fnmatch_character_class() {
 
 #[test]
 fn multi_pair_conditional_with_nested_expansion() {
-    // tmux does not treat an expanded true condition in the false arm as a
-    // new chained condition; the remaining body is returned as the false arm.
+    // tmux 3.7 treats additional condition,value pairs in the false arm as
+    // chained else-if branches.
     assert_eq!(
         render_template(
             "#{?#{window_last_flag},first,#{window_active},#{window_name},default}",
             &StaticWindowValues
         ),
-        "1,logs,default"
+        "logs"
     );
 }
 

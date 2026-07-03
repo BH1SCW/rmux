@@ -151,6 +151,28 @@ fn invalid_choice_value_uses_tmux_error_text() {
 }
 
 #[test]
+fn explicit_empty_choice_value_is_invalid_like_tmux() {
+    let mut store = OptionStore::new();
+
+    let error = store
+        .set_by_name(
+            OptionScopeSelector::WindowGlobal,
+            "mode-keys",
+            Some(String::new()),
+            SetOptionMode::Replace,
+            false,
+            false,
+            false,
+        )
+        .expect_err("explicit empty choice value must fail");
+
+    assert_eq!(
+        error,
+        RmuxError::InvalidSetOption("unknown value: ".to_owned())
+    );
+}
+
+#[test]
 fn invalid_flag_value_uses_tmux_error_text() {
     let mut store = OptionStore::new();
 

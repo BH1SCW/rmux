@@ -809,7 +809,7 @@ fn command_from_arguments(
     Ok(ParsedCommand::new(name, arguments, line))
 }
 
-fn escape_argument(value: &str) -> String {
+pub(crate) fn escape_argument(value: &str) -> String {
     if value.is_empty() {
         return "''".to_owned();
     }
@@ -842,7 +842,7 @@ fn escape_unquoted_argument(value: &str) -> String {
             '\r' => escaped.push_str(r"\r"),
             '\t' => escaped.push_str(r"\t"),
             '\\' => escaped.push_str(r"\\"),
-            _ => escaped.push(ch),
+            _ => escape_control_argument_char(&mut escaped, ch),
         }
     }
     escaped
@@ -856,6 +856,11 @@ fn escape_double_quoted_argument(value: &str) -> String {
             '\n' => escaped.push_str(r"\n"),
             '\r' => escaped.push_str(r"\r"),
             '\t' => escaped.push_str(r"\t"),
+            '\u{7}' => escaped.push_str(r"\a"),
+            '\u{8}' => escaped.push_str(r"\b"),
+            '\u{b}' => escaped.push_str(r"\v"),
+            '\u{c}' => escaped.push_str(r"\f"),
+            '\u{1b}' => escaped.push_str(r"\033"),
             '$' if chars
                 .peek()
                 .is_some_and(|next| dollar_starts_variable(*next)) =>
@@ -866,10 +871,25 @@ fn escape_double_quoted_argument(value: &str) -> String {
                 escaped.push('\\');
                 escaped.push(ch);
             }
-            _ => escaped.push(ch),
+            _ => escape_control_argument_char(&mut escaped, ch),
         }
     }
     escaped
+}
+
+fn escape_control_argument_char(escaped: &mut String, ch: char) {
+    match ch {
+        '\u{7}' => escaped.push_str(r"\a"),
+        '\u{8}' => escaped.push_str(r"\b"),
+        '\u{b}' => escaped.push_str(r"\v"),
+        '\u{c}' => escaped.push_str(r"\f"),
+        '\u{1b}' => escaped.push_str(r"\033"),
+        '\0'..='\u{1f}' | '\u{7f}' => {
+            escaped.push('\\');
+            escaped.push_str(&format!("{:03o}", ch as u32));
+        }
+        _ => escaped.push(ch),
+    }
 }
 
 fn dollar_starts_variable(ch: char) -> bool {

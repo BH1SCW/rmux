@@ -145,10 +145,11 @@ fn boolean_or() {
 
 #[test]
 fn bang_prefix_is_not_a_boolean_modifier() {
-    assert_eq!(render_template("#{!:0}", &StaticWindowValues), "");
-    assert_eq!(render_template("#{!:1}", &StaticWindowValues), "");
-    assert_eq!(render_template("#{!!:0}", &StaticWindowValues), "");
-    assert_eq!(render_template("#{!!:1}", &StaticWindowValues), "");
+    assert_eq!(render_template("#{!:0}", &StaticWindowValues), "1");
+    assert_eq!(render_template("#{!:1}", &StaticWindowValues), "0");
+    assert_eq!(render_template("#{!!:0}", &StaticWindowValues), "0");
+    assert_eq!(render_template("#{!!:1}", &StaticWindowValues), "1");
+    assert_eq!(render_template("#{!!:foo}", &StaticWindowValues), "1");
     assert_eq!(
         render_template("#{!#{window_active}}", &StaticWindowValues),
         "!1"
@@ -383,14 +384,38 @@ fn conditional_false_branch_preserves_commas() {
             "#{?window_last_flag,first,missing,second,default}tail",
             &StaticWindowValues
         ),
-        "missing,second,defaulttail"
+        "defaulttail"
     );
     assert_eq!(
         render_template(
             "#{?window_last_flag,first,session_name,second,default}tail",
             &StaticWindowValues
         ),
-        "session_name,second,defaulttail"
+        "secondtail"
+    );
+}
+
+#[test]
+fn conditional_else_if_matches_tmux_3_7() {
+    assert_eq!(
+        render_template("#{?#{==:a,b},X,#{==:c,c},Y,Z}", &StaticWindowValues),
+        "Y"
+    );
+    assert_eq!(
+        render_template("#{?#{==:a,b},X,#{==:c,d},Y,Z}", &StaticWindowValues),
+        "Z"
+    );
+}
+
+#[test]
+fn repeat_modifier_matches_tmux_3_7() {
+    assert_eq!(render_template("#{R:ab,3}", &StaticWindowValues), "ababab");
+    assert_eq!(render_template("#{R:x,0}", &StaticWindowValues), "");
+    assert_eq!(render_template("#{R:x,-1}", &StaticWindowValues), "");
+    assert_eq!(render_template("#{R:x,2.9}", &StaticWindowValues), "");
+    assert_eq!(
+        render_template("#{R: ,#{n:#{session_name}}}", &StaticWindowValues),
+        "     "
     );
 }
 

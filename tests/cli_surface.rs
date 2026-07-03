@@ -2378,11 +2378,18 @@ fn show_options_quotes_tmux37_special_values_and_sorts_user_options_first(
     assert_eq!(lines.next(), Some("@brace \"a}b\""));
     assert_eq!(lines.next(), Some("@bracevar \"x\\${z}\""));
 
+    assert_success(&harness.run(&["set-option", "-g", "@tilde", "~/bin"])?);
+    assert_success(&harness.run(&["set-option", "-g", "@double", "has\"quote"])?);
+    assert_success(&harness.run(&["set-option", "-g", "@control", "line1\nline2\tbell\u{7}"])?);
+
     for (name, expected) in [
         ("@semi", "@semi \"a;b\"\n"),
         ("@percent", "@percent \"a%b\"\n"),
         ("@quote", "@quote \"a'b\"\n"),
         ("@digit", "@digit \"x$1y\"\n"),
+        ("@tilde", "@tilde \\~/bin\n"),
+        ("@double", "@double 'has\"quote'\n"),
+        ("@control", "@control line1\\nline2\\tbell\\a\n"),
     ] {
         let shown = harness.run(&["show-options", "-g", name])?;
         assert_eq!(stdout(&shown), expected);
@@ -2508,6 +2515,19 @@ fn invalid_option_choice_uses_toplevel_tty_error_text() -> Result<(), Box<dyn Er
     assert_eq!(output.status.code(), Some(1));
     assert!(stdout(&output).is_empty());
     assert_eq!(stderr(&output), "unknown value: maybe\n");
+    Ok(())
+}
+
+#[test]
+fn explicit_empty_option_choice_is_invalid() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("empty-option-choice-text")?;
+    let _daemon = harness.start_hidden_daemon()?;
+
+    let output = harness.run(&["set-option", "-g", "mode-keys", ""])?;
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).is_empty());
+    assert_eq!(stderr(&output), "unknown value: \n");
     Ok(())
 }
 

@@ -139,8 +139,7 @@ pub(super) fn normalize_scalar_value(
             Ok(StoredOptionValue::Flag(toggled))
         }
         OptionValueType::Choice(choices) => {
-            let raw = value.unwrap_or_default();
-            if raw.is_empty() {
+            let Some(raw) = value else {
                 let current = current.unwrap_or(choices[0]);
                 let Some(index) = choices.iter().position(|choice| *choice == current) else {
                     return Ok(StoredOptionValue::Choice(current.to_owned()));
@@ -151,7 +150,7 @@ pub(super) fn normalize_scalar_value(
                     choices[index]
                 };
                 return Ok(StoredOptionValue::Choice(next.to_owned()));
-            }
+            };
             if choices.contains(&raw) {
                 Ok(StoredOptionValue::Choice(raw.to_owned()))
             } else {

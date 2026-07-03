@@ -57,6 +57,64 @@ fn show_options_quotes_whitespace_and_renders_array_indexes() {
         .expect("user option show succeeds");
     assert_eq!(user_path, vec!["@path \"\\$HOME/bin\"".to_owned()]);
 
+    store
+        .set_by_name(
+            OptionScopeSelector::SessionGlobal,
+            "@tilde",
+            Some("~/bin".to_owned()),
+            rmux_proto::SetOptionMode::Replace,
+            false,
+            false,
+            false,
+        )
+        .expect("tilde user option set succeeds");
+    assert_eq!(
+        store
+            .show_options_lines_filtered(&OptionScopeSelector::SessionGlobal, Some("@tilde"), false)
+            .expect("tilde user option show succeeds"),
+        vec!["@tilde \\~/bin".to_owned()]
+    );
+
+    store
+        .set_by_name(
+            OptionScopeSelector::SessionGlobal,
+            "@quote",
+            Some("has\"quote".to_owned()),
+            rmux_proto::SetOptionMode::Replace,
+            false,
+            false,
+            false,
+        )
+        .expect("quote user option set succeeds");
+    assert_eq!(
+        store
+            .show_options_lines_filtered(&OptionScopeSelector::SessionGlobal, Some("@quote"), false)
+            .expect("quote user option show succeeds"),
+        vec!["@quote 'has\"quote'".to_owned()]
+    );
+
+    store
+        .set_by_name(
+            OptionScopeSelector::SessionGlobal,
+            "@control",
+            Some("line1\nline2\tbell\u{7}".to_owned()),
+            rmux_proto::SetOptionMode::Replace,
+            false,
+            false,
+            false,
+        )
+        .expect("control user option set succeeds");
+    assert_eq!(
+        store
+            .show_options_lines_filtered(
+                &OptionScopeSelector::SessionGlobal,
+                Some("@control"),
+                false
+            )
+            .expect("control user option show succeeds"),
+        vec!["@control line1\\nline2\\tbell\\a".to_owned()]
+    );
+
     let status_left = store
         .show_options_lines_filtered(
             &OptionScopeSelector::SessionGlobal,
