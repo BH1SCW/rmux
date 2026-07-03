@@ -425,16 +425,10 @@ fn can_probe_existing_socket_before_startup_validation(socket_path: &Path) -> bo
 }
 
 fn socket_parent_or_current(socket_path: &Path) -> Result<&Path, StartupError> {
-    let parent = socket_path
-        .parent()
-        .ok_or_else(|| StartupError::InvalidPath {
-            reason: "socket path has no parent directory".to_owned(),
-            path: socket_path.to_path_buf(),
-        })?;
-    if parent.as_os_str().is_empty() {
-        return Ok(Path::new("."));
-    }
-    Ok(parent)
+    rmux_os::path::parent_or_current(socket_path).ok_or_else(|| StartupError::InvalidPath {
+        reason: "socket path has no parent directory".to_owned(),
+        path: socket_path.to_path_buf(),
+    })
 }
 
 async fn try_connect_validated(

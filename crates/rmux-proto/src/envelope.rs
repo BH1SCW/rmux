@@ -70,7 +70,9 @@ mod tests {
 
     #[test]
     fn current_wire_version_separates_0_9_from_0_8_layouts() {
-        assert!(RMUX_WIRE_VERSION > 3);
+        const {
+            assert!(RMUX_WIRE_VERSION > 3);
+        }
     }
 
     #[test]

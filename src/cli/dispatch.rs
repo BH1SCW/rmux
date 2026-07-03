@@ -237,7 +237,7 @@ fn dispatch(
     );
 
     match command {
-        Command::Noop => Ok(0),
+        Command::Noop => run_noop(socket_path),
         Command::NewSession(args) => {
             run_new_session(args, socket_path, command_startup, client_terminal)
         }
@@ -737,6 +737,12 @@ fn run_select_layout_noop(
             let _ = resolve_window_target_or_current(&mut connection, None, "select-layout")?;
         }
     }
+    Ok(0)
+}
+
+fn run_noop(socket_path: &Path) -> Result<i32, ExitFailure> {
+    let _connection = connect(socket_path)
+        .map_err(|error| ExitFailure::from_client_connect(socket_path, error))?;
     Ok(0)
 }
 

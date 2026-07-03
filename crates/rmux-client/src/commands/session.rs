@@ -140,14 +140,14 @@ impl Connection {
         target_window_index: Option<u32>,
         format: Option<String>,
     ) -> Result<Response, ClientError> {
-        self.roundtrip(&Request::ListPanes(ListPanesRequest {
+        self.roundtrip(&Request::ListPanes(Box::new(ListPanesRequest {
             target,
             target_window_index,
             format,
             filter: None,
             sort_order: None,
             reversed: false,
-        }))
+        })))
     }
 
     /// Sends a `switch-client` request over the detached RPC channel.

@@ -68,7 +68,7 @@ pub(super) fn parse_list_windows(
         }
     }
 
-    Ok(Request::ListWindows(ListWindowsRequest {
+    Ok(Request::ListWindows(Box::new(ListWindowsRequest {
         target: target.unwrap_or(implicit_session_name(
             sessions,
             find_context,
@@ -78,7 +78,7 @@ pub(super) fn parse_list_windows(
         filter,
         sort_order,
         reversed,
-    }))
+    })))
 }
 
 pub(super) fn parse_list_panes(
@@ -126,14 +126,14 @@ pub(super) fn parse_list_panes(
         target_window_index
     };
 
-    Ok(Request::ListPanes(ListPanesRequest {
+    Ok(Request::ListPanes(Box::new(ListPanesRequest {
         target,
         target_window_index,
         format,
         filter,
         sort_order,
         reversed,
-    }))
+    })))
 }
 
 #[derive(Debug, Clone)]

@@ -383,7 +383,7 @@ async fn copy_mode_formats_report_live_state() {
     ));
 
     let listed = handler
-        .handle(Request::ListPanes(ListPanesRequest {
+        .handle(Request::ListPanes(Box::new(ListPanesRequest {
             target: target.session_name().clone(),
             format: Some(
                 "#{pane_in_mode} #{pane_mode} #{search_present} #{selection_present} #{copy_cursor_word}".to_owned(),
@@ -392,7 +392,7 @@ async fn copy_mode_formats_report_live_state() {
             sort_order: None,
             reversed: false,
             target_window_index: None,
-        }))
+        })))
         .await;
     let output = listed
         .command_output()

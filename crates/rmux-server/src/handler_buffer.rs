@@ -191,7 +191,11 @@ impl RequestHandler {
         };
 
         let mut entries = state.buffers.entries();
-        sort_buffer_entries(&mut entries, sort_order, request.reversed);
+        sort_buffer_entries(
+            &mut entries,
+            sort_order,
+            request.reversed && request.sort_order.is_some(),
+        );
         let lines = entries
             .into_iter()
             .filter_map(|entry| render_list_buffer_line(&state, &request, entry))

@@ -448,9 +448,26 @@ fn list_keys_matches_tmux_table_errors_notes_and_first_line_alignment() -> Resul
     assert_eq!(first.status.code(), Some(0));
     assert_eq!(
         stdout(&first),
-        "bind-key    -T prefix C-b     send-prefix\n"
+        "bind-key    -T prefix Space   next-layout\n"
     );
     assert!(stderr(&first).is_empty());
+    assert!(!harness.socket_path().exists());
+    Ok(())
+}
+
+#[test]
+fn list_keys_bare_reverse_does_not_reverse_default_order_without_server(
+) -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("list-keys-bare-reverse")?;
+
+    let default = harness.run(&["list-keys", "-T", "prefix"])?;
+    assert_eq!(default.status.code(), Some(0));
+    assert!(stderr(&default).is_empty());
+
+    let bare_reverse = harness.run(&["list-keys", "-r", "-T", "prefix"])?;
+    assert_eq!(bare_reverse.status.code(), Some(0));
+    assert_eq!(stdout(&bare_reverse), stdout(&default));
+    assert!(stderr(&bare_reverse).is_empty());
     assert!(!harness.socket_path().exists());
     Ok(())
 }
@@ -957,6 +974,20 @@ fn non_start_server_command_does_not_auto_start() -> Result<(), Box<dyn Error>> 
         !harness.pid_path().exists(),
         "list-sessions must not launch the daemon"
     );
+    assert!(!harness.socket_path().exists());
+    Ok(())
+}
+
+#[test]
+fn bare_semicolon_requires_existing_server_without_autostart() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("bare-semicolon-no-start")?;
+    let _cleanup = harness.auto_start_cleanup()?;
+
+    let output = harness.run(&[";"])?;
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_absent_server_error(&output, &harness, ";");
+    assert!(stdout(&output).is_empty());
     assert!(!harness.socket_path().exists());
     Ok(())
 }

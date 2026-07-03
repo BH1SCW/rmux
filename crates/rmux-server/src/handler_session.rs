@@ -911,6 +911,7 @@ impl RequestHandler {
         &self,
         request: rmux_proto::ListSessionsRequest,
     ) -> Response {
+        let has_explicit_sort = request.sort_order.is_some();
         let sort_order = match parse_session_sort_order(request.sort_order.as_deref()) {
             Some(sort_order) => sort_order,
             None if request.sort_order.is_some() => {
@@ -939,7 +940,11 @@ impl RequestHandler {
                 activity_at: session.activity_at(),
             })
             .collect::<Vec<_>>();
-        sort_list_sessions(&mut sessions, sort_order, request.reversed);
+        sort_list_sessions(
+            &mut sessions,
+            sort_order,
+            request.reversed && has_explicit_sort,
+        );
 
         let active_attach = self.active_attach.lock().await;
         let active_control = self.active_control.lock().await;

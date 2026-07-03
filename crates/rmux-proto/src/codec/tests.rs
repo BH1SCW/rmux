@@ -79,13 +79,13 @@ fn every_request_variant_round_trips_through_the_frame_codec() {
         Request::LastWindow(LastWindowRequest {
             target: alpha.clone(),
         }),
-        Request::ListWindows(ListWindowsRequest {
+        Request::ListWindows(Box::new(ListWindowsRequest {
             target: alpha.clone(),
             format: Some("#{window_index}".to_owned()),
             filter: None,
             sort_order: None,
             reversed: false,
-        }),
+        })),
         Request::MoveWindow(MoveWindowRequest {
             source: Some(WindowTarget::with_window(alpha.clone(), 1)),
             target: MoveWindowTarget::Window(WindowTarget::with_window(beta.clone(), 3)),
@@ -330,14 +330,14 @@ fn every_request_variant_round_trips_through_the_frame_codec() {
             sort_order: None,
             reversed: false,
         }),
-        Request::ListPanes(ListPanesRequest {
+        Request::ListPanes(Box::new(ListPanesRequest {
             target: SessionName::new("alpha").unwrap(),
             format: Some("#{pane_id}".to_owned()),
             filter: None,
             sort_order: None,
             reversed: false,
             target_window_index: None,
-        }),
+        })),
         Request::SourceFile(Box::new(SourceFileRequest {
             paths: vec!["/tmp/rmux.conf".to_owned()],
             quiet: false,

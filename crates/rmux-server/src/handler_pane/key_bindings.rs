@@ -196,19 +196,18 @@ fn list_key_bindings(
     request: &rmux_proto::ListKeysRequest,
     sort_order: KeyBindingSortOrder,
 ) -> Vec<KeyBindingDisplay> {
+    let reversed = request.reversed && request.sort_order.is_some();
     if request.notes && request.table_name.is_none() {
         state
             .key_bindings
-            .list_bindings(None, sort_order, request.reversed)
+            .list_bindings(None, sort_order, reversed)
             .into_iter()
             .filter(|binding| matches!(binding.table_name(), "prefix" | "root"))
             .collect()
     } else {
-        state.key_bindings.list_bindings(
-            request.table_name.as_deref(),
-            sort_order,
-            request.reversed,
-        )
+        state
+            .key_bindings
+            .list_bindings(request.table_name.as_deref(), sort_order, reversed)
     }
 }
 

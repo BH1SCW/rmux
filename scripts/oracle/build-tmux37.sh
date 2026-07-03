@@ -107,13 +107,17 @@ need tar
 mkdir -p "$cache_dir"
 tarball="$cache_dir/tmux-${TMUX_VERSION}.tar.gz"
 if [ ! -f "$tarball" ]; then
-  curl -L --fail --show-error --silent "$TMUX_SOURCE_URL" -o "$tarball"
-fi
-
-actual_tarball_sha="$(sha256_file "$tarball")"
-if [ "$actual_tarball_sha" != "$TMUX_SOURCE_TARBALL_SHA256" ]; then
-  rm -f "$tarball"
-  die "tmux source tarball sha256 mismatch: got $actual_tarball_sha expected $TMUX_SOURCE_TARBALL_SHA256"
+  download_tmp="$(mktemp "${tarball}.tmp.XXXXXX")"
+  if ! curl -L --fail --show-error --silent "$TMUX_SOURCE_URL" -o "$download_tmp"; then
+    rm -f "$download_tmp"
+    die "failed to download tmux source tarball"
+  fi
+  actual_download_sha="$(sha256_file "$download_tmp")"
+  if [ "$actual_download_sha" != "$TMUX_SOURCE_TARBALL_SHA256" ]; then
+    rm -f "$download_tmp"
+    die "tmux source tarball sha256 mismatch: got $actual_download_sha expected $TMUX_SOURCE_TARBALL_SHA256"
+  fi
+  mv -f "$download_tmp" "$tarball"
 fi
 
 workdir="$(mktemp -d "${TMPDIR:-/tmp}/rmux-tmux37-build.XXXXXX")"
@@ -123,7 +127,14 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$workdir/source" "$workdir/install"
-tar -xzf "$tarball" -C "$workdir/source"
+verified_tarball="$workdir/tmux-${TMUX_VERSION}.tar.gz"
+cp "$tarball" "$verified_tarball"
+actual_tarball_sha="$(sha256_file "$verified_tarball")"
+if [ "$actual_tarball_sha" != "$TMUX_SOURCE_TARBALL_SHA256" ]; then
+  rm -f "$tarball"
+  die "tmux source tarball sha256 mismatch: got $actual_tarball_sha expected $TMUX_SOURCE_TARBALL_SHA256"
+fi
+tar -xzf "$verified_tarball" -C "$workdir/source"
 src="$workdir/source/tmux-${TMUX_VERSION}"
 [ -d "$src" ] || die "expected source directory $src"
 

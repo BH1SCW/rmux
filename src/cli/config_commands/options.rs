@@ -234,7 +234,9 @@ fn resolve_set_option_scope(
         if is_user || supports_scope(&scope) {
             return Ok(scope.into());
         }
-        return Ok(ResolvedSetOptionScope::NoOp);
+        if !request.global {
+            return Ok(ResolvedSetOptionScope::NoOp);
+        }
     }
 
     if request.pane {

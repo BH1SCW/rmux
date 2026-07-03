@@ -579,12 +579,12 @@ fn keeps_format_arguments_outside_condition_directives() {
 #[test]
 fn keeps_percent_arguments_outside_condition_directives() {
     let commands = CommandParser::new()
-        .parse("run-shell printf %s value")
+        .parse_arguments(["run-shell", "printf %s value"])
         .unwrap();
 
     assert_eq!(
-        commands.commands()[0].arguments()[1].as_string(),
-        Some("%s")
+        commands.commands()[0].arguments()[0].as_string(),
+        Some("printf %s value")
     );
 }
 

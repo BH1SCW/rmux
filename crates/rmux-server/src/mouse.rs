@@ -11,6 +11,7 @@ use rmux_proto::{OptionName, PaneTarget, SessionName};
 use crate::copy_mode::CopyModeMouseContext;
 use crate::input_keys::MouseForwardEvent;
 use crate::pane_terminals::HandlerState;
+use crate::status_lines::status_line_count;
 
 mod hit;
 mod types;
@@ -617,14 +618,6 @@ fn parse_scrollbar_style(value: Option<&str>) -> (u16, u16) {
         }
     }
     (width, pad)
-}
-
-fn status_line_count(status: Option<&str>, rows: u16) -> u16 {
-    let requested = match status {
-        Some("on") | None => 1,
-        Some(value) => value.parse::<u16>().unwrap_or(1),
-    };
-    requested.clamp(1, rows)
 }
 
 #[cfg(test)]

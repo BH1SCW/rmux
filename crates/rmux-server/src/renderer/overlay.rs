@@ -1,8 +1,9 @@
 #![allow(dead_code)]
 
 use rmux_core::{BoxLines, PaneGeometry, Style};
-use rmux_proto::{OptionName, TerminalSize};
+use rmux_proto::TerminalSize;
 
+use super::status::status_message_line_index;
 use super::{RenderedPrompt, StatusGeometry};
 use crate::format_runtime::RuntimeFormatContext;
 use crate::status_ranges::{StatusLineLayout, StatusRange, StatusRangeType};
@@ -220,7 +221,7 @@ pub(crate) fn status_line_layout(
         );
         let mut ranges = Vec::new();
         if rendered > 0 {
-            let line = status_message_line_index(session, options, geometry.status_lines);
+            let line = status_message_line_index(session.name(), options, geometry.status_lines);
             push_range(
                 &mut ranges,
                 0,
@@ -254,21 +255,6 @@ pub(crate) fn status_line_layout(
         }));
     }
     Some(StatusLineLayout { ranges })
-}
-
-fn status_message_line_index(
-    session: &rmux_core::Session,
-    options: &rmux_core::OptionStore,
-    status_lines: u16,
-) -> u16 {
-    if status_lines == 0 {
-        return 0;
-    }
-    options
-        .resolve(Some(session.name()), OptionName::MessageLine)
-        .and_then(|value| value.parse::<u16>().ok())
-        .unwrap_or(0)
-        .min(status_lines.saturating_sub(1))
 }
 
 pub(crate) fn render_menu_overlay(spec: &MenuRenderSpec) -> Vec<u8> {

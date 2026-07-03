@@ -312,16 +312,16 @@ impl RequestHandler {
             }
         }
 
-        let output = match collect_list_pane_output_with_selection(
-            &state,
+        let output = match collect_list_pane_output_with_selection(ListPaneOutputSelection {
+            state: &state,
             session,
             attached_count,
-            request.target_window_index,
-            request.format.as_deref(),
-            request.filter.as_deref(),
-            request.sort_order.as_deref(),
-            request.reversed,
-        ) {
+            target_window_index: request.target_window_index,
+            format: request.format.as_deref(),
+            filter: request.filter.as_deref(),
+            sort_order: request.sort_order.as_deref(),
+            reversed: request.reversed,
+        }) {
             Ok(output) => output,
             Err(error) => return Response::Error(ErrorResponse { error }),
         };
@@ -632,16 +632,30 @@ pub(in crate::handler) fn attached_status_message_for_error(error: &RmuxError) -
     }
 }
 
-fn collect_list_pane_output_with_selection(
-    state: &HandlerState,
-    session: &rmux_core::Session,
+struct ListPaneOutputSelection<'a> {
+    state: &'a HandlerState,
+    session: &'a rmux_core::Session,
     attached_count: usize,
     target_window_index: Option<u32>,
-    format: Option<&str>,
-    filter: Option<&str>,
-    sort_order: Option<&str>,
+    format: Option<&'a str>,
+    filter: Option<&'a str>,
+    sort_order: Option<&'a str>,
     reversed: bool,
+}
+
+fn collect_list_pane_output_with_selection(
+    selection: ListPaneOutputSelection<'_>,
 ) -> Result<CommandOutput, RmuxError> {
+    let ListPaneOutputSelection {
+        state,
+        session,
+        attached_count,
+        target_window_index,
+        format,
+        filter,
+        sort_order,
+        reversed,
+    } = selection;
     let sort_order = match PaneListSortOrder::parse(sort_order) {
         Some(sort_order) => sort_order,
         None if sort_order.is_some() => {

@@ -88,9 +88,9 @@ pub(in crate::handler::scripting_support) fn parse_set_hook(
     }
 
     let hook = parse_hook_spec(&args.required("set-hook hook")?)?;
-    let scope = resolve_hook_scope(
-        "set-hook",
-        hook.hook,
+    let scope = resolve_hook_scope(HookScopeRequest {
+        command: "set-hook",
+        hook: hook.hook,
         global,
         window,
         pane,
@@ -98,7 +98,7 @@ pub(in crate::handler::scripting_support) fn parse_set_hook(
         run_immediately,
         sessions,
         find_context,
-    )?;
+    })?;
     let command = if run_immediately || unset {
         args.optional()
     } else {
@@ -258,17 +258,30 @@ struct ParsedHookSpec {
     index: Option<u32>,
 }
 
-fn resolve_hook_scope(
-    command: &str,
+struct HookScopeRequest<'a> {
+    command: &'a str,
     hook: HookName,
     global: bool,
     window: bool,
     pane: bool,
     target: Option<Target>,
     run_immediately: bool,
-    sessions: &SessionStore,
-    find_context: &TargetFindContext,
-) -> Result<ScopeSelector, RmuxError> {
+    sessions: &'a SessionStore,
+    find_context: &'a TargetFindContext,
+}
+
+fn resolve_hook_scope(request: HookScopeRequest<'_>) -> Result<ScopeSelector, RmuxError> {
+    let HookScopeRequest {
+        command,
+        hook,
+        global,
+        window,
+        pane,
+        target,
+        run_immediately,
+        sessions,
+        find_context,
+    } = request;
     if window && pane {
         return Err(RmuxError::Server(format!(
             "{command} does not support combining -w and -p"

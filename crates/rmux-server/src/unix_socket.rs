@@ -171,7 +171,7 @@ fn validate_bound_socket(socket_path: &Path, require_owner_only: bool) -> io::Re
 }
 
 fn socket_parent_or_current(socket_path: &Path) -> io::Result<&Path> {
-    let Some(parent) = socket_path.parent() else {
+    let Some(parent) = rmux_os::path::parent_or_current(socket_path) else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -180,11 +180,6 @@ fn socket_parent_or_current(socket_path: &Path) -> io::Result<&Path> {
             ),
         ));
     };
-
-    if parent.as_os_str().is_empty() {
-        return Ok(Path::new("."));
-    }
-
     Ok(parent)
 }
 

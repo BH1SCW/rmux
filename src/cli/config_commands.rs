@@ -303,13 +303,6 @@ mod tests {
         }
     }
 
-    fn resolve_set_option_noop(command: SetOptionCommandKind, args: SetOptionArgs) {
-        assert_eq!(
-            resolve_set_option_command(command, args).expect("set-option resolves"),
-            ResolvedSetOptionCommand::NoOp
-        );
-    }
-
     #[test]
     fn set_environment_without_value_reports_tmux_message_before_connecting() {
         let error = super::run_set_environment(
@@ -406,16 +399,18 @@ mod tests {
     }
 
     #[test]
-    fn set_option_server_flag_ignores_non_server_options_like_tmux() {
-        resolve_set_option_noop(
+    fn set_option_server_flag_is_ignored_for_non_server_options_like_tmux() {
+        let resolved = resolve_set_option_args(
             SetOptionCommandKind::SetOption,
             SetOptionArgs {
                 server: true,
                 ..global_set_args("mode-style", "fg=black,bg=red")
             },
-        );
+        )
+        .expect("window global set-option resolves");
+        assert_eq!(resolved.scope, OptionScopeSelector::WindowGlobal);
 
-        resolve_set_option_noop(
+        let resolved = resolve_set_option_args(
             SetOptionCommandKind::SetOption,
             SetOptionArgs {
                 global: false,
@@ -426,6 +421,11 @@ mod tests {
                 value: Some("append".to_owned()),
                 ..global_set_args("status-left", "append")
             },
+        )
+        .expect("targeted session set-option resolves");
+        assert_eq!(
+            resolved.scope,
+            OptionScopeSelector::Session(SessionName::new("alpha").expect("valid session name"))
         );
     }
 

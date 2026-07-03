@@ -556,6 +556,15 @@ fn resolve_set_option_scope(
         .is_some_and(|base| base.starts_with('@'));
     let supports_scope = |scope: &OptionScopeSelector| option_name_supports_scope(option, scope);
 
+    if !is_user && pane {
+        if let Some(Target::Pane(target)) = target.clone() {
+            let scope = OptionScopeSelector::Pane(target);
+            if supports_scope(&scope) {
+                return Ok(scope.into());
+            }
+        }
+    }
+
     if !global && !is_user && (server || pane || window) {
         let scope = natural_known_set_option_scope(option, target)?;
         return Ok(scope.into());

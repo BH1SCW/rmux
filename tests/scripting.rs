@@ -10,14 +10,14 @@ use common::{assert_success, read_until_contains, stderr, stdout, AttachedSessio
 use rmux_proto::TerminalSize;
 
 #[test]
-fn foreground_run_shell_suppresses_stdout_like_tmux() -> Result<(), Box<dyn Error>> {
+fn foreground_run_shell_prints_stdout_like_tmux() -> Result<(), Box<dyn Error>> {
     let harness = CliHarness::new("run-shell-stdout")?;
     let _daemon = harness.start_hidden_daemon()?;
 
     let output = harness.run(&["run-shell", "printf hello"])?;
 
     assert_eq!(output.status.code(), Some(0));
-    assert!(stdout(&output).is_empty());
+    assert_eq!(stdout(&output), "hello");
     assert!(stderr(&output).is_empty());
     Ok(())
 }
@@ -79,21 +79,23 @@ fn run_shell_exports_parseable_tmux_program_shim() -> Result<(), Box<dyn Error>>
 }
 
 #[test]
-fn run_shell_nonzero_preserves_exit_status_without_stdout() -> Result<(), Box<dyn Error>> {
+fn run_shell_nonzero_preserves_exit_status_and_stdout() -> Result<(), Box<dyn Error>> {
     let harness = CliHarness::new("run-shell-nonzero")?;
     let _daemon = harness.start_hidden_daemon()?;
 
     let output = harness.run(&["run-shell", "printf hidden; exit 9"])?;
 
     assert_eq!(output.status.code(), Some(9));
-    assert!(stdout(&output).is_empty());
+    assert_eq!(
+        stdout(&output),
+        "hidden\n'printf hidden; exit 9' returned 9\n"
+    );
     assert!(stderr(&output).is_empty());
     Ok(())
 }
 
 #[test]
-fn source_file_run_shell_nonzero_preserves_exit_status_without_stdout() -> Result<(), Box<dyn Error>>
-{
+fn source_file_run_shell_nonzero_preserves_exit_status_and_stdout() -> Result<(), Box<dyn Error>> {
     let harness = CliHarness::new("source-file-run-shell-nonzero")?;
     let _daemon = harness.start_hidden_daemon()?;
     let config = harness.tmpdir().join("run-shell-nonzero.conf");
@@ -102,7 +104,10 @@ fn source_file_run_shell_nonzero_preserves_exit_status_without_stdout() -> Resul
     let output = harness.run(&["source-file", config.to_str().expect("utf-8 config path")])?;
 
     assert_eq!(output.status.code(), Some(7));
-    assert!(stdout(&output).is_empty());
+    assert_eq!(
+        stdout(&output),
+        "hidden\n'printf hidden; exit 7' returned 7\n"
+    );
     assert!(stderr(&output).is_empty());
     Ok(())
 }
@@ -117,8 +122,8 @@ fn source_file_later_successful_run_shell_clears_prior_run_shell_status(
 
     let output = harness.run(&["source-file", config.to_str().expect("utf-8 config path")])?;
 
-    assert_success(&output);
-    assert!(stdout(&output).is_empty());
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout(&output), "'exit 7' returned 7\n");
     assert!(stderr(&output).is_empty());
     Ok(())
 }
@@ -178,7 +183,14 @@ fn run_shell_stdout_is_drained_without_cli_output() -> Result<(), Box<dyn Error>
     let output = harness.run(&["run-shell", command])?;
 
     assert_eq!(output.status.code(), Some(0));
-    assert!(stdout(&output).is_empty());
+    let stdout = stdout(&output);
+    assert!(
+        stdout.len() > 900_000,
+        "run-shell stdout should drain a large payload, got {} bytes",
+        stdout.len()
+    );
+    assert!(stdout.starts_with("AAAA"));
+    assert!(stdout.ends_with("\nrmux: run-shell output truncated\n"));
     assert!(stderr(&output).is_empty());
     Ok(())
 }
@@ -722,7 +734,9 @@ fn source_file_recursion_through_tmux_shim_is_bounded() -> Result<(), Box<dyn Er
     let output = harness.run(&["source-file", config.to_str().expect("utf-8 config path")])?;
 
     assert_eq!(output.status.code(), Some(1));
-    assert!(stdout(&output).is_empty());
+    let stdout = stdout(&output);
+    assert!(stdout.contains("'tmux source-file "));
+    assert!(stdout.contains("' returned 1\n"));
     assert!(stderr(&output).is_empty());
     Ok(())
 }
@@ -1246,7 +1260,10 @@ fn source_file_verbose_prefixes_each_command_with_path_and_line() -> Result<(), 
     let harness = CliHarness::new("source-file-verbose-prefix")?;
     let _daemon = harness.start_hidden_daemon()?;
     let config = harness.tmpdir().join("verbose.conf");
-    fs::write(&config, "set-buffer -b sf yes\ndisplay-message -p hello\n")?;
+    fs::write(
+        &config,
+        "set-buffer -b sf yes; display-message -p hello\ndisplay-message -p bye\n",
+    )?;
 
     let output = harness.run(&[
         "source-file",
@@ -1258,7 +1275,7 @@ fn source_file_verbose_prefixes_each_command_with_path_and_line() -> Result<(), 
     assert_eq!(
         stdout(&output),
         format!(
-            "{}:1: set-buffer -b sf yes\n{}:2: display-message -p hello\nhello\n",
+            "{}:1: set-buffer -b sf yes ; display-message -p hello\n{}:2: display-message -p bye\nhello\nbye\n",
             config.display(),
             config.display()
         )

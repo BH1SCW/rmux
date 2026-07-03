@@ -12,10 +12,11 @@ use rmux_core::{WINLINK_ACTIVITY, WINLINK_BELL, WINLINK_SILENCE};
 use rmux_proto::SendKeysRequest;
 use rmux_proto::{
     DisplayMessageRequest, HookLifecycle, HookName, KillWindowRequest, NewSessionExtRequest,
-    NewSessionRequest, NewWindowRequest, NextWindowRequest, OptionName, PaneTarget,
-    PreviousWindowRequest, Request, Response, ScopeSelector, SelectPaneRequest, SessionName,
-    SetHookMutationRequest, SetOptionMode, SetOptionRequest, ShowMessagesRequest, SplitDirection,
-    SplitWindowExtRequest, SplitWindowTarget, Target, TerminalSize, WindowTarget,
+    NewSessionRequest, NewWindowRequest, NextWindowRequest, OptionName, OptionScopeSelector,
+    PaneTarget, PreviousWindowRequest, Request, Response, ScopeSelector, SelectPaneRequest,
+    SessionName, SetHookMutationRequest, SetOptionByNameRequest, SetOptionMode, SetOptionRequest,
+    ShowMessagesRequest, SplitDirection, SplitWindowExtRequest, SplitWindowTarget, Target,
+    TerminalSize, WindowTarget,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -224,6 +225,26 @@ async fn set_option(
         }))
         .await;
     assert!(matches!(response, Response::SetOption(_)));
+}
+
+async fn set_server_option_by_name(handler: &RequestHandler, name: &str, value: &str) {
+    let response = handler
+        .handle(Request::SetOptionByName(Box::new(SetOptionByNameRequest {
+            scope: OptionScopeSelector::ServerGlobal,
+            name: name.to_owned(),
+            value: Some(value.to_owned()),
+            mode: SetOptionMode::Replace,
+            only_if_unset: false,
+            unset: false,
+            unset_pane_overrides: false,
+            format: false,
+            format_target: None,
+        })))
+        .await;
+    assert!(
+        matches!(response, Response::SetOptionByName(_)),
+        "{response:?}"
+    );
 }
 
 async fn recv_lifecycle(
@@ -639,6 +660,7 @@ async fn pane_title_change_output_emits_lifecycle_hook_event() {
 async fn pane_set_clipboard_output_emits_hook_without_activity() {
     let handler = RequestHandler::new();
     let session = create_quiet_session(&handler, "pane-clipboard-hook").await;
+    set_server_option_by_name(&handler, "set-clipboard", "on").await;
     set_global_hook(
         &handler,
         HookName::PaneSetClipboard,
@@ -670,6 +692,44 @@ async fn pane_set_clipboard_output_emits_hook_without_activity() {
 
     drain_lifecycle_hooks(&handler, &mut lifecycle).await;
     wait_for_buffer(&handler, "clipboard-hook", "clip,").await;
+}
+
+#[tokio::test]
+async fn pane_set_clipboard_hook_requires_set_clipboard_on() {
+    let handler = RequestHandler::new();
+    let session = create_quiet_session(&handler, "pane-clipboard-external").await;
+    set_global_hook(
+        &handler,
+        HookName::PaneSetClipboard,
+        "set-buffer -a -b clipboard-hook clip,",
+    )
+    .await;
+    let mut lifecycle = handler.subscribe_lifecycle_events();
+    let pane_id = {
+        let state = handler.state.lock().await;
+        state
+            .sessions
+            .session(&session)
+            .and_then(|session| session.window_at(0))
+            .and_then(|window| window.pane(0).map(|pane| pane.id()))
+            .expect("window pane exists")
+    };
+
+    handler
+        .handle_pane_alert_event(crate::pane_io::PaneAlertEvent {
+            session_name: session,
+            pane_id,
+            bell_count: 0,
+            title_changed: false,
+            clipboard_set: true,
+            queue_activity_alert: false,
+            generation: None,
+        })
+        .await;
+
+    drain_lifecycle_hooks(&handler, &mut lifecycle).await;
+    let state = handler.state.lock().await;
+    assert!(state.buffers.show(Some("clipboard-hook")).is_err());
 }
 
 #[tokio::test]

@@ -192,14 +192,15 @@ fn list_default_key_bindings(
     request: &ListKeysRequest,
     sort_order: KeyBindingSortOrder,
 ) -> Vec<KeyBindingDisplay> {
+    let reversed = request.reversed && request.sort_order.is_some();
     if request.notes && request.table_name.is_none() {
         store
-            .list_bindings(None, sort_order, request.reversed)
+            .list_bindings(None, sort_order, reversed)
             .into_iter()
             .filter(|binding| matches!(binding.table_name(), "prefix" | "root"))
             .collect()
     } else {
-        store.list_bindings(request.table_name.as_deref(), sort_order, request.reversed)
+        store.list_bindings(request.table_name.as_deref(), sort_order, reversed)
     }
 }
 

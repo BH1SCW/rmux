@@ -786,23 +786,49 @@ fn tmux_version(path: &Path) -> Result<String, String> {
 }
 
 fn sha256sum(path: &Path) -> Result<String, String> {
-    let output = Command::new("sha256sum")
-        .arg(path)
-        .output()
-        .map_err(|error| format!("failed to hash {} with sha256sum: {error}", path.display()))?;
-    if !output.status.success() {
-        return Err(format!(
-            "sha256sum failed for {} with status {:?}",
-            path.display(),
-            output.status.code()
-        ));
+    let candidates: [(&str, &[&str], Sha256Output); 3] = [
+        ("sha256sum", &[], Sha256Output::FirstField),
+        ("shasum", &["-a", "256"], Sha256Output::FirstField),
+        ("openssl", &["dgst", "-sha256"], Sha256Output::LastField),
+    ];
+    let mut failures = Vec::new();
+
+    for (program, args, output_kind) in candidates {
+        match Command::new(program).args(args).arg(path).output() {
+            Ok(output) if output.status.success() => {
+                return parse_sha256_output(output_kind, &output.stdout).ok_or_else(|| {
+                    format!("{program} did not return a digest for {}", path.display())
+                });
+            }
+            Ok(output) => failures.push(format!(
+                "{program} exited {:?}: {}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            )),
+            Err(error) => failures.push(format!("{program}: {error}")),
+        }
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    stdout
-        .split_whitespace()
-        .next()
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| format!("sha256sum did not return a digest for {}", path.display()))
+
+    Err(format!(
+        "failed to hash {} with sha256sum, shasum, or openssl: {}",
+        path.display(),
+        failures.join("; ")
+    ))
+}
+
+#[derive(Clone, Copy)]
+enum Sha256Output {
+    FirstField,
+    LastField,
+}
+
+fn parse_sha256_output(kind: Sha256Output, output: &[u8]) -> Option<String> {
+    let line = std::str::from_utf8(output).ok()?.lines().next()?.trim();
+    let field = match kind {
+        Sha256Output::FirstField => line.split_whitespace().next()?,
+        Sha256Output::LastField => line.split_whitespace().last()?,
+    };
+    Some(field.to_owned())
 }
 
 fn assert_directory_empty(path: &Path) -> Result<(), Box<dyn Error>> {
@@ -820,5 +846,27 @@ fn assert_directory_empty(path: &Path) -> Result<(), Box<dyn Error>> {
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+mod sha256_tests {
+    use super::{parse_sha256_output, Sha256Output};
+
+    #[test]
+    fn parses_sha256sum_style_output() {
+        assert_eq!(
+            parse_sha256_output(Sha256Output::FirstField, b"abc123  /tmp/tmux\n").as_deref(),
+            Some("abc123")
+        );
+    }
+
+    #[test]
+    fn parses_openssl_style_output() {
+        assert_eq!(
+            parse_sha256_output(Sha256Output::LastField, b"SHA2-256(/tmp/tmux)= deadbeef\n",)
+                .as_deref(),
+            Some("deadbeef")
+        );
     }
 }

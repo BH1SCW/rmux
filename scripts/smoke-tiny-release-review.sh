@@ -78,6 +78,12 @@ assert_stdout_contains() {
     die "$prefix stdout did not contain: $expected"
 }
 
+assert_stderr_contains() {
+  local prefix="$1" expected="$2"
+  grep -Fq "$expected" "$SMOKE_ROOT/${prefix}.err" ||
+    die "$prefix stderr did not contain: $expected"
+}
+
 assert_stdout_not_empty() {
   local prefix="$1"
   [ -s "$SMOKE_ROOT/${prefix}.out" ] || die "$prefix stdout was empty"
@@ -348,7 +354,7 @@ EOF
   run_capture source_status -L "$sock" source-file "$source_file"
   assert_rc source_status 1
   assert_trace source_status "rmux tiny: direct: source-file"
-  assert_stdout_contains source_status "$missing"
+  assert_stderr_contains source_status "$missing"
   assert_stdout_line source_status "after"
 
   "$RMUX" -S "$real" new-session -d -s base sleep 60 >/dev/null

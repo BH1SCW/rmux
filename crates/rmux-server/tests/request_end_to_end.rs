@@ -550,14 +550,14 @@ async fn rename_listing_and_wait_for_requests_round_trip_over_real_socket(
 
     let listed_before = send_request(
         harness.socket_path(),
-        &Request::ListPanes(ListPanesRequest {
+        &Request::ListPanes(Box::new(ListPanesRequest {
             target: alpha.clone(),
             format: Some("#{session_name}:#{window_index}:#{pane_index}".to_owned()),
             filter: None,
             sort_order: None,
             reversed: false,
             target_window_index: None,
-        }),
+        })),
     )
     .await?;
     let before_lines = nonempty_lines(std::str::from_utf8(
@@ -622,14 +622,14 @@ async fn rename_listing_and_wait_for_requests_round_trip_over_real_socket(
 
     let panes_after = send_request(
         harness.socket_path(),
-        &Request::ListPanes(ListPanesRequest {
+        &Request::ListPanes(Box::new(ListPanesRequest {
             target: gamma.clone(),
             format: Some("#{session_name}:#{window_index}:#{pane_index}".to_owned()),
             filter: None,
             sort_order: None,
             reversed: false,
             target_window_index: None,
-        }),
+        })),
     )
     .await?;
     let after_lines = nonempty_lines(std::str::from_utf8(

@@ -432,10 +432,16 @@ fn list_sessions_supports_filter_sort_order_surface_and_reverse() -> Result<(), 
         "command list-sessions: -O expects an argument\n"
     );
 
-    let reversed = harness.run(&["list-sessions", "-r", "-F", "#{session_name}"])?;
-    assert_eq!(reversed.status.code(), Some(0));
-    assert_eq!(stdout(&reversed), "gamma\nbeta\nalpha\n");
-    assert!(stderr(&reversed).is_empty());
+    let bare_reverse = harness.run(&["list-sessions", "-r", "-F", "#{session_name}"])?;
+    assert_eq!(bare_reverse.status.code(), Some(0));
+    assert_eq!(stdout(&bare_reverse), "alpha\nbeta\ngamma\n");
+    assert!(stderr(&bare_reverse).is_empty());
+
+    let explicit_reverse =
+        harness.run(&["list-sessions", "-O", "name", "-r", "-F", "#{session_name}"])?;
+    assert_eq!(explicit_reverse.status.code(), Some(0));
+    assert_eq!(stdout(&explicit_reverse), "gamma\nbeta\nalpha\n");
+    assert!(stderr(&explicit_reverse).is_empty());
 
     Ok(())
 }

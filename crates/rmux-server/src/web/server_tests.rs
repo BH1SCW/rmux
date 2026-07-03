@@ -801,13 +801,13 @@ async fn session_spectator_can_select_windows_without_operator_access() {
     })
     .await;
     let Response::ListWindows(listed) = handler
-        .handle(Request::ListWindows(ListWindowsRequest {
+        .handle(Request::ListWindows(Box::new(ListWindowsRequest {
             target: session_name,
             format: None,
             filter: None,
             sort_order: None,
             reversed: false,
-        }))
+        })))
         .await
     else {
         panic!("expected list-windows response");

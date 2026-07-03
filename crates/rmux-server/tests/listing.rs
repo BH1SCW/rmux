@@ -140,7 +140,7 @@ async fn list_panes_uses_shared_formatter_through_real_socket() -> Result<(), Bo
 
     let listed = send_request(
         harness.socket_path(),
-        &Request::ListPanes(ListPanesRequest {
+        &Request::ListPanes(Box::new(ListPanesRequest {
             target: alpha,
             format: Some(
                 "#{session_name}:#{window_index}:#{pane_index}:#{pane_id}:#{pane_active}"
@@ -150,7 +150,7 @@ async fn list_panes_uses_shared_formatter_through_real_socket() -> Result<(), Bo
             sort_order: None,
             reversed: false,
             target_window_index: None,
-        }),
+        })),
     )
     .await?;
 

@@ -65,8 +65,7 @@ impl ShellSpec {
                 .arg("/D")
                 .arg("/S")
                 .arg("/C")
-                .arg(self.program.as_os_str())
-                .arg(command),
+                .windows_verbatim_args(batch_cmd_tail(&self.program, command)),
             #[cfg(windows)]
             ShellKind::Other => ShellCommandPlan::new(&self.program).arg(command),
         }
@@ -122,6 +121,8 @@ struct ShellCommandPlan {
     program: PathBuf,
     arg0: Option<OsString>,
     args: Vec<OsString>,
+    #[cfg(windows)]
+    windows_verbatim_args: Option<OsString>,
 }
 
 impl ShellCommandPlan {
@@ -130,6 +131,8 @@ impl ShellCommandPlan {
             program: program.to_path_buf(),
             arg0: None,
             args: Vec::new(),
+            #[cfg(windows)]
+            windows_verbatim_args: None,
         }
     }
 
@@ -143,12 +146,23 @@ impl ShellCommandPlan {
         self
     }
 
+    #[cfg(windows)]
+    fn windows_verbatim_args(mut self, args: impl Into<OsString>) -> Self {
+        self.windows_verbatim_args = Some(args.into());
+        self
+    }
+
     fn into_child_command(self) -> ChildCommand {
         let mut command = ChildCommand::new(self.program);
         if let Some(arg0) = self.arg0 {
             command = command.arg0(arg0);
         }
-        command.args(self.args)
+        command = command.args(self.args);
+        #[cfg(windows)]
+        if let Some(args) = self.windows_verbatim_args {
+            command = command.windows_verbatim_args(args);
+        }
+        command
     }
 
     fn into_std_command(self) -> StdCommand {
@@ -159,6 +173,11 @@ impl ShellCommandPlan {
             command.arg0(arg0);
         }
         command.args(self.args);
+        #[cfg(windows)]
+        if let Some(args) = self.windows_verbatim_args {
+            use std::os::windows::process::CommandExt as _;
+            command.raw_arg(args);
+        }
         command
     }
 }
@@ -226,6 +245,21 @@ fn cmd_wrapper_program() -> PathBuf {
     std::env::var_os("COMSPEC")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("cmd.exe"))
+}
+
+#[cfg(windows)]
+fn batch_cmd_tail(program: &Path, command: &str) -> OsString {
+    let tail = format!(
+        "{} {}",
+        cmd_double_quoted(&program.to_string_lossy()),
+        cmd_double_quoted(command)
+    );
+    format!("\"{tail}\"").into()
+}
+
+#[cfg(windows)]
+fn cmd_double_quoted(value: &str) -> String {
+    format!("\"{}\"", value.replace('"', "\"\""))
 }
 
 #[cfg(unix)]
@@ -396,15 +430,15 @@ mod tests {
                 .as_deref(),
             Some("cmd.exe")
         );
+        assert_eq!(plan.args, os_args(["/D", "/S", "/C"]));
         assert_eq!(
-            plan.args,
-            os_args([
-                "/D",
-                "/S",
-                "/C",
-                r"C:\Users\RMUX User\shells\custom shell.bat",
-                "echo RMUX_OK",
-            ])
+            plan.windows_verbatim_args.as_deref(),
+            Some(
+                OsString::from(
+                    "\"\"C:\\Users\\RMUX User\\shells\\custom shell.bat\" \"echo RMUX_OK\"\""
+                )
+                .as_os_str()
+            )
         );
     }
 

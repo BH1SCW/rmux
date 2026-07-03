@@ -1361,9 +1361,7 @@ fn append_verbose_commands(stdout: &mut Vec<u8>, current_file: &str, parsed: &Pa
     if parsed.is_empty() {
         return;
     }
-    for command in parsed.commands() {
-        append_verbose_command(stdout, current_file, command);
-    }
+    append_verbose_command_groups(stdout, current_file, parsed.commands(), None);
 }
 
 fn append_verbose_loaded_commands(
@@ -1373,23 +1371,58 @@ fn append_verbose_loaded_commands(
 ) {
     for batch in &loaded.commands {
         let current_file = batch.current_file.as_deref().unwrap_or_default();
-        for command in batch.commands.commands() {
-            if stop.is_some_and(|stop| {
-                stop.current_file == current_file && command.line() >= stop.line
-            }) {
-                return;
-            }
-            append_verbose_command(stdout, current_file, command);
+        let stop_line = stop
+            .filter(|stop| stop.current_file == current_file)
+            .map(|stop| stop.line);
+        if append_verbose_command_groups(stdout, current_file, batch.commands.commands(), stop_line)
+        {
+            return;
         }
     }
 }
 
-fn append_verbose_command(stdout: &mut Vec<u8>, current_file: &str, command: &ParsedCommand) {
+fn append_verbose_command_groups(
+    stdout: &mut Vec<u8>,
+    current_file: &str,
+    commands: &[ParsedCommand],
+    stop_line: Option<usize>,
+) -> bool {
+    let mut current_line = None;
+    let mut current_commands = Vec::new();
+
+    for command in commands {
+        if stop_line.is_some_and(|stop_line| command.line() >= stop_line) {
+            append_verbose_group(stdout, current_file, current_line, &current_commands);
+            return true;
+        }
+
+        if current_line.is_some_and(|line| line != command.line()) {
+            append_verbose_group(stdout, current_file, current_line, &current_commands);
+            current_commands.clear();
+        }
+
+        current_line = Some(command.line());
+        current_commands.push(command.to_tmux_string());
+    }
+
+    append_verbose_group(stdout, current_file, current_line, &current_commands);
+    false
+}
+
+fn append_verbose_group(
+    stdout: &mut Vec<u8>,
+    current_file: &str,
+    line: Option<usize>,
+    commands: &[String],
+) {
+    let Some(line) = line else {
+        return;
+    };
     stdout.extend_from_slice(current_file.as_bytes());
     stdout.push(b':');
-    stdout.extend_from_slice(command.line().to_string().as_bytes());
+    stdout.extend_from_slice(line.to_string().as_bytes());
     stdout.extend_from_slice(b": ");
-    stdout.extend_from_slice(command.to_tmux_string().as_bytes());
+    stdout.extend_from_slice(commands.join(" ; ").as_bytes());
     stdout.push(b'\n');
 }
 

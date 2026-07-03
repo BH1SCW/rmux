@@ -49,6 +49,14 @@ fn key_lookup_canonicalizes_ctrl_bracket_as_escape() {
 }
 
 #[test]
+fn single_string_binding_rejects_unknown_percent_directives() {
+    let error = parse_binding_command_tokens(&["display-message -p %foo".to_owned()])
+        .expect_err("unknown percent directive should fail like tmux");
+
+    assert_eq!(error.to_string(), "syntax error");
+}
+
+#[test]
 fn key_code_to_bytes_encodes_ascii_control_and_utf8() {
     assert_eq!(
         key_code_to_bytes(key_string_lookup_string("Enter").unwrap()),

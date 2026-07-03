@@ -55,7 +55,14 @@ pub(super) fn run_start_server(
 pub(super) fn run_kill_server(socket_path: &Path) -> Result<i32, ExitFailure> {
     let mut connection = connect(socket_path)
         .map_err(|error| ExitFailure::from_client_connect(socket_path, error))?;
-    probe_kill_server_compatible(&mut connection, socket_path)?;
+    match probe_kill_server_compatible(&mut connection) {
+        Ok(()) => {}
+        Err(error) if kill_server_connection_closed(&error) => return Ok(0),
+        Err(error) if unsupported_wire_version(&error) => {
+            return run_legacy_wire_v1_kill_server(socket_path);
+        }
+        Err(error) => return Err(ExitFailure::from_client(error)),
+    }
     match connection.kill_server_after_write() {
         Ok(()) => Ok(0),
         Err(error) if kill_server_connection_closed(&error) => Ok(0),
@@ -89,15 +96,10 @@ pub(super) fn run_kill_server(socket_path: &Path) -> Result<i32, ExitFailure> {
 }
 
 #[cfg(windows)]
-fn probe_kill_server_compatible(
-    connection: &mut Connection,
-    socket_path: &Path,
-) -> Result<(), ExitFailure> {
+fn probe_kill_server_compatible(connection: &mut Connection) -> Result<(), ClientError> {
     connection
         .supports_capability(CAPABILITY_DAEMON_STATUS)
         .map(|_| ())
-        .map_err(ExitFailure::from_client)
-        .map_err(|error| error.with_socket_context(socket_path))
 }
 
 #[cfg(not(windows))]
