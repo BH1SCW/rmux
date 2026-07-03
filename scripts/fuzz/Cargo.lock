@@ -864,6 +864,7 @@ name = "rmux-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
+ "rmux-proto",
  "rmux-server",
 ]
 

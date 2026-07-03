@@ -15,5 +15,8 @@ rmux-types = { path = "../rmux-types", version = "0.8.0", features = ["serde"] }
 serde = { version = "1.0", features = ["derive"] }
 thiserror = "2.0"
 
+[features]
+fuzzing = []
+
 [dev-dependencies]
 serde_json = "1"

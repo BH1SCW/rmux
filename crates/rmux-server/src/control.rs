@@ -5,12 +5,14 @@ use crate::daemon::ShutdownHandle;
 #[cfg(any(unix, windows))]
 use crate::handler::RequestHandler;
 #[cfg(any(unix, windows))]
+use rmux_core::command_parser::ParsedCommands;
+#[cfg(any(unix, windows))]
 use rmux_ipc::LocalStream;
 use rmux_proto::SessionName;
 #[cfg(windows)]
 use rmux_proto::CONTROL_STDIN_EOF_MARKER;
 #[cfg(any(unix, windows))]
-use rmux_proto::{format_exit_line, format_guard_line, ControlGuardKind};
+use rmux_proto::{format_exit_line, format_guard_line, ControlGuardKind, RmuxError};
 #[cfg(any(unix, windows))]
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(any(unix, windows))]
@@ -20,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(unix, windows))]
 use std::sync::Arc;
 #[cfg(any(unix, windows))]
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(any(unix, windows))]
 use tokio::io::{AsyncReadExt, WriteHalf};
 #[cfg(any(unix, windows))]
@@ -47,6 +49,10 @@ use subscriptions::{
 
 #[cfg(any(unix, windows))]
 const MAX_DEFERRED_CONTROL_NOTIFICATIONS: usize = 1024;
+#[cfg(any(unix, windows))]
+const CONTROL_COMMAND_MAX_ARGUMENTS: usize = 1000;
+#[cfg(any(unix, windows))]
+const CONTROL_COMMAND_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct ControlClientFlags {
@@ -208,7 +214,11 @@ pub(crate) async fn forward_control(
             flush_output_queue(&mut output_queue, &mut write_half, flags, &mut paused_panes)
                 .await?;
 
-            match handler.parse_control_commands(&line).await {
+            match handler
+                .parse_control_commands(&line)
+                .await
+                .and_then(validate_control_command_arguments)
+            {
                 Ok(commands) => {
                     let handler = Arc::clone(&handler);
                     current_command = Some(ActiveControlCommand {
@@ -301,18 +311,63 @@ pub(crate) async fn forward_control(
             }
             result = async {
                 match current_command.as_mut() {
-                    Some(command) => Some((&mut command.task).await),
+                    Some(command) => {
+                        Some(match tokio::time::timeout(
+                            CONTROL_COMMAND_TIMEOUT,
+                            &mut command.task,
+                        )
+                        .await
+                        {
+                            Ok(result) => ControlCommandCompletion::Finished(result),
+                            Err(_) => ControlCommandCompletion::TimedOut,
+                        })
+                    }
                     None => std::future::pending().await,
                 }
             } => {
-                let Some(result) = result else {
+                let Some(completion) = result else {
                     continue;
                 };
                 let Some(command) = current_command.take() else {
                     continue;
                 };
-                let result = result
-                    .map_err(|error| io::Error::other(format!("control command task failed: {error}")))?;
+                let result = match completion {
+                    ControlCommandCompletion::Finished(result) => result
+                        .map_err(|error| io::Error::other(format!("control command task failed: {error}")))?,
+                    ControlCommandCompletion::TimedOut => {
+                        output_queue.enqueue_stdout(
+                            format!(
+                                "command timed out after {}ms",
+                                CONTROL_COMMAND_TIMEOUT.as_millis()
+                            )
+                            .into_bytes(),
+                        );
+                        drain_ready_pane_events(
+                            &mut pane_event_rx,
+                            &mut output_queue,
+                            &mut paused_panes,
+                            flags,
+                        )?;
+                        output_queue.enqueue_line(
+                            format_guard_line(
+                                ControlGuardKind::Error,
+                                command.timestamp,
+                                command.command_number,
+                                command.guard_flag,
+                            )
+                            .into_bytes(),
+                            false,
+                        );
+                        flush_output_queue(
+                            &mut output_queue,
+                            &mut write_half,
+                            flags,
+                            &mut paused_panes,
+                        )
+                        .await?;
+                        continue;
+                    }
+                };
                 if !result.stdout.is_empty() {
                     output_queue.enqueue_stdout(result.stdout);
                 }
@@ -356,6 +411,21 @@ pub(crate) async fn forward_control(
             }
         }
     }
+}
+
+#[cfg(any(unix, windows))]
+fn validate_control_command_arguments(
+    commands: ParsedCommands,
+) -> Result<ParsedCommands, RmuxError> {
+    for command in commands.commands() {
+        let argument_count = command.arguments().len();
+        if argument_count > CONTROL_COMMAND_MAX_ARGUMENTS {
+            return Err(RmuxError::Server(format!(
+                "too many arguments: {argument_count} (maximum {CONTROL_COMMAND_MAX_ARGUMENTS})"
+            )));
+        }
+    }
+    Ok(commands)
 }
 
 #[cfg(any(unix, windows))]
@@ -516,6 +586,13 @@ struct ActiveControlCommand {
     command_number: u64,
     guard_flag: u8,
     task: JoinHandle<ControlCommandResult>,
+}
+
+#[derive(Debug)]
+#[cfg(any(unix, windows))]
+enum ControlCommandCompletion {
+    Finished(Result<ControlCommandResult, tokio::task::JoinError>),
+    TimedOut,
 }
 
 #[cfg(any(unix, windows))]

@@ -53,6 +53,40 @@ stdout, stderr, and exit status they encode.
 Inventory impact: no feature may be advertised from documentation alone unless
 the binary behavior is implemented or explicitly absent from RMUX inventory.
 
+### C-D11: detached RPC wire is exact-versioned in 0.9.0
+
+RMUX detached RPC is an RMUX extension rather than a tmux surface. For 0.9.0,
+the frame envelope is a hard-cut compatibility boundary: `FrameDecoder` and
+`decode_frame` accept only `RMUX_WIRE_VERSION`. The handshake min/max fields
+are advisory after the current envelope decodes; required capabilities remain
+mandatory feature gates.
+
+Test/fixture: `crates/rmux-proto/src/codec/tests.rs` rejects unsupported
+wire versions, `crates/rmux-proto/src/capabilities.rs` locks the advisory
+handshake window and mandatory capabilities, and
+`scripts/fuzz/fuzz_targets/detached_frame_decoder.rs` fuzzes the detached
+frame envelope/decoder.
+
+Inventory impact: none for tmux command inventory. SDK and daemon clients must
+not imply cross-version wire compatibility unless the envelope range is
+explicitly widened and covered by fixtures.
+
+### C-D12: SDK armed waits use a second best-effort cancel transport
+
+The public SDK is an RMUX extension. `Pane::wait_for_next` and
+`Pane::wait_for_text_next` intentionally open a wait transport plus a separate
+best-effort cancellation transport so dropping or timing out an armed wait can
+request cancellation without closing the wait response stream. This double
+connect is not a tmux behavior and is not part of command compatibility.
+
+Test/fixture: `crates/rmux-sdk/tests/armed_wait.rs` asserts that armed waits
+require `sdk.waits.armed`, wait for the daemon armed ACK before returning the
+handle, and send best-effort cancel requests on drop/timeout. On Windows,
+`crates/rmux-sdk/src/wait.rs` retains the 250ms post-ACK dispatch settle.
+
+Inventory impact: none for tmux command inventory. The behavior may be
+documented only as SDK transport policy, not as a tmux CLI feature.
+
 ## Deferred decisions
 
 ### C-D32: floating panes and new-pane remain deferred
