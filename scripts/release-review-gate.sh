@@ -5,7 +5,7 @@ usage() {
   cat <<'USAGE'
 Usage: scripts/release-review-gate.sh [options]
 
-Run the review-derived release gate for RMUX 0.7.x. This intentionally targets
+Run the review-derived release gate for RMUX 0.9.0. This intentionally targets
 the bug classes that manual reviews kept finding: tiny CLI fallback boundaries,
 tmux authority cases, package layout, version drift, platform-neutrality budget,
 and mutating target-action retry safety.
@@ -78,7 +78,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 cd "$repo_root"
-perf_baseline="benches/perf/baselines/release-0.7.0.json"
+perf_baseline="benches/perf/baselines/release-0.9.0.json"
 
 case "$target_dir" in
   /*) ;;
@@ -93,6 +93,7 @@ run_step "release versions" scripts/check-release-versions.sh
 run_step "formatting" cargo fmt --all -- --check
 run_step "perf baseline JSON" \
   bash -c 'test -s "$1" && python3 -m json.tool "$1" >/dev/null' _ "$perf_baseline"
+run_step "perf baseline Lot 9 coverage" python3 scripts/check-perf-baseline.py "$perf_baseline"
 run_step "perf comparator" \
   python3 scripts/perf-diff.py "$perf_baseline" "$perf_baseline" \
     --fail-on-regression \

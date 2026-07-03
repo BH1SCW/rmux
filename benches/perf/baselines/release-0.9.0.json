@@ -1,0 +1,49 @@
+{
+  "schema": 2,
+  "kind": "rmux-perf-baseline",
+  "release": "release-0.9.0",
+  "timestamp": "2026-07-03T03:22:44Z",
+  "git": {"branch":"release/0.9.0","commit":"ecdb714304069fcdac17ad344743819ed4a41bca","describe":"v0.7.1-27-gecdb71430-dirty"},
+  "environment": {"platform":"darwin","kernel":"24.6.0","machine":"arm64","rustc":"rustc 1.95.0 (59807616e 2026-04-14)","rustc_verbose":"rustc 1.95.0 (59807616e 2026-04-14);binary: rustc;commit-hash: 59807616e1fa2540724bfbac14d7976d7e4a3860;commit-date: 2026-04-14;host: aarch64-apple-darwin;release: 1.95.0;LLVM version: 22.1.2","toolchain":"stable-aarch64-apple-darwin (overridden by '/Users/pingudelfuego/Projects/rmux/rust-toolchain.toml')","allocator":"system","cpu_governor":"unknown"},
+  "versions": {"rmux":"rmux 0.8.0","tmux":"tmux 3.7b","rustc":"rustc 1.95.0 (59807616e 2026-04-14)"},
+  "binary": {"path":"/Users/pingudelfuego/Projects/rmux/target/release/rmux","size_bytes":11032176},
+  "memory": {"rss_proxy_kib":null,"status":"probe-failed","note":"/usr/bin/time -v diagnose --json proxy"},
+  "parameters": {"iterations":30,"line_count":10000},
+  "artifacts": {"schema1_json":"/Users/pingudelfuego/Projects/rmux/target/perf-baseline/release-0.9.0/schema1/unix-20260703-032244.json","schema1_summary":"/Users/pingudelfuego/Projects/rmux/target/perf-baseline/release-0.9.0/schema1/unix-20260703-032244.txt","baseline_file":"/Users/pingudelfuego/Projects/rmux/benches/perf/baselines/release-0.9.0.json","baseline_summary":"/Users/pingudelfuego/Projects/rmux/target/perf-baseline/release-0.9.0/baselines.md","fixture_manifest":"benches/perf/fixtures/MANIFEST.sha256"},
+  "required_targets": [
+    {"name":"attach_render","status":"collected","source_metric":"attach_render_10000_line_scrollback","note":"PTY attach render until the final scrollback marker is visible"},
+    {"name":"source_file_large_corpus","status":"collected","source_metric":"source_file_1000_commands","note":"large source-file corpus of set-option commands"},
+    {"name":"status_format_heavy","status":"collected","source_metric":"status_format_heavy_expand","note":"heavy status-format expansion through display-message -F"},
+    {"name":"hook_storm","status":"collected","source_metric":"hook_storm_25_after_set_option","note":"after-set-option hook storm driven by source-file"},
+    {"name":"daemon_churn","status":"collected","source_metric":"daemon_churn_10_create_kill","note":"repeated release-artifact daemon create/kill cycles"},
+    {"name":"cold_path_size","status":"collected","source_metric":"binary.size_bytes","note":"release binary byte size"}
+  ],
+  "notes": [
+    "Lot 9 records release-0.9.0 p50/p95 baselines for attach render, large source-file, status format, hook storm, and daemon churn.",
+    "Benchmarks must use a release artifact; debug binaries are rejected by perf-bench.sh and perf-baseline.sh."
+  ],
+  "source": {
+  "schema": 1,
+  "timestamp": "2026-07-03T03:22:44Z",
+  "platform": "darwin",
+  "binary": "/Users/pingudelfuego/Projects/rmux/target/release/rmux",
+  "iterations": 30,
+  "line_count": 10000,
+  "metrics": [
+    {"name":"diagnose_json_cold","p50_ms":5.844,"p95_ms":7.845,"mean_ms":6.081,"min_ms":5.505,"max_ms":9.870,"budget_p95_ms":null,"status":"informational","samples_ms":[6.657,6.557,5.993,5.875,5.505,5.924,6.089,5.888,5.831,7.845,6.049,5.807,5.844,5.808,5.626,6.087,5.594,5.689,5.956,9.870,6.118,5.983,5.899,5.790,5.825,5.840,5.707,5.582,5.648,5.541]},
+    {"name":"daemon_startup","p50_ms":10.315,"p95_ms":11.355,"mean_ms":10.503,"min_ms":9.761,"max_ms":14.796,"budget_p95_ms":750,"status":"pass","samples_ms":[10.215,9.894,11.355,14.796,10.727,10.315,10.510,10.679,10.614,10.067,10.484,10.409,10.410,10.146,10.139,9.946,10.037,10.398,10.498,10.006,10.181,9.761,11.133,9.904,10.951,9.899,9.889,10.627,10.182,10.909]},
+    {"name":"new_session_detached_sh","p50_ms":11.138,"p95_ms":12.436,"mean_ms":11.602,"min_ms":10.854,"max_ms":22.186,"budget_p95_ms":500,"status":"pass","samples_ms":[11.993,11.412,22.186,11.383,11.376,11.102,11.265,10.907,11.023,11.159,11.021,12.065,10.924,11.154,10.974,11.091,11.090,11.150,11.433,11.040,11.028,11.009,11.138,10.984,11.313,11.331,11.010,11.214,10.854,12.436]},
+    {"name":"split_window_detached_sh","p50_ms":5.966,"p95_ms":6.534,"mean_ms":6.028,"min_ms":5.625,"max_ms":6.699,"budget_p95_ms":150,"status":"pass","samples_ms":[5.625,5.982,6.108,5.977,5.902,5.990,5.668,5.817,5.787,5.974,5.842,6.061,6.314,6.531,5.960,6.479,5.846,6.534,5.816,5.935,6.250,6.236,6.313,5.826,5.966,5.726,6.170,5.807,6.699,5.685]},
+    {"name":"send_keys_detached_round_trip","p50_ms":5.411,"p95_ms":6.311,"mean_ms":5.502,"min_ms":4.974,"max_ms":6.427,"budget_p95_ms":20,"status":"pass","samples_ms":[5.294,5.351,6.193,5.693,4.974,5.776,5.228,5.694,5.343,5.617,5.155,5.660,5.454,5.664,5.330,5.390,5.260,5.457,5.140,5.411,5.231,6.311,5.057,5.452,5.581,6.427,5.407,5.647,5.176,5.695]},
+    {"name":"resize_pane_round_trip","p50_ms":5.249,"p95_ms":6.042,"mean_ms":5.353,"min_ms":5.011,"max_ms":6.057,"budget_p95_ms":100,"status":"pass","samples_ms":[5.689,6.042,5.360,5.212,5.174,5.848,5.048,6.057,5.236,5.596,5.377,5.038,5.382,5.077,5.505,5.343,5.698,5.290,5.217,5.133,5.429,5.152,5.249,5.224,5.198,5.193,5.011,5.152,5.347,5.317]},
+    {"name":"pane_output_10000_lines_ready","p50_ms":118.465,"p95_ms":125.371,"mean_ms":119.744,"min_ms":114.131,"max_ms":125.518,"budget_p95_ms":null,"status":"informational","samples_ms":[118.465,124.926,124.443,125.025,116.508,125.371,125.242,115.418,114.954,115.667,122.255,123.123,115.406,124.964,115.552,122.112,120.651,125.518,114.360,115.970,124.385,114.131,114.450,123.210,116.274,124.973,114.840,115.077,116.040,123.002]},
+    {"name":"capture_pane_10000_lines","p50_ms":5.443,"p95_ms":6.193,"mean_ms":5.515,"min_ms":5.055,"max_ms":6.320,"budget_p95_ms":75,"status":"pass","samples_ms":[5.475,6.320,5.266,5.448,5.289,5.388,5.429,5.569,5.335,5.203,5.907,5.209,5.055,5.385,5.478,6.193,6.099,5.464,5.624,5.518,5.323,5.301,5.425,5.569,5.237,5.377,5.443,5.721,5.957,5.447]},
+    {"name":"attach_render_10000_line_scrollback","p50_ms":4.611,"p95_ms":5.632,"mean_ms":4.666,"min_ms":4.416,"max_ms":5.826,"budget_p95_ms":null,"status":"informational","samples_ms":[4.443,4.656,4.474,4.627,4.576,4.569,4.591,4.416,4.640,4.686,4.546,4.598,5.632,4.693,4.636,4.637,4.767,4.579,4.585,4.521,4.611,4.646,4.611,4.639,4.471,4.631,5.826,4.620,4.456,4.608]},
+    {"name":"source_file_1000_commands","p50_ms":100.890,"p95_ms":104.548,"mean_ms":101.210,"min_ms":98.790,"max_ms":105.097,"budget_p95_ms":null,"status":"informational","samples_ms":[99.347,100.792,100.955,102.890,100.064,104.548,99.751,102.922,99.310,102.104,101.525,101.902,101.776,100.890,102.908,100.254,100.351,102.694,102.924,100.962,100.564,99.253,102.014,100.819,98.790,99.299,105.097,99.613,99.001,102.993]},
+    {"name":"status_format_heavy_expand","p50_ms":6.072,"p95_ms":6.866,"mean_ms":6.213,"min_ms":5.896,"max_ms":7.128,"budget_p95_ms":null,"status":"informational","samples_ms":[5.980,6.866,5.996,6.288,6.605,5.970,5.927,5.934,6.232,6.040,6.312,6.445,7.128,6.272,5.896,6.072,6.148,6.056,5.982,6.442,6.344,6.027,5.900,6.122,6.216,6.399,6.031,5.993,5.985,6.776]},
+    {"name":"hook_storm_25_after_set_option","p50_ms":8.675,"p95_ms":9.280,"mean_ms":8.913,"min_ms":8.393,"max_ms":13.734,"budget_p95_ms":null,"status":"informational","samples_ms":[9.103,8.959,9.058,8.675,8.818,8.564,8.594,8.396,8.847,8.626,8.478,8.889,9.280,8.430,8.591,9.156,8.617,9.009,8.635,8.393,8.410,8.871,13.734,8.979,8.803,8.801,8.881,8.510,8.646,8.637]},
+    {"name":"daemon_churn_10_create_kill","p50_ms":148.364,"p95_ms":150.859,"mean_ms":148.727,"min_ms":146.441,"max_ms":151.981,"budget_p95_ms":null,"status":"informational","samples_ms":[150.377,147.060,149.848,147.779,147.596,147.384,151.981,147.789,147.577,146.441,149.448,148.661,148.022,147.940,150.145,150.407,148.158,149.071,147.090,148.364,150.146,149.408,147.793,148.127,147.914,150.859,148.728,148.879,149.652,149.174]}
+  ]
+}
+
+}
