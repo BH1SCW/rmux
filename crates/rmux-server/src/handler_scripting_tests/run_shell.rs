@@ -1,6 +1,6 @@
 use super::*;
 #[tokio::test]
-async fn run_shell_foreground_suppresses_stdout_like_tmux() {
+async fn run_shell_foreground_returns_stdout_like_tmux() {
     let handler = RequestHandler::new();
     use_platform_test_shell(&handler).await;
 
@@ -10,25 +10,29 @@ async fn run_shell_foreground_suppresses_stdout_like_tmux() {
 
     assert_eq!(
         response,
-        Response::RunShell(RunShellResponse::from_exit_status(0))
+        Response::RunShell(RunShellResponse::from_output_and_exit_status(
+            rmux_proto::CommandOutput::from_stdout(b"hello".to_vec()),
+            0,
+        ))
     );
 }
 
 #[tokio::test]
-async fn run_shell_nonzero_returns_exact_exit_status_without_stdout() {
+async fn run_shell_nonzero_returns_stdout_and_returned_message() {
     let handler = RequestHandler::new();
     use_platform_test_shell(&handler).await;
+    let command = shell_print_then_exit_command("hidden", 7);
 
-    let response = handler
-        .handle(run_shell(
-            &shell_print_then_exit_command("hidden", 7),
-            false,
-        ))
-        .await;
+    let response = handler.handle(run_shell(&command, false)).await;
 
     assert_eq!(
         response,
-        Response::RunShell(RunShellResponse::from_exit_status(7))
+        Response::RunShell(RunShellResponse::from_output_and_exit_status(
+            rmux_proto::CommandOutput::from_stdout(
+                format!("hidden\n'{command}' returned 7\n").into_bytes()
+            ),
+            7,
+        ))
     );
 }
 

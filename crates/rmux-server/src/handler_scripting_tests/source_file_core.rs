@@ -212,6 +212,69 @@ async fn source_file_execute_verbose_reports_lookup_prefix_without_running_bad_f
 }
 
 #[tokio::test]
+async fn source_file_verbose_execution_errors_go_to_stderr() {
+    let handler = RequestHandler::new();
+    let root = temp_root("execute-verbose-stderr");
+    let config = root.join("main.conf");
+    write_config(&config, "set-option -g xyzzy on\n");
+
+    let mut request = match source_file_request(vec!["main.conf".to_owned()], Some(root)) {
+        Request::SourceFile(request) => request,
+        _ => unreachable!("source file request"),
+    };
+    request.verbose = true;
+
+    let Response::SourceFile(response) = handler.handle(Request::SourceFile(request)).await else {
+        panic!("source-file -v should return verbose output plus execution stderr");
+    };
+    assert_eq!(response.exit_status(), Some(1));
+    assert_eq!(
+        response
+            .command_output()
+            .expect("source-file -v output")
+            .stdout(),
+        format!("{}:1: set-option -g xyzzy on\n", config.display()).as_bytes()
+    );
+    assert_eq!(
+        std::str::from_utf8(response.stderr()).expect("stderr is UTF-8"),
+        format!("{}:1: invalid option: xyzzy\n", config.display())
+    );
+}
+
+#[tokio::test]
+async fn source_file_read_diagnostics_do_not_move_execution_errors_to_stdout() {
+    let handler = RequestHandler::new();
+    let root = temp_root("read-diagnostic-exec-stderr");
+    fs::create_dir_all(root.join("adir")).expect("create directory entry");
+    write_config(&root.join("b.conf"), "set-option -g xyzzy on\n");
+
+    let response = handler
+        .handle(source_file_request(
+            vec!["*".to_owned()],
+            Some(root.clone()),
+        ))
+        .await;
+
+    let Response::SourceFile(response) = response else {
+        panic!("source-file should return stderr diagnostics, got {response:?}");
+    };
+    assert_eq!(response.exit_status(), Some(1));
+    assert!(
+        response.command_output().is_none(),
+        "read + execution diagnostics must not spill to stdout"
+    );
+    let stderr = std::str::from_utf8(response.stderr()).expect("stderr is UTF-8");
+    assert!(
+        stderr.contains("Input/output error"),
+        "stderr should include directory read diagnostic: {stderr:?}"
+    );
+    assert!(
+        stderr.contains("b.conf:1: invalid option: xyzzy"),
+        "stderr should include execution error: {stderr:?}"
+    );
+}
+
+#[tokio::test]
 async fn source_file_parse_only_reports_parse_without_executing() {
     let handler = RequestHandler::new();
     let root = temp_root("parse-only");
@@ -1049,10 +1112,10 @@ async fn source_file_continues_after_runtime_errors_and_reports_error() {
         "source-file should preserve later stdout, got {}",
         String::from_utf8_lossy(output)
     );
+    let stderr = String::from_utf8_lossy(response.stderr());
     assert!(
-        String::from_utf8_lossy(output).contains("definitely/missing.conf"),
-        "source-file should keep runtime error visible, got {}",
-        String::from_utf8_lossy(output)
+        stderr.contains("definitely/missing.conf"),
+        "source-file should keep runtime error visible on stderr, got {stderr}"
     );
     assert_eq!(
         handler

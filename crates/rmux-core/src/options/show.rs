@@ -369,13 +369,6 @@ impl OptionStore {
             return *scope;
         }
 
-        if matches!(
-            scope,
-            ShowScope::Session(_) | ShowScope::Window(_) | ShowScope::Pane(_)
-        ) {
-            return *scope;
-        }
-
         match metadata.global_root() {
             GlobalRoot::Server => ShowScope::Server,
             GlobalRoot::Session => ShowScope::SessionGlobal,

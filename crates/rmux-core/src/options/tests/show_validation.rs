@@ -436,6 +436,41 @@ fn explicit_window_and_pane_scopes_store_known_options_even_when_registry_scope_
 }
 
 #[test]
+fn named_local_show_queries_fall_back_to_natural_global_defaults() {
+    let store = OptionStore::new();
+    let alpha = session_name("alpha");
+    let window = WindowTarget::with_window(alpha.clone(), 0);
+    let pane = PaneTarget::with_window(alpha, 0, 0);
+
+    let session_server_option = store
+        .show_options_lines_filtered(
+            &OptionScopeSelector::Session(session_name("beta")),
+            Some("buffer-limit"),
+            false,
+        )
+        .expect("session-scoped server-table query succeeds");
+    assert_eq!(session_server_option, vec!["buffer-limit 50".to_owned()]);
+
+    let window_server_option = store
+        .show_options_lines_filtered(
+            &OptionScopeSelector::Window(window),
+            Some("message-limit"),
+            false,
+        )
+        .expect("window-scoped server-table query succeeds");
+    assert_eq!(window_server_option, vec!["message-limit 1000".to_owned()]);
+
+    let pane_server_option = store
+        .show_options_lines_filtered(
+            &OptionScopeSelector::Pane(pane),
+            Some("message-limit"),
+            true,
+        )
+        .expect("pane-scoped server-table value query succeeds");
+    assert_eq!(pane_server_option, vec!["1000".to_owned()]);
+}
+
+#[test]
 fn literal_style_options_reject_invalid_styles() {
     let mut store = OptionStore::new();
 

@@ -817,7 +817,11 @@ fn escape_argument(value: &str) -> String {
         return escape_unquoted_argument(value);
     }
 
-    if value.contains('"') && !value.contains('\'') && !value.contains('$') {
+    if value.contains('"')
+        && !value.contains('\'')
+        && !value.contains('$')
+        && !value.chars().any(|ch| matches!(ch, '\n' | '\r' | '\t'))
+    {
         return format!("'{value}'");
     }
 
@@ -825,14 +829,15 @@ fn escape_argument(value: &str) -> String {
 }
 
 fn argument_needs_quotes(ch: char) -> bool {
-    matches!(ch, ' ' | ';' | '{' | '}' | '\'' | '"' | '#' | '$')
+    matches!(ch, ' ' | ';' | '{' | '}' | '\'' | '"' | '#' | '$' | '%')
         || (ch.is_whitespace() && !matches!(ch, '\n' | '\r' | '\t'))
 }
 
 fn escape_unquoted_argument(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
-    for ch in value.chars() {
+    for (index, ch) in value.chars().enumerate() {
         match ch {
+            '~' if index == 0 => escaped.push_str(r"\~"),
             '\n' => escaped.push_str(r"\n"),
             '\r' => escaped.push_str(r"\r"),
             '\t' => escaped.push_str(r"\t"),

@@ -285,6 +285,15 @@ fn serializes_arguments_with_tmux_quote_style() {
             r#"display-message 'brace{value}'"#,
             r#"display-message "brace{value}""#,
         ),
+        (
+            r#"display-message '~nosuchuser/file'"#,
+            r#"display-message \~nosuchuser/file"#,
+        ),
+        (r#"display-message '100%'"#, r#"display-message "100%""#),
+        (
+            "display-message \"has\\\"quote\tthere\"",
+            "display-message \"has\\\"quote\\tthere\"",
+        ),
     ] {
         let commands = CommandParser::new().parse(input).expect("command parses");
         assert_eq!(commands.to_tmux_string(), expected);
@@ -359,6 +368,18 @@ fn source_file_records_command_end_lines_for_multiline_tokens() {
     assert_eq!(commands.commands()[0].line(), 2);
     assert_eq!(commands.commands()[1].start_line(), 3);
     assert_eq!(commands.commands()[1].line(), 3);
+}
+
+#[test]
+fn source_file_comment_newline_counts_before_command_grouping() {
+    let commands = CommandParser::new()
+        .parse_source_file("display-message one # trailing comment\ndisplay-message two\n")
+        .unwrap();
+
+    assert_eq!(commands.commands()[0].start_line(), 1);
+    assert_eq!(commands.commands()[0].line(), 2);
+    assert_eq!(commands.commands()[1].start_line(), 2);
+    assert_eq!(commands.commands()[1].line(), 2);
 }
 
 #[test]

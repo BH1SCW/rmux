@@ -188,7 +188,8 @@ impl RequestHandler {
             Err(error) => return Response::Error(ErrorResponse { error }),
         };
         let strict_errors = command.syntax == SourceSyntax::Rmux;
-        let mut errors = Vec::new();
+        let mut stdout_errors = Vec::new();
+        let mut stderr_errors = Vec::new();
         let mut stderr = Vec::new();
         if let Some(error) = loaded.take_read_error() {
             append_error_output(&mut stderr, &error);
@@ -218,11 +219,11 @@ impl RequestHandler {
                 append_verbose_loaded_commands(&mut stdout, &loaded, stop.as_ref());
             }
             if let Some(error) = error {
-                errors.push(error);
+                stdout_errors.push(error);
             }
         } else {
             if let Some(error) = load_error {
-                errors.push(error);
+                stdout_errors.push(error);
             }
             let SourceFileExecution {
                 output,
@@ -236,25 +237,44 @@ impl RequestHandler {
                 exit_status = Some(status);
             }
             if let Some(error) = error {
-                errors.push(error);
+                stderr_errors.push(error);
             }
         }
 
-        if let Some(error) = super::aggregate_rmux_errors(errors) {
+        let mut error_exit_status = false;
+        if let Some(error) = super::aggregate_rmux_errors(stdout_errors) {
             self.log_source_file_error_messages(&error, invoked_from_sourced_shell)
                 .await;
             if strict_errors {
                 if !stdout.is_empty() || !stderr.is_empty() {
                     append_error_output(&mut stdout, &error);
-                    return Response::SourceFile(source_file_response(stdout, stderr, Some(1)));
+                    error_exit_status = true;
+                } else {
+                    return Response::Error(ErrorResponse { error });
                 }
-                return Response::Error(ErrorResponse { error });
+            } else {
+                append_error_output(&mut stdout, &error);
+                error_exit_status = true;
             }
-            append_error_output(&mut stdout, &error);
+        }
+        if let Some(error) = super::aggregate_rmux_errors(stderr_errors) {
+            self.log_source_file_error_messages(&error, invoked_from_sourced_shell)
+                .await;
+            if strict_errors {
+                if !stdout.is_empty() || !stderr.is_empty() {
+                    append_error_output(&mut stderr, &error);
+                    error_exit_status = true;
+                } else {
+                    return Response::Error(ErrorResponse { error });
+                }
+            } else {
+                append_error_output(&mut stdout, &error);
+                error_exit_status = true;
+            }
         }
 
-        let exit_status =
-            nonzero_exit_status(exit_status).or_else(|| (!stderr.is_empty()).then_some(1));
+        let exit_status = nonzero_exit_status(exit_status)
+            .or_else(|| (error_exit_status || !stderr.is_empty()).then_some(1));
         Response::SourceFile(source_file_response(stdout, stderr, exit_status))
     }
 

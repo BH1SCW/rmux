@@ -188,10 +188,10 @@ impl RequestHandler {
         let command = self
             .expand_run_shell_command(&request, client_name.as_deref())
             .await?;
-        let output = run_shell_foreground(command, &profile, request.show_stderr).await?;
+        let output = run_shell_foreground(command.clone(), &profile, request.show_stderr).await?;
         let exit_status = shell_exit_status(&output.status);
-        let output = (request.show_stderr && !output.stdout.is_empty())
-            .then(|| CommandOutput::from_stdout(output.stdout));
+        let stdout = run_shell_stdout_for_response(output.stdout, &command, exit_status);
+        let output = (!stdout.is_empty()).then(|| CommandOutput::from_stdout(stdout));
         Ok(RunShellTaskOutput::Shell {
             output,
             exit_status,
@@ -759,4 +759,15 @@ fn shell_exit_status(status: &std::process::ExitStatus) -> i32 {
     {
         1
     }
+}
+
+fn run_shell_stdout_for_response(mut stdout: Vec<u8>, command: &str, exit_status: i32) -> Vec<u8> {
+    if exit_status == 0 {
+        return stdout;
+    }
+    if !stdout.is_empty() && !stdout.ends_with(b"\n") {
+        stdout.push(b'\n');
+    }
+    stdout.extend_from_slice(format!("'{command}' returned {exit_status}\n").as_bytes());
+    stdout
 }
