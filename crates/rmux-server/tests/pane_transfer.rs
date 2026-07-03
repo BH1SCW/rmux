@@ -85,6 +85,9 @@ async fn break_pane_last_source_window_to_other_session_removes_source_session(
             target: hidden.clone(),
             target_window_index: None,
             format: Some("#{window_index}.#{pane_index}:#{pane_id}".to_owned()),
+            filter: None,
+            sort_order: None,
+            reversed: false,
         }))
         .await?;
     let Response::ListPanes(panes) = panes else {
@@ -253,6 +256,9 @@ async fn join_pane_last_source_window_to_other_session_removes_source_session(
             target: hidden.clone(),
             target_window_index: None,
             format: Some("#{window_index}.#{pane_index}:#{pane_id}".to_owned()),
+            filter: None,
+            sort_order: None,
+            reversed: false,
         }))
         .await?;
     let Response::ListPanes(panes) = panes else {

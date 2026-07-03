@@ -149,7 +149,13 @@ impl Connection {
         target: SessionName,
         format: Option<String>,
     ) -> Result<Response, ClientError> {
-        self.roundtrip(&Request::ListWindows(ListWindowsRequest { target, format }))
+        self.roundtrip(&Request::ListWindows(ListWindowsRequest {
+            target,
+            format,
+            filter: None,
+            sort_order: None,
+            reversed: false,
+        }))
     }
 
     /// Sends a `link-window` request over the detached RPC channel.

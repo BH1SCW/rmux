@@ -48,18 +48,17 @@ pub(super) fn parse_list_windows(
 ) -> Result<Request, RmuxError> {
     let mut target = None;
     let mut format = None;
+    let mut filter = None;
+    let mut sort_order = None;
+    let mut reversed = false;
 
     while let Some(token) = args.optional() {
         match token.as_str() {
             "-t" => target = Some(parse_session_name(args.required("-t target")?)?),
             "-F" => format = Some(args.required("-F format")?),
-            "-f" => {
-                let _ = args.required("-f filter")?;
-            }
-            "-O" => {
-                let _ = args.required("-O order")?;
-            }
-            "-r" => {}
+            "-f" => filter = Some(args.required("-f filter")?),
+            "-O" => sort_order = Some(args.required("-O order")?),
+            "-r" => reversed = true,
             flag if flag.starts_with('-') => return Err(unsupported_flag("list-windows", flag)),
             _ => {
                 return Err(RmuxError::Server(format!(
@@ -76,6 +75,9 @@ pub(super) fn parse_list_windows(
             "list-windows",
         )?),
         format,
+        filter,
+        sort_order,
+        reversed,
     }))
 }
 
@@ -87,6 +89,9 @@ pub(super) fn parse_list_panes(
     let mut target = None;
     let mut target_window_index = None;
     let mut format = None;
+    let mut filter = None;
+    let mut sort_order = None;
+    let mut reversed = false;
     let mut session_scope = false;
 
     while let Some(token) = args.optional() {
@@ -99,13 +104,9 @@ pub(super) fn parse_list_panes(
             }
             "-F" => format = Some(args.required("-F format")?),
             "-s" => session_scope = true,
-            "-f" => {
-                let _ = args.required("-f filter")?;
-            }
-            "-O" => {
-                let _ = args.required("-O order")?;
-            }
-            "-r" => {}
+            "-f" => filter = Some(args.required("-f filter")?),
+            "-O" => sort_order = Some(args.required("-O order")?),
+            "-r" => reversed = true,
             flag if flag.starts_with('-') => return Err(unsupported_flag("list-panes", flag)),
             _ => {
                 return Err(RmuxError::Server(format!(
@@ -129,6 +130,9 @@ pub(super) fn parse_list_panes(
         target,
         target_window_index,
         format,
+        filter,
+        sort_order,
+        reversed,
     }))
 }
 

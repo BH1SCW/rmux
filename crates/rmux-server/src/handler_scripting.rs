@@ -575,6 +575,9 @@ impl RequestHandler {
                     target: session_name,
                     target_window_index: None,
                     format: command.format.clone(),
+                    filter: None,
+                    sort_order: None,
+                    reversed: false,
                 })
                 .await;
             let action = queue_action_from_response(response)?;

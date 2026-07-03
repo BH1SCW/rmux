@@ -49,10 +49,9 @@ pub(super) fn decode_terminal_response(input: &[u8]) -> TerminalResponseDecode {
     };
     let final_index = final_offset + 2;
     match input[final_index] {
-        b'c' | b'n' | b't' => matched(final_index + 1, None),
-        b'y' if is_decrpm_response(input, final_index) => {
-            matched(final_index + 1, decode_theme_report(input, final_index))
-        }
+        b'n' => matched(final_index + 1, decode_theme_report(input, final_index)),
+        b'c' | b't' => matched(final_index + 1, None),
+        b'y' if is_decrpm_response(input, final_index) => matched(final_index + 1, None),
         _ => TerminalResponseDecode::NotResponse,
     }
 }
@@ -84,8 +83,8 @@ fn decode_focus_response(input: &[u8]) -> TerminalResponseDecode {
 
 fn decode_theme_report(input: &[u8], final_index: usize) -> Option<TerminalControlEvent> {
     match &input[..=final_index] {
-        b"\x1b[?2031;1$y" => Some(TerminalControlEvent::ClientDarkTheme),
-        b"\x1b[?2031;2$y" => Some(TerminalControlEvent::ClientLightTheme),
+        b"\x1b[?997;1n" => Some(TerminalControlEvent::ClientDarkTheme),
+        b"\x1b[?997;2n" => Some(TerminalControlEvent::ClientLightTheme),
         _ => None,
     }
 }
@@ -171,17 +170,24 @@ mod tests {
     #[test]
     fn matches_theme_reports() {
         assert_eq!(
-            decode_terminal_response(b"\x1b[?2031;1$y"),
+            decode_terminal_response(b"\x1b[?997;1n"),
             TerminalResponseDecode::Matched {
-                size: 11,
+                size: 9,
                 event: Some(TerminalControlEvent::ClientDarkTheme)
             }
         );
         assert_eq!(
-            decode_terminal_response(b"\x1b[?2031;2$y"),
+            decode_terminal_response(b"\x1b[?997;2n"),
+            TerminalResponseDecode::Matched {
+                size: 9,
+                event: Some(TerminalControlEvent::ClientLightTheme)
+            }
+        );
+        assert_eq!(
+            decode_terminal_response(b"\x1b[?2031;1$y"),
             TerminalResponseDecode::Matched {
                 size: 11,
-                event: Some(TerminalControlEvent::ClientLightTheme)
+                event: None
             }
         );
     }

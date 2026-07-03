@@ -129,6 +129,9 @@ async fn list_panes_returns_error_for_missing_session() {
         .handle(Request::ListPanes(ListPanesRequest {
             target: session_name("missing"),
             format: None,
+            filter: None,
+            sort_order: None,
+            reversed: false,
             target_window_index: None,
         }))
         .await;

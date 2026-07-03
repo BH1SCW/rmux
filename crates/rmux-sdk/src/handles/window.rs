@@ -334,6 +334,9 @@ async fn list_window_entries(
         .request(Request::ListWindows(ListWindowsRequest {
             target: session_name.clone(),
             format: None,
+            filter: None,
+            sort_order: None,
+            reversed: false,
         }))
         .await?
     {
@@ -366,6 +369,9 @@ async fn list_window_panes(
             target: target.session_name.clone(),
             target_window_index: Some(target.window_index),
             format: Some(PANE_INFO_FORMAT.to_owned()),
+            filter: None,
+            sort_order: None,
+            reversed: false,
         }))
         .await?;
 

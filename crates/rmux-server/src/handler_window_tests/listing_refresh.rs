@@ -142,6 +142,9 @@ async fn list_windows_returns_structured_entries_and_rendered_stdout() {
         .handle(Request::ListWindows(ListWindowsRequest {
             target: alpha.clone(),
             format: Some("#{window_index}:#{window_id}:#{window_last_flag}".to_owned()),
+            filter: None,
+            sort_order: None,
+            reversed: false,
         }))
         .await;
 
@@ -206,6 +209,9 @@ async fn list_windows_format_uses_each_windows_active_pane_context() {
         .handle(Request::ListWindows(ListWindowsRequest {
             target: alpha.clone(),
             format: Some("#{window_index}:#{pane_index}".to_owned()),
+            filter: None,
+            sort_order: None,
+            reversed: false,
         }))
         .await;
 
@@ -324,6 +330,9 @@ async fn window_mutations_refresh_attached_sessions() {
             .handle(Request::ListWindows(ListWindowsRequest {
                 target: alpha,
                 format: None,
+                filter: None,
+                sort_order: None,
+                reversed: false,
             }))
             .await,
         Response::ListWindows(_)

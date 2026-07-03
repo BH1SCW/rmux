@@ -146,6 +146,9 @@ async fn list_panes_uses_shared_formatter_through_real_socket() -> Result<(), Bo
                 "#{session_name}:#{window_index}:#{pane_index}:#{pane_id}:#{pane_active}"
                     .to_owned(),
             ),
+            filter: None,
+            sort_order: None,
+            reversed: false,
             target_window_index: None,
         }),
     )

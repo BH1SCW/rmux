@@ -366,6 +366,9 @@ async fn wait_for_session_pane_ttys(
             .send_request(&Request::ListPanes(ListPanesRequest {
                 target: session.clone(),
                 format: Some("#{pane_index}:#{pane_tty}".to_owned()),
+                filter: None,
+                sort_order: None,
+                reversed: false,
                 target_window_index: None,
             }))
             .await?;

@@ -340,6 +340,9 @@ async fn sticky_lifecycle_state_is_id_keyed_and_redacts_spawn_env() {
             target: alpha.clone(),
             target_window_index: None,
             format: Some(list_format.clone()),
+            filter: None,
+            sort_order: None,
+            reversed: false,
         }))
         .await;
     let list_stdout = match listed {
@@ -357,6 +360,9 @@ async fn sticky_lifecycle_state_is_id_keyed_and_redacts_spawn_env() {
         .handle(Request::ListWindows(ListWindowsRequest {
             target: alpha.clone(),
             format: Some(list_format),
+            filter: None,
+            sort_order: None,
+            reversed: false,
         }))
         .await;
     let windows_stdout = match windows {
@@ -465,6 +471,9 @@ async fn sticky_lifecycle_state_is_id_keyed_and_redacts_spawn_env() {
                 )
                 .to_owned(),
             ),
+            filter: None,
+            sort_order: None,
+            reversed: false,
         }))
         .await;
     let relisted_stdout = match relisted {
@@ -716,6 +725,9 @@ async fn listed_output_sequence(handler: &RequestHandler, session_name: &Session
             target: session_name.clone(),
             target_window_index: Some(0),
             format: Some("#{pane_output_sequence}".to_owned()),
+            filter: None,
+            sort_order: None,
+            reversed: false,
         }))
         .await;
     let stdout = match listed {

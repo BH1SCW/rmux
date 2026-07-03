@@ -476,6 +476,9 @@ fn wait_for_output_sequence(
         let response = connection.roundtrip(&Request::ListPanes(ListPanesRequest {
             target: target.session_name().clone(),
             format: Some("#{pane_output_sequence}".to_owned()),
+            filter: None,
+            sort_order: None,
+            reversed: false,
             target_window_index: Some(target.window_index()),
         }))?;
         let Response::ListPanes(response) = response else {
@@ -602,6 +605,9 @@ fn listed_output_sequence(
     let response = connection.roundtrip(&Request::ListPanes(ListPanesRequest {
         target: target.session_name().clone(),
         format: Some("#{pane_output_sequence}".to_owned()),
+        filter: None,
+        sort_order: None,
+        reversed: false,
         target_window_index: Some(target.window_index()),
     }))?;
     let Response::ListPanes(response) = response else {

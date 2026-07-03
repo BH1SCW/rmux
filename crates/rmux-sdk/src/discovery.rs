@@ -376,6 +376,9 @@ async fn list_session_panes(session: &crate::Session) -> Result<Vec<ListedPane>>
             target: session.name().clone(),
             target_window_index: None,
             format: Some(PANE_DISCOVERY_FORMAT.to_owned()),
+            filter: None,
+            sort_order: None,
+            reversed: false,
         }))
         .await?;
 

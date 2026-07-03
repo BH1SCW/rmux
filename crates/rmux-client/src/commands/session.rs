@@ -144,6 +144,9 @@ impl Connection {
             target,
             target_window_index,
             format,
+            filter: None,
+            sort_order: None,
+            reversed: false,
         }))
     }
 

@@ -1,4 +1,6 @@
-use rmux_proto::{HookName, RmuxError, ScopeSelector, Target, WindowTarget};
+use rmux_proto::{
+    HookName, PaneTarget, RmuxError, ScopeSelector, SessionName, Target, WindowTarget,
+};
 
 use super::types::{HookClass, HookGlobalRoot};
 
@@ -40,6 +42,28 @@ pub fn hook_natural_scope_for_target(hook: HookName, target: Target) -> ScopeSel
             )),
             HookClass::Pane => ScopeSelector::Pane(target),
         },
+    }
+}
+
+/// Resolves tmux's natural `-t <session>` storage scope after the session's
+/// current window and pane have been looked up by the server.
+#[must_use]
+pub fn hook_natural_scope_for_session_target(
+    hook: HookName,
+    session_name: SessionName,
+    window_index: u32,
+    pane_index: u32,
+) -> ScopeSelector {
+    match hook_class(hook) {
+        HookClass::Session => ScopeSelector::Session(session_name),
+        HookClass::Window => {
+            ScopeSelector::Window(WindowTarget::with_window(session_name, window_index))
+        }
+        HookClass::Pane => ScopeSelector::Pane(PaneTarget::with_window(
+            session_name,
+            window_index,
+            pane_index,
+        )),
     }
 }
 

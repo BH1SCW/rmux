@@ -304,6 +304,9 @@ async fn window_navigation_and_listing_requests_round_trip_through_the_socket(
         .send_request(&Request::ListWindows(ListWindowsRequest {
             target: session,
             format: Some("#{window_index}:#{window_id}:#{window_active}".to_owned()),
+            filter: None,
+            sort_order: None,
+            reversed: false,
         }))
         .await?;
     let Response::ListWindows(listed) = listed else {
@@ -330,6 +333,9 @@ async fn wait_for_session_pane_ttys(
             .send_request(&Request::ListPanes(ListPanesRequest {
                 target: session.clone(),
                 format: Some("#{window_index}:#{pane_index}:#{pane_tty}".to_owned()),
+                filter: None,
+                sort_order: None,
+                reversed: false,
                 target_window_index: None,
             }))
             .await?;
@@ -495,6 +501,9 @@ async fn window_move_swap_and_rotate_requests_round_trip_through_the_socket(
         .send_request(&Request::ListWindows(ListWindowsRequest {
             target: alpha.clone(),
             format: Some("#{window_index}:#{window_panes}".to_owned()),
+            filter: None,
+            sort_order: None,
+            reversed: false,
         }))
         .await?;
     let Response::ListWindows(listed) = listed else {

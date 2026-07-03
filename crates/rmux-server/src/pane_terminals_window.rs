@@ -1,7 +1,8 @@
+use std::cmp::Ordering;
 use std::collections::HashSet;
 
 use rmux_core::{
-    formats::{render_list_windows_line, FormatContext},
+    formats::{is_truthy, render_list_windows_line, FormatContext},
     Session,
 };
 use rmux_proto::{
@@ -19,7 +20,7 @@ use super::{
     session_not_found, HandlerState, KilledWindowResult, NewWindowOptions,
     RemovedWindowHookContext, RespawnWindowOptions,
 };
-use crate::format_runtime::RuntimeFormatContext;
+use crate::format_runtime::{render_runtime_template, RuntimeFormatContext};
 
 #[path = "pane_terminals/window_removal.rs"]
 mod window_removal;
@@ -478,15 +479,54 @@ impl HandlerState {
         session_name: &SessionName,
         format: Option<&str>,
         attached_count: usize,
+        filter: Option<&str>,
+        sort_order: Option<&str>,
+        reversed: bool,
     ) -> Result<ListWindowsResponse, RmuxError> {
         let session = self
             .sessions
             .session(session_name)
             .ok_or_else(|| session_not_found(session_name))?;
-        let windows = collect_window_entries(self, session, session_name, format, attached_count);
+        let sort_order = match WindowListSortOrder::parse(sort_order) {
+            Some(sort_order) => sort_order,
+            None if sort_order.is_some() => {
+                let value = sort_order.unwrap_or_default();
+                return Err(RmuxError::Server(format!("invalid sort order: {value}")));
+            }
+            None => WindowListSortOrder::Index,
+        };
+        let mut windows =
+            collect_window_entries(self, session, session_name, format, attached_count, filter);
+        if sort_order != WindowListSortOrder::Index || reversed && sort_order.is_explicit() {
+            sort_window_entries(&mut windows, sort_order, reversed);
+        }
         let output = build_command_output(&windows);
 
         Ok(ListWindowsResponse { windows, output })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowListSortOrder {
+    Index,
+    Name,
+    Size,
+    ExplicitIndex,
+}
+
+impl WindowListSortOrder {
+    fn parse(value: Option<&str>) -> Option<Self> {
+        match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            None | Some("") => Some(Self::Index),
+            Some("index" | "order") => Some(Self::ExplicitIndex),
+            Some("name" | "title") => Some(Self::Name),
+            Some("size") => Some(Self::Size),
+            Some(_) => None,
+        }
+    }
+
+    const fn is_explicit(self) -> bool {
+        !matches!(self, Self::Index)
     }
 }
 
@@ -496,6 +536,7 @@ fn collect_window_entries(
     session_name: &SessionName,
     format: Option<&str>,
     attached_count: usize,
+    filter: Option<&str>,
 ) -> Vec<WindowListEntry> {
     let active_window = session.active_window_index();
     let last_window = session.last_window_index();
@@ -505,7 +546,7 @@ fn collect_window_entries(
     session
         .windows()
         .iter()
-        .map(|(window_index, window)| {
+        .filter_map(|(window_index, window)| {
             let active = *window_index == active_window;
             let last = Some(*window_index) == last_window;
             let mut context =
@@ -525,9 +566,15 @@ fn collect_window_entries(
             if attached_count == 0 {
                 runtime = runtime.with_unclipped_geometry();
             }
+            if let Some(filter) = filter {
+                let expanded = render_runtime_template(filter, &runtime, false);
+                if !is_truthy(&expanded) {
+                    return None;
+                }
+            }
             let rendered = render_list_windows_line(&runtime, format);
 
-            WindowListEntry {
+            Some(WindowListEntry {
                 target: WindowTarget::with_window(session_name.clone(), *window_index),
                 window_id: window.id().to_string(),
                 name: window.name().map(str::to_owned),
@@ -537,9 +584,38 @@ fn collect_window_entries(
                 active,
                 last,
                 rendered,
-            }
+            })
         })
         .collect()
+}
+
+fn sort_window_entries(
+    entries: &mut [WindowListEntry],
+    sort_order: WindowListSortOrder,
+    reversed: bool,
+) {
+    entries.sort_by(|left, right| {
+        let primary = match sort_order {
+            WindowListSortOrder::Index | WindowListSortOrder::ExplicitIndex => {
+                left.target.window_index().cmp(&right.target.window_index())
+            }
+            WindowListSortOrder::Name => left.name.cmp(&right.name),
+            WindowListSortOrder::Size => {
+                (left.size.cols, left.size.rows).cmp(&(right.size.cols, right.size.rows))
+            }
+        };
+        let primary = if reversed { primary.reverse() } else { primary };
+        primary.then_with(|| {
+            left.target
+                .window_index()
+                .cmp(&right.target.window_index())
+                .then_with(|| stable_window_name_cmp(left, right))
+        })
+    });
+}
+
+fn stable_window_name_cmp(left: &WindowListEntry, right: &WindowListEntry) -> Ordering {
+    left.name.cmp(&right.name)
 }
 
 fn build_command_output(windows: &[WindowListEntry]) -> CommandOutput {

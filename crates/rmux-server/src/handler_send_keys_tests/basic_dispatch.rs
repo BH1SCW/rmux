@@ -131,6 +131,9 @@ async fn send_keys_plain_input_uses_copy_mode_until_copy_mode_exits() {
         .handle(Request::ListPanes(ListPanesRequest {
             target: alpha,
             format: Some("#{pane_in_mode}".to_owned()),
+            filter: None,
+            sort_order: None,
+            reversed: false,
             target_window_index: None,
         }))
         .await;
@@ -849,6 +852,9 @@ async fn send_keys_k_uses_copy_mode_bindings_until_copy_mode_exits() {
         Request::ListPanes(ListPanesRequest {
             target: alpha,
             format: Some("#{pane_in_mode}".to_owned()),
+            filter: None,
+            sort_order: None,
+            reversed: false,
             target_window_index: None,
         }),
     )
@@ -966,6 +972,9 @@ async fn send_keys_k_uses_copy_mode_vi_bindings_when_mode_keys_is_vi() {
         Request::ListPanes(ListPanesRequest {
             target: alpha,
             format: Some("#{pane_in_mode}".to_owned()),
+            filter: None,
+            sort_order: None,
+            reversed: false,
             target_window_index: None,
         }),
     )

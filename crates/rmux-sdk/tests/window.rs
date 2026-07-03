@@ -607,6 +607,9 @@ async fn raw_list_windows(
         Request::ListWindows(ListWindowsRequest {
             target,
             format: Some("#{window_index}:#{window_id}:#{window_panes}".to_owned()),
+            filter: None,
+            sort_order: None,
+            reversed: false,
         }),
     )
     .await?
@@ -627,6 +630,9 @@ async fn raw_list_pane_ids(
             target,
             target_window_index,
             format: Some("#{pane_id}".to_owned()),
+            filter: None,
+            sort_order: None,
+            reversed: false,
         }),
     )
     .await?

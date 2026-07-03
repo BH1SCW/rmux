@@ -1,3 +1,4 @@
+use rmux_core::SessionStore;
 use rmux_proto::request::Request;
 use rmux_proto::{
     HookLifecycle, HookName, RmuxError, ScopeSelector, SetHookMutationRequest, ShowHooksRequest,
@@ -9,6 +10,7 @@ use super::super::tokens::CommandTokens;
 
 pub(in crate::handler::scripting_support) fn parse_set_hook(
     mut args: CommandTokens,
+    sessions: &SessionStore,
 ) -> Result<Request, RmuxError> {
     let mut global = false;
     let mut window = false;
@@ -92,6 +94,7 @@ pub(in crate::handler::scripting_support) fn parse_set_hook(
         pane,
         target,
         run_immediately,
+        sessions,
     )?;
     let command = if run_immediately || unset {
         args.optional()
@@ -260,6 +263,7 @@ fn resolve_hook_scope(
     pane: bool,
     target: Option<Target>,
     run_immediately: bool,
+    sessions: &SessionStore,
 ) -> Result<ScopeSelector, RmuxError> {
     if window && pane {
         return Err(RmuxError::Server(format!(
@@ -285,7 +289,7 @@ fn resolve_hook_scope(
             "{command} -p requires a pane target"
         ))),
         (false, true, None) => Err(RmuxError::Server(format!("{command} -p requires a target"))),
-        (false, false, Some(target)) => Ok(rmux_core::hook_natural_scope_for_target(hook, target)),
+        (false, false, Some(target)) => resolve_natural_hook_scope(command, hook, target, sessions),
         (false, false, None) if run_immediately => Ok(ScopeSelector::Global),
         (false, false, None) => Err(RmuxError::Server(format!(
             "{command} requires -g or a target"
@@ -294,6 +298,36 @@ fn resolve_hook_scope(
     }?;
     rmux_core::validate_hook_registration(hook, &scope)?;
     Ok(scope)
+}
+
+fn resolve_natural_hook_scope(
+    command: &str,
+    hook: HookName,
+    target: Target,
+    sessions: &SessionStore,
+) -> Result<ScopeSelector, RmuxError> {
+    let Target::Session(session_name) = target else {
+        return Ok(rmux_core::hook_natural_scope_for_target(hook, target));
+    };
+
+    let session = sessions
+        .session(&session_name)
+        .ok_or_else(|| RmuxError::SessionNotFound(session_name.to_string()))?;
+    let window_index = session.active_window_index();
+    let pane_index = session.active_pane_index();
+    let target = rmux_core::hook_natural_scope_for_session_target(
+        hook,
+        session_name,
+        window_index,
+        pane_index,
+    );
+    rmux_core::validate_hook_registration(hook, &target).map_err(|error| {
+        RmuxError::Server(format!(
+            "{command} cannot register {}: {error}",
+            hook.as_str()
+        ))
+    })?;
+    Ok(target)
 }
 
 fn resolve_show_hooks_scope(

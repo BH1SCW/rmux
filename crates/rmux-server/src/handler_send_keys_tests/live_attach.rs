@@ -1241,7 +1241,7 @@ async fn live_attach_theme_reports_emit_client_theme_hooks() {
         .await;
 
     handler
-        .handle_attached_live_input_for_test(requester_pid, b"\x1b[?2031;1$y\x1b[?2031;2$y")
+        .handle_attached_live_input_for_test(requester_pid, b"\x1b[?997;1n\x1b[?997;2n")
         .await
         .expect("live attach theme reports");
 

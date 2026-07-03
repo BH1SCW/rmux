@@ -488,6 +488,9 @@ async fn active_panes(handler: &RequestHandler, session: &SessionName) -> String
         .handle(Request::ListPanes(ListPanesRequest {
             target: session.clone(),
             format: Some("#{pane_index}:#{pane_active}".to_owned()),
+            filter: None,
+            sort_order: None,
+            reversed: false,
             target_window_index: None,
         }))
         .await;
@@ -521,6 +524,9 @@ async fn active_windows(handler: &RequestHandler, session: &SessionName) -> Stri
         .handle(Request::ListWindows(ListWindowsRequest {
             target: session.clone(),
             format: Some("#{window_index}:#{window_active}".to_owned()),
+            filter: None,
+            sort_order: None,
+            reversed: false,
         }))
         .await;
     let Response::ListWindows(response) = response else {
@@ -558,6 +564,9 @@ async fn pane_mode_status(handler: &RequestHandler, session: &SessionName) -> St
             format: Some(
                 "#{pane_in_mode}:#{pane_mode}:#{search_present}:#{selection_present}".to_owned(),
             ),
+            filter: None,
+            sort_order: None,
+            reversed: false,
             target_window_index: None,
         }))
         .await;

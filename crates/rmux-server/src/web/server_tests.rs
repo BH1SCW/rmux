@@ -804,6 +804,9 @@ async fn session_spectator_can_select_windows_without_operator_access() {
         .handle(Request::ListWindows(ListWindowsRequest {
             target: session_name,
             format: None,
+            filter: None,
+            sort_order: None,
+            reversed: false,
         }))
         .await
     else {

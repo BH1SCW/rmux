@@ -11,15 +11,15 @@ use crate::hook_runtime::with_hook_execution;
 use rmux_core::command_parser::CommandParser;
 use rmux_core::TargetFindContext;
 use rmux_proto::{
-    BreakPaneRequest, DisplayMessageRequest, IfShellRequest, KillWindowRequest, LastWindowRequest,
-    LinkWindowRequest, NewSessionExtRequest, NewSessionRequest, NewWindowRequest,
-    NextWindowRequest, OptionName, OptionScopeSelector, PaneTarget, PreviousWindowRequest, Request,
-    RespawnPaneRequest, RespawnWindowRequest, Response, RotateWindowDirection, RotateWindowRequest,
-    RunShellDelaySeconds, RunShellRequest, RunShellResponse, ScopeSelector, SelectPaneRequest,
-    SessionName, SetEnvironmentRequest, SetOptionMode, SetOptionRequest, ShowBufferRequest,
-    ShowOptionsRequest, SourceFileRequest, SplitDirection, SplitWindowRequest, SplitWindowTarget,
-    SwapPaneDirection, SwapPaneRequest, Target, TerminalSize, WaitForMode, WaitForRequest,
-    WaitForResponse, WindowTarget,
+    BreakPaneRequest, DisplayMessageRequest, HookName, IfShellRequest, KillWindowRequest,
+    LastWindowRequest, LinkWindowRequest, NewSessionExtRequest, NewSessionRequest,
+    NewWindowRequest, NextWindowRequest, OptionName, OptionScopeSelector, PaneTarget,
+    PreviousWindowRequest, Request, RespawnPaneRequest, RespawnWindowRequest, Response,
+    RotateWindowDirection, RotateWindowRequest, RunShellDelaySeconds, RunShellRequest,
+    RunShellResponse, ScopeSelector, SelectPaneRequest, SessionName, SetEnvironmentRequest,
+    SetOptionMode, SetOptionRequest, ShowBufferRequest, ShowOptionsRequest, SourceFileRequest,
+    SplitDirection, SplitWindowRequest, SplitWindowTarget, SwapPaneDirection, SwapPaneRequest,
+    Target, TerminalSize, WaitForMode, WaitForRequest, WaitForResponse, WindowTarget,
 };
 
 fn session_name(value: &str) -> SessionName {

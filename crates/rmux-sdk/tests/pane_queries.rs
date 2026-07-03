@@ -387,6 +387,9 @@ async fn raw_first_pane_id(
             target,
             target_window_index: Some(window_index),
             format: Some("#{pane_id}".to_owned()),
+            filter: None,
+            sort_order: None,
+            reversed: false,
         }),
     )
     .await?

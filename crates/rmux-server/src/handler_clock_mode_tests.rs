@@ -231,6 +231,9 @@ async fn list_panes_text(handler: &RequestHandler, target: &PaneTarget, format: 
         .handle(Request::ListPanes(ListPanesRequest {
             target: target.session_name().clone(),
             format: Some(format.to_owned()),
+            filter: None,
+            sort_order: None,
+            reversed: false,
             target_window_index: None,
         }))
         .await;

@@ -1,5 +1,5 @@
 use rmux_core::formats::{
-    render_list_panes_line, FormatContext, DEFAULT_DISPLAY_MESSAGE_FORMAT,
+    is_truthy, render_list_panes_line, FormatContext, DEFAULT_DISPLAY_MESSAGE_FORMAT,
     DEFAULT_LIST_PANES_SESSION_FORMAT, DEFAULT_LIST_PANES_WINDOW_FORMAT,
 };
 use rmux_proto::{
@@ -312,15 +312,20 @@ impl RequestHandler {
             }
         }
 
-        Response::ListPanes(ListPanesResponse {
-            output: collect_list_pane_output(
-                &state,
-                session,
-                attached_count,
-                request.target_window_index,
-                request.format.as_deref(),
-            ),
-        })
+        let output = match collect_list_pane_output_with_selection(
+            &state,
+            session,
+            attached_count,
+            request.target_window_index,
+            request.format.as_deref(),
+            request.filter.as_deref(),
+            request.sort_order.as_deref(),
+            request.reversed,
+        ) {
+            Ok(output) => output,
+            Err(error) => return Response::Error(ErrorResponse { error }),
+        };
+        Response::ListPanes(ListPanesResponse { output })
     }
 }
 
@@ -627,13 +632,25 @@ pub(in crate::handler) fn attached_status_message_for_error(error: &RmuxError) -
     }
 }
 
-fn collect_list_pane_output(
+fn collect_list_pane_output_with_selection(
     state: &HandlerState,
     session: &rmux_core::Session,
     attached_count: usize,
     target_window_index: Option<u32>,
     format: Option<&str>,
-) -> CommandOutput {
+    filter: Option<&str>,
+    sort_order: Option<&str>,
+    reversed: bool,
+) -> Result<CommandOutput, RmuxError> {
+    let sort_order = match PaneListSortOrder::parse(sort_order) {
+        Some(sort_order) => sort_order,
+        None if sort_order.is_some() => {
+            let value = sort_order.unwrap_or_default();
+            return Err(RmuxError::Server(format!("invalid sort order: {value}")));
+        }
+        None => PaneListSortOrder::Index,
+    };
+    let structured = filter.is_some() || sort_order.is_explicit();
     let active_window = session.active_window_index();
     let last_window = session.last_window_index();
     let session_context =
@@ -643,13 +660,14 @@ fn collect_list_pane_output(
     } else {
         DEFAULT_LIST_PANES_SESSION_FORMAT
     }));
-    let fast_format = if attached_count == 0 {
+    let fast_format = if attached_count == 0 && !structured {
         format.and_then(DefaultListPanesFormat::from_format)
     } else {
         None
     };
 
     let mut stdout = Vec::new();
+    let mut rows = Vec::new();
     for (window_index, window) in session.windows() {
         if target_window_index.is_some_and(|target| *window_index != target) {
             continue;
@@ -693,6 +711,21 @@ fn collect_list_pane_output(
             if attached_count == 0 {
                 runtime = runtime.with_unclipped_geometry();
             }
+            if let Some(filter) = filter {
+                let expanded = render_runtime_template(filter, &runtime, false);
+                if !is_truthy(&expanded) {
+                    continue;
+                }
+            }
+            if structured {
+                rows.push(PaneListLine {
+                    window_index: *window_index,
+                    pane_index: pane.index(),
+                    size: pane.geometry(),
+                    rendered: render_list_panes_line(&runtime, format),
+                });
+                continue;
+            }
             if !stdout.is_empty() {
                 stdout.push(b'\n');
             }
@@ -700,10 +733,71 @@ fn collect_list_pane_output(
         }
     }
 
+    if structured {
+        if sort_order.is_explicit() {
+            sort_pane_list_lines(&mut rows, sort_order, reversed);
+        }
+        stdout = rows
+            .into_iter()
+            .map(|row| row.rendered)
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into_bytes();
+    }
+
     if !stdout.is_empty() {
         stdout.push(b'\n');
     }
-    CommandOutput::from_stdout(stdout)
+    Ok(CommandOutput::from_stdout(stdout))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaneListSortOrder {
+    Index,
+    ExplicitIndex,
+    Name,
+    Size,
+}
+
+impl PaneListSortOrder {
+    fn parse(value: Option<&str>) -> Option<Self> {
+        match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            None | Some("") => Some(Self::Index),
+            Some("index" | "order") => Some(Self::ExplicitIndex),
+            Some("name" | "title") => Some(Self::Name),
+            Some("size") => Some(Self::Size),
+            Some(_) => None,
+        }
+    }
+
+    const fn is_explicit(self) -> bool {
+        !matches!(self, Self::Index)
+    }
+}
+
+struct PaneListLine {
+    window_index: u32,
+    pane_index: u32,
+    size: rmux_core::PaneGeometry,
+    rendered: String,
+}
+
+fn sort_pane_list_lines(rows: &mut [PaneListLine], sort_order: PaneListSortOrder, reversed: bool) {
+    rows.sort_by(|left, right| {
+        let primary = match sort_order {
+            PaneListSortOrder::Index | PaneListSortOrder::ExplicitIndex => {
+                (left.window_index, left.pane_index).cmp(&(right.window_index, right.pane_index))
+            }
+            PaneListSortOrder::Name => left.rendered.cmp(&right.rendered),
+            PaneListSortOrder::Size => {
+                (left.size.cols(), left.size.rows()).cmp(&(right.size.cols(), right.size.rows()))
+            }
+        };
+        let primary = if reversed { primary.reverse() } else { primary };
+        primary.then_with(|| {
+            (left.window_index, left.pane_index).cmp(&(right.window_index, right.pane_index))
+        })
+    });
 }
 
 pub(in crate::handler) fn command_output_from_lines(lines: &[String]) -> CommandOutput {

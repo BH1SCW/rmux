@@ -553,6 +553,9 @@ async fn rename_listing_and_wait_for_requests_round_trip_over_real_socket(
         &Request::ListPanes(ListPanesRequest {
             target: alpha.clone(),
             format: Some("#{session_name}:#{window_index}:#{pane_index}".to_owned()),
+            filter: None,
+            sort_order: None,
+            reversed: false,
             target_window_index: None,
         }),
     )
@@ -622,6 +625,9 @@ async fn rename_listing_and_wait_for_requests_round_trip_over_real_socket(
         &Request::ListPanes(ListPanesRequest {
             target: gamma.clone(),
             format: Some("#{session_name}:#{window_index}:#{pane_index}".to_owned()),
+            filter: None,
+            sort_order: None,
+            reversed: false,
             target_window_index: None,
         }),
     )

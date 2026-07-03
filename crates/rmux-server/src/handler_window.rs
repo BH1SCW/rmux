@@ -435,7 +435,14 @@ impl RequestHandler {
             self.wait_for_windows_deferred_all_pane_pids().await;
         }
         let state = self.state.lock().await;
-        match state.list_windows(&request.target, request.format.as_deref(), attached_count) {
+        match state.list_windows(
+            &request.target,
+            request.format.as_deref(),
+            attached_count,
+            request.filter.as_deref(),
+            request.sort_order.as_deref(),
+            request.reversed,
+        ) {
             Ok(response) => Response::ListWindows(response),
             Err(error) => Response::Error(ErrorResponse { error }),
         }

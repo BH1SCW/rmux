@@ -27,6 +27,101 @@ fn parsed_list_keys_accepts_attached_sort_order_format_and_reverse() {
 }
 
 #[tokio::test]
+async fn parsed_list_panes_accepts_filter_sort_order_and_reverse() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("alpha");
+    assert!(matches!(
+        handler
+            .handle(Request::NewSession(NewSessionRequest {
+                session_name: alpha,
+                detached: true,
+                size: Some(TerminalSize { cols: 80, rows: 24 }),
+                environment: None,
+            }))
+            .await,
+        Response::NewSession(_)
+    ));
+    let state = handler.state.lock().await;
+    let parsed = crate::handler::scripting_support::parse_request_from_parts(
+        "list-panes".to_owned(),
+        vec![
+            "-t".to_owned(),
+            "alpha:0".to_owned(),
+            "-f".to_owned(),
+            "#{==:#{pane_index},0}".to_owned(),
+            "-O".to_owned(),
+            "index".to_owned(),
+            "-r".to_owned(),
+            "-F".to_owned(),
+            "#{pane_index}".to_owned(),
+        ],
+        None,
+        &state.sessions,
+        &state.options,
+        &TargetFindContext::new(None),
+    )
+    .expect("list-panes filter/sort flags parse like tmux");
+
+    let Request::ListPanes(request) = parsed else {
+        panic!("expected ListPanes request");
+    };
+    assert_eq!(request.target, session_name("alpha"));
+    assert_eq!(request.target_window_index, Some(0));
+    assert_eq!(request.filter.as_deref(), Some("#{==:#{pane_index},0}"));
+    assert_eq!(request.sort_order.as_deref(), Some("index"));
+    assert!(request.reversed);
+    assert_eq!(request.format.as_deref(), Some("#{pane_index}"));
+}
+
+#[tokio::test]
+async fn parsed_list_windows_applies_filter_sort_order_and_reverse() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("alpha");
+    assert!(matches!(
+        handler
+            .handle(Request::NewSession(NewSessionRequest {
+                session_name: alpha.clone(),
+                detached: true,
+                size: Some(TerminalSize { cols: 80, rows: 24 }),
+                environment: None,
+            }))
+            .await,
+        Response::NewSession(_)
+    ));
+    handler
+        .handle(Request::NewWindow(Box::new(NewWindowRequest {
+            target: alpha.clone(),
+            name: None,
+            command: None,
+            process_command: None,
+            detached: false,
+            start_directory: None,
+            environment: None,
+            target_window_index: None,
+            insert_at_target: false,
+        })))
+        .await;
+
+    let filtered = CommandParser::new()
+        .parse("list-windows -t alpha -f '#{==:#{window_index},1}' -F '#{window_index}'")
+        .expect("list-windows filter parses");
+    let output = handler
+        .execute_parsed_commands_for_test(std::process::id(), filtered)
+        .await
+        .expect("filtered list-windows executes");
+    assert_eq!(output.stdout(), b"1\n");
+
+    let reversed = CommandParser::new()
+        .parse("list-windows -t alpha -O index -r -F '#{window_index}'")
+        .expect("list-windows sort parses");
+    let output = handler
+        .execute_parsed_commands_for_test(std::process::id(), reversed)
+        .await
+        .expect("sorted list-windows executes");
+    assert_eq!(output.stdout(), b"1\n0\n");
+}
+
+#[tokio::test]
 async fn parsed_queue_bind_key_accepts_command_blocks() {
     let handler = RequestHandler::new();
     let bind = CommandParser::new()
@@ -100,4 +195,42 @@ async fn parsed_queue_set_hook_resolves_relative_targets_before_block_parse() {
         )
         .await
         .expect("set-hook -t . should execute");
+}
+
+#[tokio::test]
+async fn parsed_queue_set_hook_session_target_uses_hook_natural_window_scope() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("alpha");
+    assert!(matches!(
+        handler
+            .handle(Request::NewSession(NewSessionRequest {
+                session_name: alpha.clone(),
+                detached: true,
+                size: Some(TerminalSize { cols: 80, rows: 24 }),
+                environment: None,
+            }))
+            .await,
+        Response::NewSession(_)
+    ));
+
+    let parsed = CommandParser::new()
+        .parse("set-hook -t alpha window-renamed { display-message -p -- renamed }")
+        .expect("set-hook parses");
+    handler
+        .execute_parsed_commands_for_test(std::process::id(), parsed)
+        .await
+        .expect("set-hook executes");
+
+    let state = handler.state.lock().await;
+    assert_eq!(
+        state.hooks.session_command(&alpha, HookName::WindowRenamed),
+        None
+    );
+    assert_eq!(
+        state.hooks.window_command(
+            &WindowTarget::with_window(alpha, 0),
+            HookName::WindowRenamed
+        ),
+        Some("display-message -p -- renamed")
+    );
 }

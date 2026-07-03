@@ -624,6 +624,9 @@ async fn respawn_window_retains_surviving_pane_lifecycle_counters_and_redacts_en
             format: Some(
                 "#{pane_id}\t#{pane_lifecycle_generation}\t#{pane_lifecycle_revision}\t#{pane_output_sequence}\t#{pane_start_command}".to_owned(),
             ),
+            filter: None,
+            sort_order: None,
+            reversed: false,
         }))
         .await;
     let list_stdout = match listed {
@@ -647,6 +650,9 @@ async fn respawn_window_retains_surviving_pane_lifecycle_counters_and_redacts_en
                 "#{window_id}\t#{pane_id}\t#{pane_lifecycle_generation}\t#{pane_output_sequence}"
                     .to_owned(),
             ),
+            filter: None,
+            sort_order: None,
+            reversed: false,
         }))
         .await;
     let windows_stdout = match windows {

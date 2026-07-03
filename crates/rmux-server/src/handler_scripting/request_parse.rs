@@ -218,7 +218,7 @@ pub(crate) fn parse_request_from_parts(
             default_set_option_target(sessions, find_context),
         ),
         "set-environment" => parse_set_environment(args, sessions, find_context),
-        "set-hook" => parse_set_hook(args),
+        "set-hook" => parse_set_hook(args, sessions),
         "show-options" => parse_show_options(args, false, sessions, find_context),
         "show-window-options" => parse_show_options(args, true, sessions, find_context),
         "show-environment" => parse_show_environment(args, sessions, find_context),

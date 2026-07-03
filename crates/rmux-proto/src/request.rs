@@ -670,6 +670,15 @@ pub struct ListPanesRequest {
     pub target_window_index: Option<u32>,
     /// An optional server-side format template.
     pub format: Option<String>,
+    /// Optional filter expression.
+    #[serde(default)]
+    pub filter: Option<String>,
+    /// Optional sort-order token.
+    #[serde(default)]
+    pub sort_order: Option<String>,
+    /// Whether the selected sort order should be reversed.
+    #[serde(default)]
+    pub reversed: bool,
 }
 
 #[cfg(test)]
