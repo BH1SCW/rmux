@@ -1393,7 +1393,12 @@ fn binary_roundtrip_covers_the_public_window_command_surface() -> Result<(), Box
         "fg=colour1",
     ])?);
     assert_success(&harness.run(&["set-environment", "-t", "alpha", "TERM", "screen"])?);
-    assert_success(&harness.run(&["set-hook", "-g", "client-attached", "true"])?);
+    assert_success(&harness.run(&[
+        "set-hook",
+        "-g",
+        "client-attached",
+        "display-message hook-ok",
+    ])?);
     assert_success(&harness.run(&["kill-window", "-t", "alpha:1"])?);
     assert_success(&harness.run(&["kill-session", "-t", "alpha"])?);
 

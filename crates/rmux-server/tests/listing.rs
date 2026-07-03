@@ -226,7 +226,13 @@ async fn rename_session_round_trips_and_migrates_session_scoped_state() -> Resul
             &Request::SetHook(SetHookRequest {
                 scope: ScopeSelector::Session(alpha.clone()),
                 hook: HookName::AfterSendKeys,
-                command: format!("printf renamed-hook > {}", hook_path.display()),
+                command: format!(
+                    "run-shell {}",
+                    shell_quote_str(&format!(
+                        "printf renamed-hook > {}",
+                        shell_quote(&hook_path)
+                    ))
+                ),
                 lifecycle: HookLifecycle::Persistent,
             }),
         )
@@ -342,4 +348,12 @@ async fn wait_for_file_contents(path: &Path, expected: &str) -> Result<(), Box<d
         expected
     ))
     .into())
+}
+
+fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+}
+
+fn shell_quote_str(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }

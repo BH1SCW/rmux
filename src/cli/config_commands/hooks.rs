@@ -21,7 +21,16 @@ pub(crate) fn run_set_hook(args: SetHookArgs, socket_path: &Path) -> Result<i32,
         hook,
         command,
     } = args;
-    let scope = resolve_hook_scope("set-hook", global, window, pane, target)?;
+    let scope = resolve_hook_scope(ResolveHookScopeInput {
+        command: "set-hook",
+        global,
+        window,
+        pane,
+        target,
+        hook: Some(hook.hook),
+        run_immediately,
+        allow_global_target: true,
+    })?;
 
     run_command_resolved(socket_path, "set-hook", move |connection| {
         let scope = scope.resolve(connection, "set-hook")?;
@@ -59,13 +68,28 @@ pub(crate) fn run_show_hooks(args: ShowHooksArgs, socket_path: &Path) -> Result<
     })
 }
 
-fn resolve_hook_scope(
-    command: &str,
+struct ResolveHookScopeInput<'a> {
+    command: &'a str,
     global: bool,
     window: bool,
     pane: bool,
     target: Option<TargetSpec>,
-) -> Result<HookScope, ExitFailure> {
+    hook: Option<HookName>,
+    run_immediately: bool,
+    allow_global_target: bool,
+}
+
+fn resolve_hook_scope(input: ResolveHookScopeInput<'_>) -> Result<HookScope, ExitFailure> {
+    let ResolveHookScopeInput {
+        command,
+        global,
+        window,
+        pane,
+        target,
+        hook,
+        run_immediately,
+        allow_global_target,
+    } = input;
     if window && pane {
         return Err(ExitFailure::new(
             1,
@@ -74,7 +98,9 @@ fn resolve_hook_scope(
     }
 
     if global {
-        reject_target(command, target.as_ref(), "-g")?;
+        if !allow_global_target {
+            reject_target(command, target.as_ref(), "-g")?;
+        }
         return Ok(HookScope::Resolved(ScopeSelector::Global));
     }
 
@@ -91,8 +117,9 @@ fn resolve_hook_scope(
         (false, true, None) => Ok(HookScope::CurrentPane),
         (false, false, Some(target)) => Ok(HookScope::Unresolved {
             target,
-            kind: HookTargetKind::Natural,
+            kind: HookTargetKind::Natural(hook),
         }),
+        (false, false, None) if run_immediately => Ok(HookScope::CurrentSession),
         (false, false, None) => Err(ExitFailure::new(
             1,
             format!("{command} requires -g or a target"),
@@ -116,7 +143,17 @@ fn resolve_show_hooks_scope(
         return Ok(ShowHooksScope(HookScope::CurrentSession));
     }
 
-    resolve_hook_scope("show-hooks", false, window, pane, target).map(ShowHooksScope)
+    resolve_hook_scope(ResolveHookScopeInput {
+        command: "show-hooks",
+        global: false,
+        window,
+        pane,
+        target,
+        hook: None,
+        run_immediately: false,
+        allow_global_target: false,
+    })
+    .map(ShowHooksScope)
 }
 
 #[derive(Debug, Clone)]
@@ -138,7 +175,7 @@ enum HookScope {
 enum HookTargetKind {
     Window,
     Pane,
-    Natural,
+    Natural(Option<HookName>),
 }
 
 impl ShowHooksScope {
@@ -188,7 +225,7 @@ fn resolve_unresolved_hook_scope(
     let target_type = match kind {
         HookTargetKind::Window => ResolveTargetType::Window,
         HookTargetKind::Pane => ResolveTargetType::Pane,
-        HookTargetKind::Natural => natural_target_type(target.raw()),
+        HookTargetKind::Natural(_) => natural_target_type(target.raw()),
     };
     let target = resolve_target_spec(connection, target, target_type, false, false)?;
     match (kind, target) {
@@ -204,11 +241,16 @@ fn resolve_unresolved_hook_scope(
         (HookTargetKind::Window, Target::Pane(target)) => Ok(ScopeSelector::Window(
             WindowTarget::with_window(target.session_name().clone(), target.window_index()),
         )),
-        (HookTargetKind::Natural, Target::Session(session_name)) => {
+        (HookTargetKind::Natural(Some(hook)), target) => {
+            Ok(rmux_core::hook_natural_scope_for_target(hook, target))
+        }
+        (HookTargetKind::Natural(None), Target::Session(session_name)) => {
             Ok(ScopeSelector::Session(session_name))
         }
-        (HookTargetKind::Natural, Target::Window(target)) => Ok(ScopeSelector::Window(target)),
-        (HookTargetKind::Natural, Target::Pane(target)) => Ok(ScopeSelector::Pane(target)),
+        (HookTargetKind::Natural(None), Target::Window(target)) => {
+            Ok(ScopeSelector::Window(target))
+        }
+        (HookTargetKind::Natural(None), Target::Pane(target)) => Ok(ScopeSelector::Pane(target)),
     }
 }
 

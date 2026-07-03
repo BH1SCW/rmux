@@ -52,6 +52,21 @@ pub(in crate::handler::scripting_support) fn parse_set_hook(
                 let _ = args.optional();
                 window = true;
             }
+            token if compact_hook_target_flag_prefix(token, true).is_some() => {
+                let token = args.optional().expect("peeked token exists");
+                let prefix = compact_hook_target_flag_prefix(&token, true)
+                    .expect("validated compact set-hook target flag");
+                apply_set_hook_flag_cluster(
+                    &prefix,
+                    &mut global,
+                    &mut window,
+                    &mut pane,
+                    &mut append,
+                    &mut run_immediately,
+                    &mut unset,
+                );
+                target = Some(parse_target_arg("set-hook", args.required("-t target")?)?);
+            }
             token if is_compact_hook_flag_cluster(token, true) => {
                 let token = args.optional().expect("peeked token exists");
                 apply_set_hook_flag_cluster(
@@ -69,7 +84,15 @@ pub(in crate::handler::scripting_support) fn parse_set_hook(
     }
 
     let hook = parse_hook_spec(&args.required("set-hook hook")?)?;
-    let scope = resolve_hook_scope("set-hook", hook.hook, global, window, pane, target)?;
+    let scope = resolve_hook_scope(
+        "set-hook",
+        hook.hook,
+        global,
+        window,
+        pane,
+        target,
+        run_immediately,
+    )?;
     let command = if run_immediately || unset {
         args.optional()
     } else {
@@ -119,6 +142,13 @@ pub(in crate::handler::scripting_support) fn parse_show_hooks(
                 let _ = args.optional();
                 window = true;
             }
+            token if compact_hook_target_flag_prefix(token, false).is_some() => {
+                let token = args.optional().expect("peeked token exists");
+                let prefix = compact_hook_target_flag_prefix(&token, false)
+                    .expect("validated compact show-hooks target flag");
+                apply_show_hooks_flag_cluster(&prefix, &mut global, &mut window, &mut pane);
+                target = Some(parse_target_arg("show-hooks", args.required("-t target")?)?);
+            }
             token if is_compact_hook_flag_cluster(token, false) => {
                 let token = args.optional().expect("peeked token exists");
                 apply_show_hooks_flag_cluster(&token, &mut global, &mut window, &mut pane);
@@ -152,6 +182,22 @@ fn is_compact_hook_flag_cluster(token: &str, set_hook: bool) -> bool {
     flags
         .chars()
         .all(|flag| matches!(flag, 'g' | 'p' | 'w') || set_hook && matches!(flag, 'a' | 'R' | 'u'))
+}
+
+fn compact_hook_target_flag_prefix(token: &str, set_hook: bool) -> Option<String> {
+    let flags = token.strip_prefix('-')?;
+    if flags.len() <= 1 || flags.starts_with('-') || !flags.ends_with('t') {
+        return None;
+    }
+    let prefix = &flags[..flags.len() - 1];
+    if prefix.is_empty()
+        || !prefix.chars().all(|flag| {
+            matches!(flag, 'g' | 'p' | 'w') || set_hook && matches!(flag, 'a' | 'R' | 'u')
+        })
+    {
+        return None;
+    }
+    Some(format!("-{prefix}"))
 }
 
 fn apply_set_hook_flag_cluster(
@@ -213,6 +259,7 @@ fn resolve_hook_scope(
     window: bool,
     pane: bool,
     target: Option<Target>,
+    run_immediately: bool,
 ) -> Result<ScopeSelector, RmuxError> {
     if window && pane {
         return Err(RmuxError::Server(format!(
@@ -221,11 +268,6 @@ fn resolve_hook_scope(
     }
 
     if global {
-        if target.is_some() {
-            return Err(RmuxError::Server(format!(
-                "{command} -g does not accept a target"
-            )));
-        }
         return Ok(ScopeSelector::Global);
     }
 
@@ -243,7 +285,8 @@ fn resolve_hook_scope(
             "{command} -p requires a pane target"
         ))),
         (false, true, None) => Err(RmuxError::Server(format!("{command} -p requires a target"))),
-        (false, false, Some(target)) => resolve_implicit_hook_target_scope(hook, target),
+        (false, false, Some(target)) => Ok(rmux_core::hook_natural_scope_for_target(hook, target)),
+        (false, false, None) if run_immediately => Ok(ScopeSelector::Global),
         (false, false, None) => Err(RmuxError::Server(format!(
             "{command} requires -g or a target"
         ))),
@@ -251,37 +294,6 @@ fn resolve_hook_scope(
     }?;
     rmux_core::validate_hook_registration(hook, &scope)?;
     Ok(scope)
-}
-
-fn resolve_implicit_hook_target_scope(
-    hook: HookName,
-    target: Target,
-) -> Result<ScopeSelector, RmuxError> {
-    let candidates = match target {
-        Target::Session(session_name) => vec![ScopeSelector::Session(session_name)],
-        Target::Window(target) => vec![
-            ScopeSelector::Window(target.clone()),
-            ScopeSelector::Session(target.session_name().clone()),
-        ],
-        Target::Pane(target) => vec![
-            ScopeSelector::Pane(target.clone()),
-            ScopeSelector::Window(WindowTarget::with_window(
-                target.session_name().clone(),
-                target.window_index(),
-            )),
-            ScopeSelector::Session(target.session_name().clone()),
-        ],
-    };
-
-    let mut first_error = None;
-    for scope in candidates {
-        match rmux_core::validate_hook_registration(hook, &scope) {
-            Ok(()) => return Ok(scope),
-            Err(error) if first_error.is_none() => first_error = Some(error),
-            Err(_) => {}
-        }
-    }
-    Err(first_error.unwrap_or_else(|| RmuxError::Server("invalid hook target".to_owned())))
 }
 
 fn resolve_show_hooks_scope(

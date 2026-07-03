@@ -1,6 +1,6 @@
 use std::io;
 
-use rmux_core::PaneId;
+use rmux_core::{PaneId, TerminalPassthroughKind};
 #[cfg(windows)]
 use rmux_pty::PtyChild;
 use rmux_pty::{PtyIo, PtyMaster};
@@ -540,14 +540,17 @@ fn publish_pane_bytes(context: PanePublishContext<'_>, bytes: Vec<u8>) -> Vec<u8
     if !pane_output.accepts_generation(generation) {
         return Vec::new();
     }
-    let Some((_sequence, append_result)) =
+    let Some((_sequence, (append_result, clipboard_set))) =
         pane_output.publish_for_generation(generation, bytes, |bytes| {
             let mut transcript = transcript
                 .lock()
                 .expect("pane transcript mutex must not be poisoned");
             let mut append_result = transcript.append_bytes_with_effects(bytes);
             let passthroughs = std::mem::take(&mut append_result.passthroughs);
-            (append_result, passthroughs)
+            let clipboard_set = passthroughs
+                .iter()
+                .any(|passthrough| passthrough.kind() == TerminalPassthroughKind::Clipboard);
+            ((append_result, clipboard_set), passthroughs)
         })
     else {
         return Vec::new();
@@ -568,6 +571,7 @@ fn publish_pane_bytes(context: PanePublishContext<'_>, bytes: Vec<u8>) -> Vec<u8
             pane_id,
             bell_count: append_result.bell_count,
             title_changed: append_result.title_changed,
+            clipboard_set,
             queue_activity_alert: emit_no_bell_alert || append_result.bell_count > 0,
             generation,
         });

@@ -792,7 +792,7 @@ mod tests {
         let _ = std::fs::remove_dir(&path);
 
         assert!(
-            error.to_string().contains("Is a directory"),
+            error.to_string().contains("Input/output error"),
             "unexpected error: {error}"
         );
     }

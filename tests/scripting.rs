@@ -1486,7 +1486,12 @@ fn source_file_set_hook_accepts_compact_flag_clusters() -> Result<(), Box<dyn Er
     let config = harness.tmpdir().join("hooks.conf");
     fs::write(
         &config,
-        "set-hook -ga after-new-window 'set-option -g @compact-hook yes'\n",
+        concat!(
+            "set-hook -ga after-new-window 'set-option -g @compact-hook yes'\n",
+            "set-hook -gat alpha after-new-window 'set-option -g @compact-target-hook yes'\n",
+            "set-hook -pt alpha:0.0 pane-died 'display-message pane-died'\n",
+            "set-hook -R client-attached\n",
+        ),
     )?;
 
     assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
@@ -1494,6 +1499,41 @@ fn source_file_set_hook_accepts_compact_flag_clusters() -> Result<(), Box<dyn Er
     assert_success(&harness.run(&["new-window", "-t", "alpha"])?);
 
     wait_for_option_value(&harness, "@compact-hook", "yes")?;
+    wait_for_option_value(&harness, "@compact-target-hook", "yes")?;
+
+    Ok(())
+}
+
+#[test]
+fn set_hook_accepts_tmux_37_scope_forms() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("set-hook-tmux-37-scopes")?;
+    let _daemon = harness.start_hidden_daemon()?;
+
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
+
+    for args in [
+        vec!["set-hook", "-w", "session-created", "display-message ok"],
+        vec!["set-hook", "-p", "client-detached", "display-message ok"],
+        vec!["set-hook", "-R", "client-attached"],
+        vec![
+            "set-hook",
+            "-gt",
+            "alpha",
+            "client-attached",
+            "display-message ok",
+        ],
+        vec![
+            "set-hook",
+            "-pt",
+            "alpha:0.0",
+            "pane-died",
+            "display-message ok",
+        ],
+    ] {
+        let output = harness.run(&args)?;
+        assert_eq!(output.status.code(), Some(0), "args={args:?}");
+        assert!(stderr(&output).is_empty(), "args={args:?}");
+    }
 
     Ok(())
 }
@@ -1561,6 +1601,15 @@ fn set_hook_canonicalizes_and_validates_command_body() -> Result<(), Box<dyn Err
         stderr(&invalid).contains("too many arguments"),
         "stderr={:?}",
         stderr(&invalid)
+    );
+
+    let unknown = harness.run(&["set-hook", "-g", "pane-exited", "not-a-command"])?;
+    assert_eq!(unknown.status.code(), Some(1));
+    assert!(stdout(&unknown).is_empty());
+    assert!(
+        stderr(&unknown).contains("unknown command: not-a-command"),
+        "stderr={:?}",
+        stderr(&unknown)
     );
 
     Ok(())

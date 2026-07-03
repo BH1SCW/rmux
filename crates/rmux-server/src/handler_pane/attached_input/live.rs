@@ -1,6 +1,6 @@
 use std::io;
 
-use rmux_core::{input::mode, key_code_lookup_bits};
+use rmux_core::{input::mode, key_code_lookup_bits, LifecycleEvent};
 #[cfg(windows)]
 use rmux_core::{key_string_lookup_string, KEYC_CTRL, KEYC_IMPLIED_META, KEYC_META, KEYC_SHIFT};
 use rmux_proto::{AttachedKeystroke, PaneTarget, Response};
@@ -19,7 +19,10 @@ use super::super::pane_prompt_input::{
 };
 use super::bracketed_paste::{decode_bracketed_paste, BracketedPasteDecode};
 use super::kitty_graphics::{decode_kitty_graphics_apc, KittyGraphicsApcDecode};
-use super::terminal_response::{decode_attached_terminal_control, TerminalResponseDecode};
+use super::terminal_response::{
+    decode_attached_terminal_control, decode_focus_event, TerminalControlEvent,
+    TerminalResponseDecode,
+};
 use super::{
     is_enter_key, is_mouse_prefix, resolve_input_target, retain_partial_attached_control_input,
 };
@@ -135,6 +138,8 @@ impl RequestHandler {
             .attached_input_target(attach_pid)
             .await
             .map_err(io_other)?;
+        self.emit_attached_client_active_if_changed(attach_pid, &target)
+            .await;
         if self
             .target_is_in_clock_mode(&target)
             .await
@@ -275,12 +280,33 @@ impl RequestHandler {
                 }
                 KittyGraphicsApcDecode::NotKittyGraphics => {}
             }
+            if let Some(event) = decode_focus_event(slice) {
+                if raw_start < offset {
+                    self.write_attached_bytes(attach_pid, &pending_input[raw_start..offset])
+                        .await?;
+                    forwarded_to_pane = true;
+                }
+                self.handle_attached_terminal_control_event(attach_pid, &target, event)
+                    .await;
+                if target_focus_events {
+                    self.write_attached_bytes(attach_pid, &pending_input[offset..offset + 3])
+                        .await?;
+                    forwarded_to_pane = true;
+                }
+                offset += 3;
+                raw_start = offset;
+                continue;
+            }
             match decode_attached_terminal_control(slice, target_focus_events) {
-                TerminalResponseDecode::Matched { size } => {
+                TerminalResponseDecode::Matched { size, event } => {
                     if raw_start < offset {
                         self.write_attached_bytes(attach_pid, &pending_input[raw_start..offset])
                             .await?;
                         forwarded_to_pane = true;
+                    }
+                    if let Some(event) = event {
+                        self.handle_attached_terminal_control_event(attach_pid, &target, event)
+                            .await;
                     }
                     offset += size;
                     raw_start = offset;
@@ -548,7 +574,7 @@ impl RequestHandler {
         let Some(session_name) = self.fast_path_attached_session(attach_pid).await? else {
             return Ok(None);
         };
-        let (writes, clear_alerts_changed) = {
+        let (target, writes, clear_alerts_changed) = {
             let mut state = self.state.lock().await;
             let target =
                 resolve_input_target(&state, None, Some(&session_name)).map_err(io_other)?;
@@ -581,9 +607,11 @@ impl RequestHandler {
                     });
             let writes =
                 prepare_attached_pane_input_writes(&mut state, &target, bytes).map_err(io_other)?;
-            (writes, clear_alerts_changed)
+            (target, writes, clear_alerts_changed)
         };
 
+        self.emit_attached_client_active_if_changed(attach_pid, &target)
+            .await;
         for write in writes {
             write_bytes_to_target_io(write, bytes.to_vec())
                 .await
@@ -677,6 +705,8 @@ impl RequestHandler {
                 .is_some_and(|session| session.clear_all_winlink_alert_flags(target.window_index()))
         };
 
+        self.emit_attached_client_active_if_changed(attach_pid, target)
+            .await;
         match master.try_write_immediate(bytes)? {
             written if written == bytes.len() => {
                 if clear_alerts_changed {
@@ -744,6 +774,71 @@ impl RequestHandler {
             .get(&attach_pid)
             .and_then(|active| active.key_table_name.as_deref())
             == Some(PREFIX_TABLE)
+    }
+
+    async fn emit_attached_client_active_if_changed(&self, attach_pid: u32, target: &PaneTarget) {
+        let should_emit = {
+            let mut active_attach = self.active_attach.lock().await;
+            if !active_attach.by_pid.contains_key(&attach_pid) {
+                return;
+            }
+            active_attach.record_active_client_for_window(attach_pid, target)
+        };
+        if should_emit {
+            self.emit(LifecycleEvent::ClientActive {
+                session_name: target.session_name().clone(),
+                client_name: Some(attach_pid.to_string()),
+            })
+            .await;
+        }
+    }
+
+    async fn handle_attached_terminal_control_event(
+        &self,
+        attach_pid: u32,
+        target: &PaneTarget,
+        event: TerminalControlEvent,
+    ) {
+        let session_name = target.session_name().clone();
+        let client_name = Some(attach_pid.to_string());
+        match event {
+            TerminalControlEvent::FocusIn => {
+                self.emit(LifecycleEvent::ClientFocusIn {
+                    session_name,
+                    client_name,
+                })
+                .await;
+                self.emit(LifecycleEvent::PaneFocusIn {
+                    target: target.clone(),
+                })
+                .await;
+            }
+            TerminalControlEvent::FocusOut => {
+                self.emit(LifecycleEvent::PaneFocusOut {
+                    target: target.clone(),
+                })
+                .await;
+                self.emit(LifecycleEvent::ClientFocusOut {
+                    session_name,
+                    client_name,
+                })
+                .await;
+            }
+            TerminalControlEvent::ClientLightTheme => {
+                self.emit(LifecycleEvent::ClientLightTheme {
+                    session_name,
+                    client_name,
+                })
+                .await;
+            }
+            TerminalControlEvent::ClientDarkTheme => {
+                self.emit(LifecycleEvent::ClientDarkTheme {
+                    session_name,
+                    client_name,
+                })
+                .await;
+            }
+        }
     }
 
     async fn clear_attached_focus_alerts(&self, attach_pid: u32) {

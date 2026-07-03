@@ -22,6 +22,7 @@ pub(in crate::handler) struct ActiveAttachState {
     pub(in crate::handler) next_id: u64,
     pub(in crate::handler) next_size_sequence: u64,
     pub(in crate::handler) by_pid: HashMap<u32, ActiveAttach>,
+    pub(in crate::handler) active_client_by_window: HashMap<(rmux_proto::SessionName, u32), u32>,
 }
 
 #[derive(Debug)]
@@ -120,6 +121,30 @@ impl ActiveAttachState {
             if active.last_session.as_ref() == Some(session_name) {
                 active.last_session = Some(new_name.clone());
             }
+        }
+        self.active_client_by_window = self
+            .active_client_by_window
+            .drain()
+            .map(|((name, window_index), pid)| {
+                let name = if &name == session_name {
+                    new_name.clone()
+                } else {
+                    name
+                };
+                ((name, window_index), pid)
+            })
+            .collect();
+    }
+
+    pub(in crate::handler) fn record_active_client_for_window(
+        &mut self,
+        attach_pid: u32,
+        target: &PaneTarget,
+    ) -> bool {
+        let key = (target.session_name().clone(), target.window_index());
+        match self.active_client_by_window.insert(key, attach_pid) {
+            Some(previous) => previous != attach_pid,
+            None => false,
         }
     }
 

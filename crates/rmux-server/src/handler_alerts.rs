@@ -291,6 +291,12 @@ impl RequestHandler {
         };
         if event.title_changed {
             self.emit(LifecycleEvent::PaneTitleChanged {
+                target: pane_target.clone(),
+            })
+            .await;
+        }
+        if event.clipboard_set {
+            self.emit(LifecycleEvent::PaneSetClipboard {
                 target: pane_target,
             })
             .await;

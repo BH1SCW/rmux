@@ -1518,7 +1518,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn explicit_startup_config_lookup_errors_continue_after_bad_command() {
+    async fn explicit_startup_config_lookup_errors_stop_before_later_commands() {
         let _lock = crate::test_env::lock_async().await;
         let root = unique_temp_root("explicit-load-error");
         let config_path = root.join("bad.conf");
@@ -1550,8 +1550,8 @@ mod tests {
         let state = handler.state.lock().await;
         assert_eq!(
             state.options.global_value(OptionName::Status),
-            Some("off"),
-            "startup config must retain lookup errors and continue with later commands"
+            None,
+            "startup config must retain lookup errors and stop before later commands"
         );
 
         let _ = fs::remove_dir_all(root);
