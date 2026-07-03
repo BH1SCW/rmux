@@ -11,7 +11,7 @@
 //! 2. The checked-in ledger fixtures under
 //!    `tests/wire-fixtures/ledger-v1-current-wire/`
 //!    decode through both `decode_frame` and `FrameDecoder` using the current
-//!    wire envelope (currently `RMUX_WIRE_VERSION = 3`), asserting stable
+//!    wire envelope, asserting stable
 //!    semantic fields rather than enum source order. Encoding canonical inputs
 //!    reproduces each fixture byte-for-byte to guard against silent codec drift.
 

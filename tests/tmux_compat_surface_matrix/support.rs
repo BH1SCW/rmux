@@ -51,20 +51,7 @@ pub(super) fn config_with_clean_homes(
     fs::create_dir_all(&home)?;
     fs::create_dir_all(&xdg)?;
 
-    let config = tmux_compat_config()
-        .with_env("HOME", home.as_os_str())
-        .with_env("XDG_CONFIG_HOME", xdg.as_os_str());
-    let overrides = default_overrides(harness.tmpdir())
-        .into_iter()
-        .chain([
-            (OsString::from("HOME"), Some(home.as_os_str().to_owned())),
-            (
-                OsString::from("XDG_CONFIG_HOME"),
-                Some(xdg.as_os_str().to_owned()),
-            ),
-        ])
-        .collect();
-    Ok((config, overrides))
+    Ok((tmux_compat_config(), default_overrides(harness.tmpdir())))
 }
 
 pub(super) fn default_overrides(tmpdir: &Path) -> EnvironmentOverrides {
@@ -80,6 +67,14 @@ pub(super) fn default_overrides(tmpdir: &Path) -> EnvironmentOverrides {
         (
             OsString::from("TMUX_TMPDIR"),
             Some(tmpdir.as_os_str().to_owned()),
+        ),
+        (
+            OsString::from("HOME"),
+            Some(tmpdir.join("home").into_os_string()),
+        ),
+        (
+            OsString::from("XDG_CONFIG_HOME"),
+            Some(tmpdir.join("xdg").into_os_string()),
         ),
         (OsString::from("TMUX"), None),
         (
@@ -153,6 +148,8 @@ pub(super) fn assert_command_metadata(
 
 pub(super) fn tmux_effective_argv(harness: &TmuxCompatHarness, argv: &[&str]) -> Vec<OsString> {
     let mut effective = vec![
+        OsString::from("-f"),
+        OsString::from("/dev/null"),
         OsString::from("-S"),
         harness.tmux_socket_path().as_os_str().to_owned(),
     ];
@@ -877,9 +874,15 @@ pub(super) fn run_tmux_control_mode_with(
     environment: &[(&str, &str)],
 ) -> Result<ControlModeOutput, Box<dyn Error>> {
     let mut command = Command::new(tmux_binary);
+    let home = harness.tmpdir().join("home");
+    let xdg = harness.tmpdir().join("xdg");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&xdg)?;
     command
         .env("TMPDIR", harness.tmpdir())
         .env("TMUX_TMPDIR", harness.tmpdir())
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg)
         .env("TERM", "xterm-256color")
         .env_remove("TMUX");
     for (name, value) in environment {
@@ -887,6 +890,8 @@ pub(super) fn run_tmux_control_mode_with(
     }
     command
         .args(top_level_args)
+        .arg("-f")
+        .arg("/dev/null")
         .arg("-C")
         .arg("-S")
         .arg(harness.tmux_socket_path());

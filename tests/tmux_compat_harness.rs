@@ -105,6 +105,14 @@ fn tmux_compat_harness_runs_same_argv_when_frozen_tmux_is_available() -> Result<
                 OsString::from("TMUX_TMPDIR"),
                 Some(harness.tmpdir().as_os_str().to_owned())
             ),
+            (
+                OsString::from("HOME"),
+                Some(harness.tmpdir().join("home").into_os_string())
+            ),
+            (
+                OsString::from("XDG_CONFIG_HOME"),
+                Some(harness.tmpdir().join("xdg").into_os_string())
+            ),
             (OsString::from("TMUX"), None),
             (
                 OsString::from("TERM"),
@@ -119,6 +127,8 @@ fn tmux_compat_harness_runs_same_argv_when_frozen_tmux_is_available() -> Result<
     assert_eq!(
         run.tmux.effective_argv,
         vec![
+            OsString::from("-f"),
+            OsString::from("/dev/null"),
             OsString::from("-S"),
             harness.tmux_socket_path().as_os_str().to_owned(),
             OsString::from("-V"),
@@ -230,6 +240,8 @@ fn tmux_compat_harness_records_effective_tmux_argv_and_env_overrides() -> Result
     assert_eq!(
         run.tmux.effective_argv,
         vec![
+            OsString::from("-f"),
+            OsString::from("/dev/null"),
             OsString::from("-S"),
             harness.tmux_socket_path().as_os_str().to_owned(),
             OsString::from("-V"),
@@ -253,6 +265,14 @@ fn tmux_compat_harness_records_effective_tmux_argv_and_env_overrides() -> Result
             (
                 OsString::from("TMUX_TMPDIR"),
                 Some(override_tmpdir.as_os_str().to_owned())
+            ),
+            (
+                OsString::from("HOME"),
+                Some(harness.tmpdir().join("home").into_os_string())
+            ),
+            (
+                OsString::from("XDG_CONFIG_HOME"),
+                Some(harness.tmpdir().join("xdg").into_os_string())
             ),
             (OsString::from("TMUX"), Some(OsString::from("inside-tmux"))),
             (
@@ -289,7 +309,7 @@ fn tmux_compat_harness_records_effective_tmux_argv_and_env_overrides() -> Result
     assert!(tmux_stdout.contains("TERM=screen-256color"));
     assert!(tmux_stdout.contains("EXTRA=set"));
     assert!(tmux_stdout.contains(&format!(
-        "ARGV=[-S][{}][-V]",
+        "ARGV=[-f][/dev/null][-S][{}][-V]",
         harness.tmux_socket_path().display()
     )));
 
@@ -914,9 +934,7 @@ fn tmux_compat_config_with_clean_homes(
     Ok(TmuxCompatRunConfig::default()
         .with_timeout(Duration::from_secs(3))
         .with_term("xterm-256color")
-        .without_tmux()
-        .with_env("HOME", home.as_os_str())
-        .with_env("XDG_CONFIG_HOME", xdg.as_os_str()))
+        .without_tmux())
 }
 
 fn wait_for_socket_absent(socket_path: &Path, timeout: Duration) -> Result<(), Box<dyn Error>> {

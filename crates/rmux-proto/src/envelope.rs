@@ -7,7 +7,7 @@ use crate::RmuxError;
 /// Magic byte that identifies versioned RMUX detached RPC frames.
 pub const RMUX_FRAME_MAGIC: u8 = 0x52;
 /// Current detached RPC wire version.
-pub const RMUX_WIRE_VERSION: u32 = 3;
+pub const RMUX_WIRE_VERSION: u32 = 4;
 
 /// Supported detached RPC wire-version range for this build.
 ///
@@ -66,7 +66,12 @@ pub(crate) fn decode_varint_u32(bytes: &[u8]) -> Result<Option<(u32, usize)>, Rm
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_varint_u32, encode_varint_u32};
+    use super::{decode_varint_u32, encode_varint_u32, RMUX_WIRE_VERSION};
+
+    #[test]
+    fn current_wire_version_separates_0_9_from_0_8_layouts() {
+        assert!(RMUX_WIRE_VERSION > 3);
+    }
 
     #[test]
     fn varint_round_trips_representative_values() {

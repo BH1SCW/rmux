@@ -310,7 +310,7 @@ async fn command_with_more_than_one_thousand_arguments_errors() {
 }
 
 #[tokio::test]
-async fn long_running_control_command_times_out_after_500ms() {
+async fn pending_control_command_waits_for_completion_without_execution_timeout() {
     let handler = Arc::new(RequestHandler::new());
     let (server_stream, mut client_stream) = UnixStream::pair().expect("unix stream pair");
     let (_shutdown_tx, shutdown_rx) = watch::channel(());
@@ -332,6 +332,28 @@ async fn long_running_control_command_times_out_after_500ms() {
         },
     ));
 
+    let mut begin_prefix = vec![0_u8; 256];
+    let bytes_read = client_stream
+        .read(&mut begin_prefix)
+        .await
+        .expect("control output begins");
+    let begin_prefix =
+        String::from_utf8(begin_prefix[..bytes_read].to_vec()).expect("control output is utf-8");
+    assert!(
+        begin_prefix.contains("%begin "),
+        "expected begin guard in initial output: {begin_prefix:?}"
+    );
+
+    wait_for_waiter(&handler, "control-timeout-block").await;
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    let response = handler
+        .handle(Request::WaitFor(WaitForRequest {
+            channel: "control-timeout-block".to_owned(),
+            mode: WaitForMode::Signal,
+        }))
+        .await;
+    assert!(matches!(response, Response::WaitFor(WaitForResponse)));
+
     let mut rendered = Vec::new();
     read_control_to_end(&mut client_stream, &mut rendered).await;
     control_task
@@ -339,22 +361,25 @@ async fn long_running_control_command_times_out_after_500ms() {
         .expect("forward control task joins")
         .expect("forward control succeeds");
 
-    let rendered = String::from_utf8(rendered).expect("utf-8 control stream");
-    assert!(
-        rendered.contains("command timed out after 500ms"),
-        "pending control command should surface the tmux-compatible timeout: {rendered:?}"
+    let rendered = format!(
+        "{begin_prefix}{}",
+        String::from_utf8(rendered).expect("utf-8 control stream")
     );
     assert!(
-        rendered.contains("%error "),
-        "timed out control command should close the block with %error: {rendered:?}"
+        !rendered.contains("command timed out after"),
+        "control-mode must not cap command execution at 500ms: {rendered:?}"
     );
     assert!(
-        !rendered.contains("%end "),
-        "timed out control command must not execute successfully: {rendered:?}"
+        rendered.contains("%end "),
+        "signalled pending control command should close successfully: {rendered:?}"
+    );
+    assert!(
+        !rendered.contains("%error "),
+        "signalled pending control command must not emit %error: {rendered:?}"
     );
     assert!(
         rendered.ends_with("%exit\n"),
-        "empty trailing line should close control mode after timeout: {rendered:?}"
+        "empty trailing line should close control mode after command completion: {rendered:?}"
     );
 }
 

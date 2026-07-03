@@ -134,10 +134,17 @@ impl TmuxCompatHarness {
         config: &TmuxCompatRunConfig,
     ) -> Result<CapturedCommand, Box<dyn Error>> {
         let mut command = Command::new(tmux_binary);
-        command.arg("-S").arg(&self.tmux_socket_path).args(argv);
+        command
+            .arg("-f")
+            .arg("/dev/null")
+            .arg("-S")
+            .arg(&self.tmux_socket_path)
+            .args(argv);
         let environment_overrides = config.environment.overrides(self.rmux.tmpdir());
         config.environment.apply(&mut command, self.rmux.tmpdir());
         let mut effective_argv = vec![
+            OsString::from("-f"),
+            OsString::from("/dev/null"),
             OsString::from("-S"),
             self.tmux_socket_path.as_os_str().to_owned(),
         ];
@@ -246,6 +253,14 @@ impl TmuxCompatEnvironment {
             (
                 OsString::from("TMUX_TMPDIR"),
                 Some(tmpdir.as_os_str().to_owned()),
+            ),
+            (
+                OsString::from("HOME"),
+                Some(default_tmpdir.join("home").into_os_string()),
+            ),
+            (
+                OsString::from("XDG_CONFIG_HOME"),
+                Some(default_tmpdir.join("xdg").into_os_string()),
             ),
         ];
 
@@ -559,6 +574,8 @@ fn shutdown_tmux_server(socket_path: &Path) {
 
     let _ = Command::new(tmux_binary)
         .env_remove("TMUX")
+        .arg("-f")
+        .arg("/dev/null")
         .arg("-S")
         .arg(socket_path)
         .arg("kill-server")
