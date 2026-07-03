@@ -197,7 +197,7 @@ async fn background_run_shell_commands_still_emit_after_hooks_outside_hook_conte
 }
 
 #[tokio::test]
-async fn queued_run_shell_expands_positional_arguments() {
+async fn queued_run_shell_command_mode_ignores_positional_arguments_like_tmux() {
     let handler = RequestHandler::new();
 
     execute_test_command(
@@ -216,8 +216,17 @@ async fn queued_run_shell_expands_positional_arguments() {
             .command_output()
             .expect("show-buffer output")
             .stdout(),
-        b"alpha-beta"
+        b"-"
     );
+}
+
+#[tokio::test]
+async fn queued_run_shell_accepts_empty_command_as_noop_like_tmux() {
+    let handler = RequestHandler::new();
+
+    for command in ["run-shell", "run-shell -b", "run-shell -C"] {
+        execute_test_command(&handler, command).await;
+    }
 }
 
 #[tokio::test]

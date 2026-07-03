@@ -602,7 +602,8 @@ fn dispatch(
             })
         }
         Command::RunShell(args) if args.background => {
-            let (command, arguments) = run_shell_command_and_arguments(args.command);
+            let (command, arguments) =
+                run_shell_command_and_arguments(args.command, args.as_commands);
             run_command_resolved(socket_path, "run-shell", move |connection| {
                 let target =
                     resolve_run_shell_target(connection, socket_path, args.target.as_ref())?;
@@ -666,7 +667,7 @@ fn run_shell_foreground(
     socket_path: &Path,
     args: crate::cli_args::RunShellArgs,
 ) -> Result<i32, ExitFailure> {
-    let (command, arguments) = run_shell_command_and_arguments(args.command);
+    let (command, arguments) = run_shell_command_and_arguments(args.command, args.as_commands);
     let mut connection = connect(socket_path)
         .map_err(|error| ExitFailure::from_client_connect(socket_path, error))?;
     let target = resolve_run_shell_target(&mut connection, socket_path, args.target.as_ref())?;
@@ -694,11 +695,17 @@ fn run_shell_foreground(
     }
 }
 
-fn run_shell_command_and_arguments(command: Vec<String>) -> (String, Vec<String>) {
+fn run_shell_command_and_arguments(
+    command: Vec<String>,
+    as_commands: bool,
+) -> (String, Vec<String>) {
     let mut command = command.into_iter();
     let Some(shell_command) = command.next() else {
         return (String::new(), Vec::new());
     };
+    if as_commands {
+        return (shell_command, Vec::new());
+    }
     (shell_command, command.collect())
 }
 

@@ -1,4 +1,4 @@
-use rmux_core::SessionStore;
+use rmux_core::{SessionStore, TargetFindContext};
 use rmux_proto::request::Request;
 use rmux_proto::{
     HookLifecycle, HookName, RmuxError, ScopeSelector, SetHookMutationRequest, ShowHooksRequest,
@@ -6,11 +6,13 @@ use rmux_proto::{
 };
 
 use super::super::parse_target_arg;
+use super::super::targets::implicit_session_name;
 use super::super::tokens::CommandTokens;
 
 pub(in crate::handler::scripting_support) fn parse_set_hook(
     mut args: CommandTokens,
     sessions: &SessionStore,
+    find_context: &TargetFindContext,
 ) -> Result<Request, RmuxError> {
     let mut global = false;
     let mut window = false;
@@ -95,6 +97,7 @@ pub(in crate::handler::scripting_support) fn parse_set_hook(
         target,
         run_immediately,
         sessions,
+        find_context,
     )?;
     let command = if run_immediately || unset {
         args.optional()
@@ -264,6 +267,7 @@ fn resolve_hook_scope(
     target: Option<Target>,
     run_immediately: bool,
     sessions: &SessionStore,
+    find_context: &TargetFindContext,
 ) -> Result<ScopeSelector, RmuxError> {
     if window && pane {
         return Err(RmuxError::Server(format!(
@@ -290,7 +294,9 @@ fn resolve_hook_scope(
         ))),
         (false, true, None) => Err(RmuxError::Server(format!("{command} -p requires a target"))),
         (false, false, Some(target)) => resolve_natural_hook_scope(command, hook, target, sessions),
-        (false, false, None) if run_immediately => Ok(ScopeSelector::Global),
+        (false, false, None) if run_immediately => Ok(ScopeSelector::Session(
+            implicit_session_name(sessions, find_context, command)?,
+        )),
         (false, false, None) => Err(RmuxError::Server(format!(
             "{command} requires -g or a target"
         ))),

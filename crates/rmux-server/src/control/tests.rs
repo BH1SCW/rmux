@@ -310,6 +310,60 @@ async fn command_with_more_than_one_thousand_arguments_errors() {
 }
 
 #[tokio::test]
+async fn nested_command_with_more_than_one_thousand_arguments_errors() {
+    let handler = Arc::new(RequestHandler::new());
+    let (server_stream, mut client_stream) = UnixStream::pair().expect("unix stream pair");
+    let (_shutdown_tx, shutdown_rx) = watch::channel(());
+    let (_server_event_tx, server_event_rx) = mpsc::unbounded_channel();
+    let closing = Arc::new(AtomicBool::new(false));
+    let (shutdown_handle, _shutdown_request_rx) = ShutdownHandle::new();
+    let mut input = String::from("bind-key x { display-message");
+    for index in 0..1001 {
+        input.push_str(" arg");
+        input.push_str(&index.to_string());
+    }
+    input.push_str(" }\n\n");
+
+    let control_task = tokio::spawn(forward_control(
+        server_stream,
+        Arc::clone(&handler),
+        4242,
+        input.into_bytes(),
+        shutdown_rx,
+        server_event_rx,
+        ControlLifecycle {
+            closing: Arc::clone(&closing),
+            shutdown_handle,
+        },
+    ));
+
+    let mut rendered = Vec::new();
+    read_control_to_end(&mut client_stream, &mut rendered).await;
+    control_task
+        .await
+        .expect("forward control task joins")
+        .expect("forward control succeeds");
+
+    let rendered = String::from_utf8(rendered).expect("utf-8 control stream");
+    assert!(
+        rendered.contains("too many arguments: 1001 (maximum 1000)"),
+        "oversized nested command should report the argument cap: {rendered:?}"
+    );
+    assert!(
+        rendered.contains("%error "),
+        "oversized nested command should close the block with %error: {rendered:?}"
+    );
+    assert!(
+        !rendered.contains("%end "),
+        "oversized nested command must not execute successfully: {rendered:?}"
+    );
+    assert!(
+        rendered.ends_with("%exit\n"),
+        "empty trailing line should still close control mode: {rendered:?}"
+    );
+}
+
+#[tokio::test]
 async fn pending_control_command_waits_for_completion_without_execution_timeout() {
     let handler = Arc::new(RequestHandler::new());
     let (server_stream, mut client_stream) = UnixStream::pair().expect("unix stream pair");

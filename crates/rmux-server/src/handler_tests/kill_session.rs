@@ -437,6 +437,10 @@ async fn kill_session_last_session_exits_attached_clients_before_shutdown() {
         active_attach.by_pid.is_empty(),
         "attached clients should be gone before shutdown is requested"
     );
+    assert!(
+        active_attach.active_client_by_window.is_empty(),
+        "killed sessions must drop latest-client window state"
+    );
     drop(active_attach);
     assert!(
         handler.request_shutdown_if_pending(),

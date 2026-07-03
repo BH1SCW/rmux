@@ -1,6 +1,6 @@
 use super::target_error::invalid_window_target_with_reason;
 use super::{PaneSwapOptions, Session};
-use crate::{Pane, Window};
+use crate::{Pane, PaneId, Window};
 use rmux_proto::RmuxError;
 
 pub(super) fn validate_swap_destination(
@@ -65,16 +65,20 @@ pub(super) fn apply_swap_between_windows(
     } else {
         target_active_before_id
     };
-    let source_last_after_id = if select_target_in_source {
-        (source_active_before_id != source_pane_id).then_some(source_active_before_id)
-    } else {
-        source_last_before_id.filter(|pane_id| *pane_id != source_pane_id)
-    };
-    let target_last_after_id = if select_source_in_target {
-        (target_active_before_id != target_pane_id).then_some(target_active_before_id)
-    } else {
-        target_last_before_id.filter(|pane_id| *pane_id != target_pane_id)
-    };
+    let source_last_after_id = swapped_window_last_pane_id(
+        source_active_before_id,
+        source_last_before_id,
+        source_pane_id,
+        target_pane_id,
+        select_target_in_source,
+    );
+    let target_last_after_id = swapped_window_last_pane_id(
+        target_active_before_id,
+        target_last_before_id,
+        target_pane_id,
+        source_pane_id,
+        select_source_in_target,
+    );
 
     source_window.renumber_panes_by_position(source_active_after_id, source_last_after_id);
     target_window.renumber_panes_by_position(target_active_after_id, target_last_after_id);
@@ -83,6 +87,28 @@ pub(super) fn apply_swap_between_windows(
     source_window.pop_zoom();
     target_window.pop_zoom();
     Ok(())
+}
+
+fn swapped_window_last_pane_id(
+    active_before_id: PaneId,
+    last_before_id: Option<PaneId>,
+    outgoing_pane_id: PaneId,
+    incoming_pane_id: PaneId,
+    selects_incoming: bool,
+) -> Option<PaneId> {
+    if selects_incoming {
+        if active_before_id == outgoing_pane_id {
+            return last_before_id.filter(|pane_id| *pane_id != outgoing_pane_id);
+        }
+        return Some(active_before_id);
+    }
+
+    match last_before_id {
+        Some(last_pane_id) if last_pane_id == outgoing_pane_id => {
+            Some(incoming_pane_id).filter(|pane_id| *pane_id != active_before_id)
+        }
+        other => other,
+    }
 }
 
 pub(super) struct SwapPaneEntry {

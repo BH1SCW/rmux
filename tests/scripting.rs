@@ -259,6 +259,44 @@ fn nested_commands_report_missing_session_without_invalid_target_wrapper(
 }
 
 #[test]
+fn run_shell_command_mode_ignores_trailing_positional_arguments() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("run-shell-c-ignore-positionals")?;
+    let _daemon = harness.start_hidden_daemon()?;
+
+    assert_success(&harness.run(&[
+        "run-shell",
+        "-C",
+        "set-buffer -b positional #{1}-#{2}",
+        "alpha",
+        "beta",
+    ])?);
+
+    let output = harness.run(&["show-buffer", "-b", "positional"])?;
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout(&output), "-");
+    assert!(stderr(&output).is_empty());
+    Ok(())
+}
+
+#[test]
+fn run_shell_empty_command_forms_are_noops() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("run-shell-empty-noops")?;
+    let _daemon = harness.start_hidden_daemon()?;
+
+    for args in [
+        vec!["run-shell"],
+        vec!["run-shell", "-b"],
+        vec!["run-shell", "-C"],
+    ] {
+        let output = harness.run(&args)?;
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        assert!(stdout(&output).is_empty(), "{args:?}");
+        assert!(stderr(&output).is_empty(), "{args:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn run_shell_commands_use_explicit_target_for_implicit_nested_target() -> Result<(), Box<dyn Error>>
 {
     let harness = CliHarness::new("run-shell-c-explicit-target")?;
@@ -1497,6 +1535,27 @@ fn source_file_set_hook_accepts_compact_flag_clusters() -> Result<(), Box<dyn Er
     wait_for_option_value(&harness, "@compact-hook", "yes")?;
     wait_for_option_value(&harness, "@compact-target-hook", "yes")?;
 
+    Ok(())
+}
+
+#[test]
+fn source_file_set_hook_run_immediately_uses_current_session_scope() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("set-hook-run-immediate-current-session")?;
+    let _daemon = harness.start_hidden_daemon()?;
+    let config = harness.tmpdir().join("run-hook.conf");
+    fs::write(&config, "set-hook -R client-attached\n")?;
+
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
+    assert_success(&harness.run(&[
+        "set-hook",
+        "-t",
+        "alpha",
+        "client-attached",
+        "set-buffer -b run-hook yes",
+    ])?);
+    assert_success(&harness.run(&["source-file", config.to_str().expect("utf-8 config")])?);
+
+    wait_for_buffer(&harness, "run-hook", "yes")?;
     Ok(())
 }
 

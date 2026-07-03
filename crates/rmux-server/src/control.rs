@@ -5,7 +5,7 @@ use crate::daemon::ShutdownHandle;
 #[cfg(any(unix, windows))]
 use crate::handler::RequestHandler;
 #[cfg(any(unix, windows))]
-use rmux_core::command_parser::ParsedCommands;
+use rmux_core::command_parser::{CommandArgument, ParsedCommand, ParsedCommands};
 #[cfg(any(unix, windows))]
 use rmux_ipc::LocalStream;
 use rmux_proto::SessionName;
@@ -370,15 +370,33 @@ pub(crate) async fn forward_control(
 fn validate_control_command_arguments(
     commands: ParsedCommands,
 ) -> Result<ParsedCommands, RmuxError> {
+    validate_control_commands(&commands)?;
+    Ok(commands)
+}
+
+#[cfg(any(unix, windows))]
+fn validate_control_commands(commands: &ParsedCommands) -> Result<(), RmuxError> {
     for command in commands.commands() {
-        let argument_count = command.arguments().len();
-        if argument_count > CONTROL_COMMAND_MAX_ARGUMENTS {
-            return Err(RmuxError::Server(format!(
-                "too many arguments: {argument_count} (maximum {CONTROL_COMMAND_MAX_ARGUMENTS})"
-            )));
+        validate_control_command(command)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+fn validate_control_command(command: &ParsedCommand) -> Result<(), RmuxError> {
+    let argument_count = command.arguments().len();
+    if argument_count > CONTROL_COMMAND_MAX_ARGUMENTS {
+        return Err(RmuxError::Server(format!(
+            "too many arguments: {argument_count} (maximum {CONTROL_COMMAND_MAX_ARGUMENTS})"
+        )));
+    }
+
+    for argument in command.arguments() {
+        if let CommandArgument::Commands(nested) = argument {
+            validate_control_commands(nested)?;
         }
     }
-    Ok(commands)
+    Ok(())
 }
 
 #[cfg(any(unix, windows))]

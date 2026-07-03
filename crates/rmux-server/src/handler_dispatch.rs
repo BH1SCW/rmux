@@ -193,9 +193,10 @@ impl RequestHandler {
             Request::KillWindow(request) => {
                 HandleOutcome::response(self.handle_kill_window(request).await)
             }
-            Request::SelectWindow(request) => {
-                HandleOutcome::response(self.handle_select_window(request).await)
-            }
+            Request::SelectWindow(request) => HandleOutcome::response(
+                self.handle_select_window(Some(requester_pid), request)
+                    .await,
+            ),
             Request::RenameWindow(request) => {
                 HandleOutcome::response(self.handle_rename_window(request).await)
             }

@@ -248,7 +248,7 @@ fn detached_move_pane_before_target_keeps_tmux_geometry_and_active_fallback() {
 }
 
 #[test]
-fn swap_panes_across_windows_clears_last_pane_references_to_swapped_out_panes() {
+fn swap_panes_across_windows_promotes_incoming_when_detached_swap_replaces_last_pane() {
     let mut session = Session::new(
         session_name("alpha"),
         TerminalSize {
@@ -297,14 +297,14 @@ fn swap_panes_across_windows_clears_last_pane_references_to_swapped_out_panes() 
             .window_at(0)
             .expect("window 0 exists")
             .last_pane_index(),
-        None
+        Some(1)
     );
     assert_eq!(
         session
             .window_at(1)
             .expect("window 1 exists")
             .last_pane_index(),
-        None
+        Some(1)
     );
     assert_eq!(
         session
@@ -325,6 +325,73 @@ fn swap_panes_across_windows_clears_last_pane_references_to_swapped_out_panes() 
             .map(|pane| pane.index())
             .collect::<Vec<_>>(),
         vec![0, 1]
+    );
+}
+
+#[test]
+fn swap_panes_across_windows_preserves_older_last_when_active_pane_leaves() {
+    let mut session = Session::new(
+        session_name("alpha"),
+        TerminalSize {
+            cols: 120,
+            rows: 40,
+        },
+    );
+    session
+        .split_active_pane()
+        .expect("window 0 split succeeds");
+    session
+        .insert_window_with_initial_pane(
+            1,
+            TerminalSize {
+                cols: 120,
+                rows: 40,
+            },
+        )
+        .expect("window 1 insert succeeds");
+    session
+        .split_pane_in_window(1, 0)
+        .expect("window 1 split succeeds");
+    session
+        .select_pane_in_window(0, 1)
+        .expect("window 0 pane 1 exists");
+    session
+        .select_pane_in_window(1, 1)
+        .expect("window 1 pane 1 exists");
+
+    session
+        .swap_panes(
+            SessionPaneTarget::new(0, 1),
+            SessionPaneTarget::new(1, 1),
+            PaneSwapOptions::new(true, false),
+        )
+        .expect("swap succeeds");
+
+    assert_eq!(
+        session
+            .window_at(0)
+            .expect("window 0 exists")
+            .last_pane_index(),
+        Some(0)
+    );
+    assert_eq!(
+        session
+            .window_at(1)
+            .expect("window 1 exists")
+            .last_pane_index(),
+        Some(0)
+    );
+    assert_eq!(
+        session
+            .last_pane_in_window(0)
+            .expect("window 0 last pane survives"),
+        0
+    );
+    assert_eq!(
+        session
+            .last_pane_in_window(1)
+            .expect("window 1 last pane survives"),
+        0
     );
 }
 

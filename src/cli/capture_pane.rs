@@ -33,6 +33,18 @@ pub(super) struct PendingCapturePaneRequest {
 pub(super) fn capture_pane_request(
     args: CapturePaneArgs,
 ) -> Result<PendingCapturePaneRequest, ExitFailure> {
+    for (flag, enabled) in [
+        ("-F", args.include_format),
+        ("-H", args.hyperlinks),
+        ("-L", args.line_numbers),
+    ] {
+        if enabled {
+            return Err(ExitFailure::new(
+                1,
+                format!("command capture-pane: unknown flag {flag}"),
+            ));
+        }
+    }
     let (start, start_is_absolute) = parse_capture_bound(args.start.as_deref(), "-S")?;
     let (end, end_is_absolute) = parse_capture_bound(args.end.as_deref(), "-E")?;
 

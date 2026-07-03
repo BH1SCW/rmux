@@ -41,10 +41,10 @@ pub(super) fn parse_capture_pane(
             "-a" => alternate = true,
             "-e" => escape_ansi = true,
             "-C" => escape_sequences = true,
-            "-F" => {}
-            "-H" => {}
+            "-F" => return Err(unsupported_flag("capture-pane", "-F")),
+            "-H" => return Err(unsupported_flag("capture-pane", "-H")),
             "-J" => join_wrapped = true,
-            "-L" => {}
+            "-L" => return Err(unsupported_flag("capture-pane", "-L")),
             "-M" => use_mode_screen = true,
             "-N" => do_not_trim_spaces = true,
             "-T" => preserve_trailing_spaces = true,

@@ -603,9 +603,12 @@ impl RequestHandler {
         #[cfg(windows)]
         self.wait_for_windows_deferred_all_pane_pids().await;
         let response = self
-            .handle_select_window(SelectWindowRequest {
-                target: WindowTarget::with_window(session_target.name().clone(), window_index),
-            })
+            .handle_select_window(
+                None,
+                SelectWindowRequest {
+                    target: WindowTarget::with_window(session_target.name().clone(), window_index),
+                },
+            )
             .await;
         response_to_result(response)
     }
@@ -661,7 +664,7 @@ impl RequestHandler {
         if active.control_backlog.load(Ordering::Acquire) >= ATTACH_CONTROL_BACKLOG_LIMIT {
             let _ = active.control_tx.send(AttachControl::Detach);
             active.closing.store(true, Ordering::SeqCst);
-            active_attach.by_pid.remove(&attach_pid);
+            active_attach.remove_attached_client(attach_pid);
             return Err(RmuxError::Server(
                 "web session attach is not draining updates".to_owned(),
             ));
@@ -680,7 +683,7 @@ impl RequestHandler {
                     .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
                         value.checked_sub(1)
                     });
-            active_attach.by_pid.remove(&attach_pid);
+            active_attach.remove_attached_client(attach_pid);
             return Err(RmuxError::Server(
                 "web session attach disappeared".to_owned(),
             ));

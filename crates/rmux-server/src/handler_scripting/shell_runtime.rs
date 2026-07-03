@@ -322,14 +322,17 @@ impl RequestHandler {
             .fold(context, |context, (name, value)| {
                 context.with_named_value(name, value)
             });
-        let context =
+        let context = if request.as_commands {
+            context
+        } else {
             request
                 .arguments
                 .iter()
                 .enumerate()
                 .fold(context, |context, (index, value)| {
                     context.with_named_value((index + 1).to_string(), value.clone())
-                });
+                })
+        };
         Ok(render_runtime_template(&request.command, &context, false))
     }
 

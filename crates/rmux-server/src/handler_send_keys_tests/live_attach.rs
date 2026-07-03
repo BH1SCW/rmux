@@ -1179,7 +1179,7 @@ async fn live_attach_focus_sequences_emit_client_and_pane_hooks_in_order() {
 }
 
 #[tokio::test]
-async fn live_attach_focus_in_marks_changed_client_active() {
+async fn live_attach_first_typist_after_second_attach_marks_changed_client_active() {
     let handler = RequestHandler::new();
     let alpha = session_name("live-attach-client-active");
     let first_pid = std::process::id();
@@ -1206,10 +1206,6 @@ async fn live_attach_focus_in_marks_changed_client_active() {
         .handle_attached_live_input_for_test(first_pid, b"a")
         .await
         .expect("first client input");
-    handler
-        .handle_attached_live_input_for_test(second_pid, b"\x1b[I")
-        .await
-        .expect("second client focus input");
 
     drain_lifecycle_hooks(&handler, &mut lifecycle).await;
     wait_for_buffer(&handler, "client-active", "active,").await;

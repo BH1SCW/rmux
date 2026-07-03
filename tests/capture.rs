@@ -70,6 +70,32 @@ fn capture_pane_non_numeric_bounds_are_rejected() -> Result<(), Box<dyn Error>> 
 }
 
 #[test]
+fn capture_pane_format_flags_are_rejected_until_supported() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("capture-pane-format-flags-rejected")?;
+    let _daemon = harness.start_hidden_daemon()?;
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
+
+    for flag in ["-F", "-H", "-L"] {
+        let direct = harness.run(&["capture-pane", "-p", flag, "-t", "alpha:0.0"])?;
+        assert_eq!(direct.status.code(), Some(1));
+        assert!(stdout(&direct).is_empty());
+        assert_eq!(
+            stderr(&direct),
+            format!("command capture-pane: unknown flag {flag}\n")
+        );
+    }
+
+    let queued = harness.run(&["run-shell", "-C", "capture-pane -p -L -t alpha:0.0"])?;
+    assert_eq!(queued.status.code(), Some(1));
+    assert!(
+        stderr(&queued).contains("command capture-pane: unknown flag -L"),
+        "queued capture-pane -L should fail loudly: {:?}",
+        stderr(&queued)
+    );
+    Ok(())
+}
+
+#[test]
 fn capture_pane_writes_buffer_without_printing() -> Result<(), Box<dyn Error>> {
     let harness = CliHarness::new("capture-buffer")?;
     let mut daemon = harness.start_hidden_daemon()?;
