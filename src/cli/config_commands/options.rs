@@ -197,6 +197,20 @@ fn resolve_set_option_scope(
     let supports_scope =
         |scope: &OptionScopeSelector| option_name_supports_scope(request.option, scope);
 
+    if matches!(request.command, SetOptionCommandKind::SetOption)
+        && !request.global
+        && !is_user
+        && (request.server || request.pane || request.window)
+    {
+        let scope = resolve_natural_known_set_option_scope(
+            request.option,
+            request.target,
+            request.command.command_name(),
+            resolver,
+        )?;
+        return Ok(scope.into());
+    }
+
     if request.global
         && !request.server
         && !request.window
@@ -348,6 +362,51 @@ fn resolve_set_option_scope(
     }
 
     Ok(scope.into())
+}
+
+fn resolve_natural_known_set_option_scope(
+    option: &str,
+    target: Option<&TargetSpec>,
+    command_name: &str,
+    resolver: &mut impl SetOptionTargetResolver,
+) -> Result<OptionScopeSelector, ExitFailure> {
+    let scope = rmux_core::default_global_scope_for_option_name(option)
+        .map_err(|error| ExitFailure::new(1, error.to_string()))?;
+    match scope {
+        OptionScopeSelector::ServerGlobal => Ok(OptionScopeSelector::ServerGlobal),
+        OptionScopeSelector::SessionGlobal => {
+            let session_name = match target {
+                Some(target) => {
+                    match resolver.resolve_target(target, ResolveTargetType::Session)? {
+                        Target::Session(session_name) => session_name,
+                        Target::Window(target) => target.session_name().clone(),
+                        Target::Pane(target) => target.session_name().clone(),
+                    }
+                }
+                None => resolver.current_session(command_name)?,
+            };
+            Ok(OptionScopeSelector::Session(session_name))
+        }
+        OptionScopeSelector::WindowGlobal => {
+            let window = match target {
+                Some(target) => match resolver.resolve_target(target, ResolveTargetType::Window)? {
+                    Target::Session(session_name) => WindowTarget::new(session_name),
+                    Target::Window(target) => target,
+                    Target::Pane(target) => WindowTarget::with_window(
+                        target.session_name().clone(),
+                        target.window_index(),
+                    ),
+                },
+                None => resolver.current_window(command_name)?,
+            };
+            Ok(OptionScopeSelector::Window(window))
+        }
+        OptionScopeSelector::Session(session_name) => {
+            Ok(OptionScopeSelector::Session(session_name))
+        }
+        OptionScopeSelector::Window(target) => Ok(OptionScopeSelector::Window(target)),
+        OptionScopeSelector::Pane(target) => Ok(OptionScopeSelector::Pane(target)),
+    }
 }
 
 fn option_name_supports_scope(option: &str, scope: &OptionScopeSelector) -> bool {

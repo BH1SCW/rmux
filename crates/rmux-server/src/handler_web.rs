@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rmux_os::identity::UserIdentity;
 use rmux_proto::{
     CreateWebShareRequest, ErrorResponse, KillPaneRequest, KillSessionRequest, KillWindowRequest,
-    NewWindowRequest, PaneInputRequest, PaneResizeRequest, PaneSelectRequest, PaneTarget,
-    PaneTargetRef, RenameWindowRequest, ResizePaneAdjustment, Response, RmuxError,
+    NewWindowRequest, OptionName, PaneInputRequest, PaneResizeRequest, PaneSelectRequest,
+    PaneTarget, PaneTargetRef, RenameWindowRequest, ResizePaneAdjustment, Response, RmuxError,
     SelectWindowRequest, SessionId, SessionName, SplitDirection, SplitWindowRequest,
     SplitWindowTarget, WebShareRequest, WebShareScope, WindowTarget,
 };
@@ -361,7 +361,11 @@ impl RequestHandler {
         let Some(pane) = panes.into_iter().find(|pane| pane.id() == pane_id) else {
             return Ok(None);
         };
-        let Some(geometry) = session_content_geometry(pane.geometry(), window.size()) else {
+        let status = state
+            .options
+            .resolve(Some(session.name()), OptionName::Status);
+        let Some(geometry) = session_content_geometry(pane.geometry(), window.size(), status)
+        else {
             return Ok(None);
         };
         let Some(scrollback) =
@@ -953,7 +957,11 @@ fn web_session_snapshot_from_state(
             }
             screen.mode
         });
-        let Some(geometry) = session_content_geometry(pane.geometry(), window.size()) else {
+        let status = state
+            .options
+            .resolve(Some(session.name()), OptionName::Status);
+        let Some(geometry) = session_content_geometry(pane.geometry(), window.size(), status)
+        else {
             continue;
         };
         let scrollback = match scrolls.get(&pane.id()).copied() {

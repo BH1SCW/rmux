@@ -118,12 +118,14 @@ fn set_option_accepts_window_scope_and_optional_value() {
 }
 
 #[test]
-fn set_option_combined_scope_flags_keep_last_scope() {
+fn set_option_combined_scope_flags_use_tmux_precedence() {
     for (flags, server, window, pane) in [
-        ("-sw", false, true, false),
+        ("-sw", true, false, false),
         ("-ws", true, false, false),
-        ("-sp", false, false, true),
+        ("-sp", true, false, false),
         ("-ps", true, false, false),
+        ("-pw", false, false, true),
+        ("-wp", false, false, true),
     ] {
         let cli = parse_args(&["set-option", flags, "status", "off"]).unwrap();
 

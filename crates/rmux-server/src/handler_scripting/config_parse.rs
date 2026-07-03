@@ -115,12 +115,6 @@ pub(super) fn parse_set_option_invocation(
         }
     }
 
-    if flags.scope_count() > 1 {
-        return Err(RmuxError::Server(
-            "set-option accepts at most one of -s, -w, or -p".to_owned(),
-        ));
-    }
-
     let option = args.required("set-option option")?;
     let value = args.optional();
     args.no_extra("set-option")?;
@@ -225,13 +219,6 @@ impl SetOptionFlags {
         }
     }
 
-    fn scope_count(&self) -> usize {
-        [self.server, self.window, self.pane]
-            .into_iter()
-            .filter(|flag| *flag)
-            .count()
-    }
-
     fn apply_cluster(&mut self, command_name: &str, token: &str) -> Result<(), RmuxError> {
         for flag in token[1..].chars() {
             match flag {
@@ -257,19 +244,13 @@ impl SetOptionFlags {
 
     fn select_server(&mut self) {
         self.server = true;
-        self.window = false;
-        self.pane = false;
     }
 
     fn select_window(&mut self) {
-        self.server = false;
         self.window = true;
-        self.pane = false;
     }
 
     fn select_pane(&mut self) {
-        self.server = false;
-        self.window = false;
         self.pane = true;
     }
 }
@@ -575,6 +556,11 @@ fn resolve_set_option_scope(
         .is_some_and(|base| base.starts_with('@'));
     let supports_scope = |scope: &OptionScopeSelector| option_name_supports_scope(option, scope);
 
+    if !global && !is_user && (server || pane || window) {
+        let scope = natural_known_set_option_scope(option, target)?;
+        return Ok(scope.into());
+    }
+
     if server {
         let scope = OptionScopeSelector::ServerGlobal;
         if is_user || supports_scope(&scope) {
@@ -681,6 +667,46 @@ fn resolve_set_option_scope(
     Ok(scope.into())
 }
 
+fn natural_known_set_option_scope(
+    option: &str,
+    target: Option<Target>,
+) -> Result<OptionScopeSelector, RmuxError> {
+    match rmux_core::default_global_scope_for_option_name(option)? {
+        OptionScopeSelector::ServerGlobal => Ok(OptionScopeSelector::ServerGlobal),
+        OptionScopeSelector::SessionGlobal => {
+            let Some(target) = target else {
+                return Err(RmuxError::Server(
+                    "set-option requires a target or one of -g, -s, -w, or -p".to_owned(),
+                ));
+            };
+            Ok(OptionScopeSelector::Session(match target {
+                Target::Session(session_name) => session_name,
+                Target::Window(target) => target.session_name().clone(),
+                Target::Pane(target) => target.session_name().clone(),
+            }))
+        }
+        OptionScopeSelector::WindowGlobal => {
+            let Some(target) = target else {
+                return Err(RmuxError::Server(
+                    "set-window-option requires a window target or -g".to_owned(),
+                ));
+            };
+            Ok(OptionScopeSelector::Window(match target {
+                Target::Session(session_name) => WindowTarget::new(session_name),
+                Target::Window(target) => target,
+                Target::Pane(target) => {
+                    WindowTarget::with_window(target.session_name().clone(), target.window_index())
+                }
+            }))
+        }
+        OptionScopeSelector::Session(session_name) => {
+            Ok(OptionScopeSelector::Session(session_name))
+        }
+        OptionScopeSelector::Window(target) => Ok(OptionScopeSelector::Window(target)),
+        OptionScopeSelector::Pane(target) => Ok(OptionScopeSelector::Pane(target)),
+    }
+}
+
 fn option_name_supports_scope(option: &str, scope: &OptionScopeSelector) -> bool {
     rmux_core::resolve_option_name(option)
         .map(|query| query.supports_scope(scope))
@@ -752,6 +778,21 @@ fn resolve_show_options_scope(
         )));
     }
 
+    if !global {
+        if let Some(name) = name {
+            if let Some(scope) = natural_known_show_options_scope(
+                name,
+                pane,
+                target.clone(),
+                sessions,
+                find_context,
+                command,
+            )? {
+                return Ok(scope);
+            }
+        }
+    }
+
     if server {
         return Ok(OptionScopeSelector::ServerGlobal);
     }
@@ -808,6 +849,69 @@ fn resolve_show_options_global_scope(
         }
         Err(error) => Err(error),
     }
+}
+
+fn natural_known_show_options_scope(
+    option: &str,
+    pane: bool,
+    target: Option<Target>,
+    sessions: &SessionStore,
+    find_context: &TargetFindContext,
+    command: &str,
+) -> Result<Option<OptionScopeSelector>, RmuxError> {
+    let Ok(query) = rmux_core::resolve_option_name(option) else {
+        return Ok(None);
+    };
+    if query.is_user() {
+        return Ok(None);
+    }
+
+    let server_scope = OptionScopeSelector::ServerGlobal;
+    if query.supports_scope(&server_scope) {
+        return Ok(Some(server_scope));
+    }
+
+    let session_scope = OptionScopeSelector::SessionGlobal;
+    if query.supports_scope(&session_scope) {
+        let session_name = match target {
+            Some(Target::Session(session_name)) => session_name,
+            Some(Target::Window(target)) => target.session_name().clone(),
+            Some(Target::Pane(target)) => target.session_name().clone(),
+            None => implicit_session_name(sessions, find_context, command)?,
+        };
+        return Ok(Some(OptionScopeSelector::Session(session_name)));
+    }
+
+    if pane {
+        let pane_target = match target.clone() {
+            Some(Target::Pane(target)) => target,
+            Some(_) => {
+                return Err(RmuxError::Server(format!(
+                    "{command} -p requires a pane target"
+                )));
+            }
+            None => implicit_pane_target(sessions, find_context, command)?,
+        };
+        let pane_scope = OptionScopeSelector::Pane(pane_target);
+        if query.supports_scope(&pane_scope) {
+            return Ok(Some(pane_scope));
+        }
+    }
+
+    let window_target = match target {
+        Some(Target::Session(session_name)) => WindowTarget::new(session_name),
+        Some(Target::Window(target)) => target,
+        Some(Target::Pane(target)) => {
+            WindowTarget::with_window(target.session_name().clone(), target.window_index())
+        }
+        None => implicit_window_target(sessions, find_context, command)?,
+    };
+    let window_scope = OptionScopeSelector::Window(window_target);
+    if query.supports_scope(&window_scope) {
+        return Ok(Some(window_scope));
+    }
+
+    Ok(None)
 }
 
 fn show_options_quiet_suppresses(error: &RmuxError) -> bool {

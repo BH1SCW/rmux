@@ -448,14 +448,14 @@ fn parse_set_option_args(
     mut arguments: Vec<String>,
 ) -> Result<SetOptionArgs, clap::Error> {
     let trailing_literal_separator = normalize_set_option_separator(command_name, &mut arguments)?;
-    let last_scope = last_set_option_scope(command_name, &arguments);
+    let explicit_scope = set_option_scope(command_name, &arguments);
     let kind = match command_name {
         "set-option" => SetOptionCommandKind::SetOption,
         "set-window-option" => SetOptionCommandKind::SetWindowOption,
         _ => unreachable!("unexpected set-option command name"),
     };
     let mut args = parse_command_args::<SetOptionArgs>(command_name, arguments)?;
-    apply_last_set_option_scope(&mut args, last_scope);
+    apply_set_option_scope(&mut args, explicit_scope);
     if trailing_literal_separator {
         if args.value.is_some() {
             return Err(set_option_too_many_arguments(command_name));
@@ -472,7 +472,28 @@ enum SetOptionScopeFlag {
     Pane,
 }
 
-fn last_set_option_scope(
+#[derive(Debug, Default, Clone, Copy)]
+struct SetOptionScopeFlags {
+    server: bool,
+    window: bool,
+    pane: bool,
+}
+
+impl SetOptionScopeFlags {
+    const fn selected(self) -> Option<SetOptionScopeFlag> {
+        if self.server {
+            Some(SetOptionScopeFlag::Server)
+        } else if self.pane {
+            Some(SetOptionScopeFlag::Pane)
+        } else if self.window {
+            Some(SetOptionScopeFlag::Window)
+        } else {
+            None
+        }
+    }
+}
+
+fn set_option_scope(
     command_name: &'static str,
     arguments: &[String],
 ) -> Option<SetOptionScopeFlag> {
@@ -480,7 +501,7 @@ fn last_set_option_scope(
         return None;
     }
 
-    let mut last_scope = None;
+    let mut scopes = SetOptionScopeFlags::default();
     let mut index = 0;
     while let Some(argument) = arguments.get(index) {
         if argument == "--" {
@@ -489,13 +510,17 @@ fn last_set_option_scope(
         if !argument.starts_with('-') || argument == "-" {
             break;
         }
+        if argument.starts_with("-t") && argument.len() > 2 {
+            index += 1;
+            continue;
+        }
 
         let mut chars = argument[1..].chars().peekable();
         while let Some(flag) = chars.next() {
             match flag {
-                's' => last_scope = Some(SetOptionScopeFlag::Server),
-                'w' | 'U' => last_scope = Some(SetOptionScopeFlag::Window),
-                'p' => last_scope = Some(SetOptionScopeFlag::Pane),
+                's' => scopes.server = true,
+                'w' | 'U' => scopes.window = true,
+                'p' => scopes.pane = true,
                 't' if chars.peek().is_none() => {
                     index += 1;
                     break;
@@ -506,10 +531,10 @@ fn last_set_option_scope(
         index += 1;
     }
 
-    last_scope
+    scopes.selected()
 }
 
-fn apply_last_set_option_scope(args: &mut SetOptionArgs, scope: Option<SetOptionScopeFlag>) {
+fn apply_set_option_scope(args: &mut SetOptionArgs, scope: Option<SetOptionScopeFlag>) {
     let Some(scope) = scope else {
         return;
     };

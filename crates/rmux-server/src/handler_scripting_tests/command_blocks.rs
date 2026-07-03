@@ -122,6 +122,89 @@ async fn parsed_list_windows_applies_filter_sort_order_and_reverse() {
 }
 
 #[tokio::test]
+async fn parsed_set_option_scope_flags_use_tmux_precedence_and_natural_tables() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("alpha");
+    assert!(matches!(
+        handler
+            .handle(Request::NewSession(NewSessionRequest {
+                session_name: alpha,
+                detached: true,
+                size: Some(TerminalSize { cols: 80, rows: 24 }),
+                environment: None,
+            }))
+            .await,
+        Response::NewSession(_)
+    ));
+
+    let parsed = CommandParser::new()
+        .parse("set-option -s -p @scope server")
+        .expect("set-option user scope flags parse");
+    handler
+        .execute_parsed_commands_for_test(std::process::id(), parsed)
+        .await
+        .expect("set-option user scope executes");
+    let shown = CommandParser::new()
+        .parse("show-options -gsv @scope")
+        .expect("show-options server user parses");
+    let output = handler
+        .execute_parsed_commands_for_test(std::process::id(), shown)
+        .await
+        .expect("show-options server user executes");
+    assert_eq!(output.stdout(), b"server\n");
+
+    let parsed = CommandParser::new()
+        .parse("set-option -w -t alpha status off")
+        .expect("set-option known option parses");
+    {
+        let state = handler.state.lock().await;
+        let request = crate::handler::scripting_support::parse_request_from_parts(
+            "set-option".to_owned(),
+            vec![
+                "-w".to_owned(),
+                "-t".to_owned(),
+                "alpha:0".to_owned(),
+                "status".to_owned(),
+                "off".to_owned(),
+            ],
+            None,
+            &state.sessions,
+            &state.options,
+            &TargetFindContext::new(None),
+        )
+        .expect("resolved set-option parses");
+        let Request::SetOptionByName(request) = request else {
+            panic!("expected SetOptionByName request");
+        };
+        assert_eq!(
+            request.scope,
+            OptionScopeSelector::Session(session_name("alpha"))
+        );
+    }
+    handler
+        .execute_parsed_commands_for_test(std::process::id(), parsed)
+        .await
+        .expect("set-option known option executes");
+    {
+        let state = handler.state.lock().await;
+        assert_eq!(
+            state
+                .options
+                .resolve(Some(&session_name("alpha")), OptionName::Status),
+            Some("off")
+        );
+    }
+    let shown = CommandParser::new()
+        .parse("show-options -v -t alpha status")
+        .expect("show-options session status parses");
+    let output = handler
+        .execute_parsed_commands_for_test(std::process::id(), shown)
+        .await
+        .expect("show-options session status executes");
+    assert_eq!(output.stdout(), b"off\n");
+}
+
+#[tokio::test]
 async fn parsed_queue_bind_key_accepts_command_blocks() {
     let handler = RequestHandler::new();
     let bind = CommandParser::new()

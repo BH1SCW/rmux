@@ -84,6 +84,8 @@ fn default_store_keeps_prefix_meta_layout_bindings() {
         ("M-3", "select-layout main-horizontal"),
         ("M-4", "select-layout main-vertical"),
         ("M-5", "select-layout tiled"),
+        ("M-6", "select-layout main-horizontal-mirrored"),
+        ("M-7", "select-layout main-vertical-mirrored"),
     ] {
         let binding = store
             .get_binding("prefix", key_string_lookup_string(key).expect("key parses"))
@@ -120,6 +122,7 @@ fn default_store_matches_tmux37_lot6_root_and_copy_bindings() {
             r##"if-shell -F -t = "#{pane_in_mode}" { send-keys -X scroll-to-mouse } { copy-mode -S }"##,
         ),
         ("root", "MouseDown1Control8", "resize-pane -Z"),
+        ("root", "MouseDown1Border", "select-pane -M"),
         (
             "root",
             "MouseDown1Control9",
@@ -127,6 +130,8 @@ fn default_store_matches_tmux37_lot6_root_and_copy_bindings() {
         ),
         ("copy-mode", "C-l", "send-keys -X recentre-top-bottom"),
         ("copy-mode", "M-l", "send-keys -X cursor-centre-horizontal"),
+        ("copy-mode", "C-[", "send-keys -X cancel"),
+        ("copy-mode-vi", "C-[", "send-keys -X clear-selection"),
     ] {
         let binding = store
             .list_bindings(Some(table), KeyBindingSortOrder::Key, false)
@@ -134,6 +139,38 @@ fn default_store_matches_tmux37_lot6_root_and_copy_bindings() {
             .find(|binding| binding.key_string() == key)
             .unwrap_or_else(|| panic!("missing default {table} binding for {key}"));
         assert_eq!(binding.command_string(), expected, "{table} {key}");
+    }
+}
+
+#[test]
+fn default_store_matches_tmux37_status_and_pane_menu_rows() {
+    let store = KeyBindingStore::default();
+    let root_bindings = store.list_bindings(Some("root"), KeyBindingSortOrder::Key, false);
+    for key in ["MouseDown3StatusLeft", "M-MouseDown3StatusLeft"] {
+        let binding = root_bindings
+            .iter()
+            .find(|binding| binding.key_string() == key)
+            .unwrap_or_else(|| panic!("missing default root binding for {key}"));
+        assert!(
+            binding.command_string().contains("Rename r"),
+            "{key} should use tmux 3.7b rename shortcut"
+        );
+        assert!(
+            binding.command_string().contains("Detach d"),
+            "{key} should include tmux 3.7b detach entry"
+        );
+    }
+
+    for (table, key) in [("prefix", ">"), ("root", "MouseDown3Pane")] {
+        let binding = store
+            .list_bindings(Some(table), KeyBindingSortOrder::Key, false)
+            .into_iter()
+            .find(|binding| binding.key_string() == key)
+            .unwrap_or_else(|| panic!("missing default {table} binding for {key}"));
+        assert!(
+            binding.command_string().contains("Paste"),
+            "{table} {key} should include the tmux 3.7b paste menu entry"
+        );
     }
 }
 

@@ -1,6 +1,8 @@
 use rmux_core::{OptionStore, Session};
 use rmux_proto::{OptionName, TerminalSize};
 
+use crate::status_lines::status_line_count;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::renderer) struct StatusGeometry {
     pub(in crate::renderer) terminal_size: TerminalSize,
@@ -64,12 +66,4 @@ impl StatusGeometry {
         }
         Some(status_y.saturating_add(line))
     }
-}
-
-fn status_line_count(status: Option<&str>, rows: u16) -> u16 {
-    let requested = match status {
-        Some("on") | None => 1,
-        Some(value) => value.parse::<u16>().unwrap_or(1),
-    };
-    requested.clamp(1, rows)
 }

@@ -398,8 +398,10 @@ fn list_keys_uses_default_table_without_server() -> Result<(), Box<dyn Error>> {
     assert!(stdout(&output).contains("bind-key    -T prefix Space   next-layout"));
     assert!(stdout(&output).contains("bind-key    -T prefix q       display-panes"));
     assert!(stdout(&output).contains("bind-key    -T prefix M-5     select-layout tiled"));
-    assert!(!stdout(&output).contains("bind-key    -T prefix M-6"));
-    assert!(!stdout(&output).contains("bind-key    -T prefix M-7"));
+    assert!(stdout(&output)
+        .contains("bind-key    -T prefix M-6     select-layout main-horizontal-mirrored"));
+    assert!(stdout(&output)
+        .contains("bind-key    -T prefix M-7     select-layout main-vertical-mirrored"));
     assert!(stderr(&output).is_empty());
     assert!(!harness.socket_path().exists());
     Ok(())
@@ -516,8 +518,17 @@ fn bind_key_canonicalizes_ctrl_bracket_as_escape() -> Result<(), Box<dyn Error>>
     assert_success(&harness.run(&["bind-key", "C-[", "display-message", "escape"])?);
     let output = harness.run(&["list-keys"])?;
     assert_eq!(output.status.code(), Some(0));
-    assert!(stdout(&output).contains("Escape"));
-    assert!(!stdout(&output).contains("C-["));
+    let rendered = stdout(&output);
+    assert!(rendered.lines().any(|line| {
+        line.contains("-T prefix")
+            && line.contains("Escape")
+            && line.ends_with("display-message escape")
+    }));
+    assert!(!rendered.lines().any(|line| {
+        line.contains("-T prefix")
+            && line.contains("C-[")
+            && line.ends_with("display-message escape")
+    }));
     assert!(stderr(&output).is_empty());
 
     terminate_child(daemon.child_mut())?;
@@ -2254,43 +2265,60 @@ fn set_option_append_without_server_matches_tmux_connect_surface() -> Result<(),
 }
 
 #[test]
-fn set_option_combined_scope_flags_use_last_scope_like_tmux() -> Result<(), Box<dyn Error>> {
-    let harness = CliHarness::new("set-option-combined-scope-last-wins")?;
+fn set_option_combined_scope_flags_use_tmux_precedence() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("set-option-combined-scope-precedence")?;
     let _daemon = harness.start_hidden_daemon()?;
 
     assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
 
-    let window_wins = harness.run(&["set-option", "-sw", "-t", "alpha", "status", "off"])?;
-    assert_success(&window_wins);
-    let window_status = harness.run(&["show-options", "-wv", "-t", "alpha", "status"])?;
-    assert_eq!(stdout(&window_status), "off\n");
+    let server_beats_window =
+        harness.run(&["set-option", "-sw", "-t", "alpha", "status", "off"])?;
+    assert_success(&server_beats_window);
+    let session_status = harness.run(&["show-options", "-v", "-t", "alpha", "status"])?;
+    assert_eq!(stdout(&session_status), "off\n");
 
-    let server_wins = harness.run(&["set-option", "-ws", "message-limit", "44"])?;
-    assert_success(&server_wins);
+    let server_beats_window = harness.run(&["set-option", "-ws", "message-limit", "44"])?;
+    assert_success(&server_beats_window);
     let server_limit = harness.run(&["show-options", "-sv", "message-limit"])?;
     assert_eq!(stdout(&server_limit), "44\n");
+
+    let pane_beats_window =
+        harness.run(&["set-option", "-pw", "-t", "alpha:0.0", "@pane", "yes"])?;
+    assert_success(&pane_beats_window);
+    let pane_value = harness.run(&["show-options", "-pv", "-t", "alpha:0.0", "@pane"])?;
+    assert_eq!(stdout(&pane_value), "yes\n");
 
     Ok(())
 }
 
 #[test]
-fn set_option_explicit_window_and_pane_scopes_accept_known_options() -> Result<(), Box<dyn Error>> {
-    let harness = CliHarness::new("set-option-explicit-scope-known-options")?;
+fn set_option_explicit_scopes_coerce_known_options_to_natural_table() -> Result<(), Box<dyn Error>>
+{
+    let harness = CliHarness::new("set-option-explicit-scope-known-natural")?;
     let _daemon = harness.start_hidden_daemon()?;
 
     assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
 
     let window_status = harness.run(&["set-option", "-w", "-t", "alpha", "status", "off"])?;
     assert_success(&window_status);
-    let shown_window_status = harness.run(&["show-options", "-wv", "-t", "alpha", "status"])?;
-    assert_eq!(stdout(&shown_window_status), "off\n");
+    let shown_session_status = harness.run(&["show-options", "-v", "-t", "alpha", "status"])?;
+    assert_eq!(stdout(&shown_session_status), "off\n");
 
     let pane_limit =
         harness.run(&["set-option", "-p", "-t", "alpha:0.0", "message-limit", "77"])?;
     assert_success(&pane_limit);
-    let shown_pane_limit =
-        harness.run(&["show-options", "-pv", "-t", "alpha:0.0", "message-limit"])?;
-    assert_eq!(stdout(&shown_pane_limit), "77\n");
+    let shown_server_limit = harness.run(&["show-options", "-sv", "message-limit"])?;
+    assert_eq!(stdout(&shown_server_limit), "77\n");
+
+    let server_status = harness.run(&["set-option", "-s", "-t", "alpha", "status", "on"])?;
+    assert_success(&server_status);
+    let shown_session_status = harness.run(&["show-options", "-v", "-t", "alpha", "status"])?;
+    assert_eq!(stdout(&shown_session_status), "on\n");
+
+    let compact_target = harness.run(&["set-option", "-talpha", "status", "off"])?;
+    assert_success(&compact_target);
+    let shown_compact_status = harness.run(&["show-options", "-v", "-t", "alpha", "status"])?;
+    assert_eq!(stdout(&shown_compact_status), "off\n");
 
     Ok(())
 }
@@ -2631,15 +2659,6 @@ fn send_keys_without_keys_succeeds() -> Result<(), Box<dyn Error>> {
     assert_success(&output);
 
     terminate_child(daemon.child_mut())?;
-    Ok(())
-}
-
-#[test]
-fn set_option_scope_conflict_exits_one() -> Result<(), Box<dyn Error>> {
-    let harness = CliHarness::new("set-option-scope-conflict")?;
-    let output = harness.run(&["set-option", "-s", "-w", "status", "off"])?;
-
-    assert_clap_failure(&output);
     Ok(())
 }
 

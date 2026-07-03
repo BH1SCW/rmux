@@ -9,15 +9,15 @@ pub(crate) struct DefaultListKeysDisplay<'a> {
     pub(crate) command_string: &'a str,
 }
 
-pub(crate) fn list_keys_display(
+pub(crate) fn list_keys_displays(
     table_name: &str,
     key: KeyCode,
-) -> Option<DefaultListKeysDisplay<'static>> {
+) -> Vec<DefaultListKeysDisplay<'static>> {
     DEFAULT_LIST_KEYS_TMUX_3_4
         .lines()
         .enumerate()
         .filter_map(|(index, line)| parse_default_list_keys_line(index, line))
-        .find(|row| {
+        .filter(|row| {
             row.table_name == table_name
                 && default_display_key_matches(row.key_string, key_code_lookup_bits(key))
         })
@@ -26,6 +26,7 @@ pub(crate) fn list_keys_display(
             key_string: row.key_string,
             command_string: row.command_string,
         })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +141,8 @@ pub(crate) const DEFAULT_BINDING_STRINGS: &[&str] = &[
     "bind -N 'Set the main-horizontal layout' M-3 { select-layout main-horizontal }",
     "bind -N 'Set the main-vertical layout' M-4 { select-layout main-vertical }",
     "bind -N 'Select the tiled layout' M-5 { select-layout tiled }",
+    "bind -N 'Set the main-horizontal-mirrored layout' M-6 { select-layout main-horizontal-mirrored }",
+    "bind -N 'Set the main-vertical-mirrored layout' M-7 { select-layout main-vertical-mirrored }",
     "bind -N 'Select the next window with an alert' M-n { next-window -a }",
     "bind -N 'Rotate through the panes in reverse' M-o { rotate-window -D }",
     "bind -N 'Select the previous window with an alert' M-p { previous-window -a }",
@@ -176,7 +179,7 @@ pub(crate) const DEFAULT_BINDING_STRINGS: &[&str] = &[
         " '#{?#{m/r:(copy|view)-mode,#{pane_mode}},Go To Top,}' '<' {send -X history-top}",
         " '#{?#{m/r:(copy|view)-mode,#{pane_mode}},Go To Bottom,}' '>' {send -X history-bottom}",
         " ''",
-        " '#{?#{&&:#{buffer_size},#{==:#{pane_in_mode},0}},Paste #[underscore]#{=/9/...:buffer_sample},}' 'p' {paste-buffer}",
+        " '#{?#{&&:#{buffer_size},#{!:#{pane_in_mode}}},Paste #[underscore]#{=/9/...:buffer_sample},}' 'p' {paste-buffer}",
         " ''",
         " '#{?mouse_word,Search For #[underscore]#{=/9/...:mouse_word},}' 'C-r' {if -F '#{?#{m/r:(copy|view)-mode,#{pane_mode}},0,1}' 'copy-mode -t='; send -Xt= search-backward -- \"#{q:mouse_word}\"}",
         " '#{?mouse_word,Type #[underscore]#{=/9/...:mouse_word},}' 'C-y' {copy-mode -q; send-keys -l -- \"#{q:mouse_word}\"}",
@@ -205,6 +208,7 @@ pub(crate) const DEFAULT_BINDING_STRINGS: &[&str] = &[
     "bind -n MouseDown2Pane { select-pane -t=; if -F '#{||:#{pane_in_mode},#{mouse_any_flag}}' { send -M } { paste -p } }",
     "bind -n DoubleClick1Pane { select-pane -t=; if -F '#{||:#{pane_in_mode},#{mouse_any_flag}}' { send -M } { copy-mode -Ht=; send -Xt= select-word; run -d0.3; send -Xt= copy-pipe-and-cancel } }",
     "bind -n TripleClick1Pane { select-pane -t=; if -F '#{||:#{pane_in_mode},#{mouse_any_flag}}' { send -M } { copy-mode -Ht=; send -Xt= select-line; run -d0.3; send -Xt= copy-pipe-and-cancel } }",
+    "bind -n MouseDown1Border { select-pane -M }",
     "bind -n MouseDrag1Border { resize-pane -M }",
     "bind -n MouseDown1Status { switch-client -t= }",
     "bind -n MouseDown1ScrollbarUp { if -F -t= '#{pane_in_mode}' { send -X page-up } { copy-mode -u } }",
@@ -222,7 +226,8 @@ pub(crate) const DEFAULT_BINDING_STRINGS: &[&str] = &[
         " 'Previous' 'p' {switch-client -p}",
         " ''",
         " 'Renumber' 'N' {move-window -r}",
-        " 'Rename' 'n' {command-prompt -I \"#S\" {rename-session -- '%%'}}",
+        " 'Rename' 'r' {command-prompt -I \"#S\" {rename-session -- '%%'}}",
+        " 'Detach' 'd' {detach-client}",
         " ''",
         " 'New Session' 's' {new-session}",
         " 'New Window' 'w' {new-window}",
@@ -234,7 +239,8 @@ pub(crate) const DEFAULT_BINDING_STRINGS: &[&str] = &[
         " 'Previous' 'p' {switch-client -p}",
         " ''",
         " 'Renumber' 'N' {move-window -r}",
-        " 'Rename' 'n' {command-prompt -I \"#S\" {rename-session -- '%%'}}",
+        " 'Rename' 'r' {command-prompt -I \"#S\" {rename-session -- '%%'}}",
+        " 'Detach' 'd' {detach-client}",
         " ''",
         " 'New Session' 's' {new-session}",
         " 'New Window' 'w' {new-window}",
@@ -275,7 +281,7 @@ pub(crate) const DEFAULT_BINDING_STRINGS: &[&str] = &[
         " '#{?#{m/r:(copy|view)-mode,#{pane_mode}},Go To Top,}' '<' {send -X history-top}",
         " '#{?#{m/r:(copy|view)-mode,#{pane_mode}},Go To Bottom,}' '>' {send -X history-bottom}",
         " ''",
-        " '#{?#{&&:#{buffer_size},#{==:#{pane_in_mode},0}},Paste #[underscore]#{=/9/...:buffer_sample},}' 'p' {paste-buffer}",
+        " '#{?#{&&:#{buffer_size},#{!:#{pane_in_mode}}},Paste #[underscore]#{=/9/...:buffer_sample},}' 'p' {paste-buffer}",
         " ''",
         " '#{?mouse_word,Search For #[underscore]#{=/9/...:mouse_word},}' 'C-r' {if -F '#{?#{m/r:(copy|view)-mode,#{pane_mode}},0,1}' 'copy-mode -t='; send -Xt= search-backward -- \"#{q:mouse_word}\"}",
         " '#{?mouse_word,Type #[underscore]#{=/9/...:mouse_word},}' 'C-y' {copy-mode -q; send-keys -l -- \"#{q:mouse_word}\"}",
@@ -303,7 +309,7 @@ pub(crate) const DEFAULT_BINDING_STRINGS: &[&str] = &[
         " '#{?#{m/r:(copy|view)-mode,#{pane_mode}},Go To Top,}' '<' {send -X history-top}",
         " '#{?#{m/r:(copy|view)-mode,#{pane_mode}},Go To Bottom,}' '>' {send -X history-bottom}",
         " ''",
-        " '#{?#{&&:#{buffer_size},#{==:#{pane_in_mode},0}},Paste #[underscore]#{=/9/...:buffer_sample},}' 'p' {paste-buffer}",
+        " '#{?#{&&:#{buffer_size},#{!:#{pane_in_mode}}},Paste #[underscore]#{=/9/...:buffer_sample},}' 'p' {paste-buffer}",
         " ''",
         " '#{?mouse_word,Search For #[underscore]#{=/9/...:mouse_word},}' 'C-r' {if -F '#{?#{m/r:(copy|view)-mode,#{pane_mode}},0,1}' 'copy-mode -t='; send -Xt= search-backward -- \"#{q:mouse_word}\"}",
         " '#{?mouse_word,Type #[underscore]#{=/9/...:mouse_word},}' 'C-y' {copy-mode -q; send-keys -l -- \"#{q:mouse_word}\"}",
@@ -342,6 +348,7 @@ pub(crate) const DEFAULT_BINDING_STRINGS: &[&str] = &[
     "bind -Tcopy-mode C-v { send -X page-down }",
     "bind -Tcopy-mode C-w { send -X copy-pipe-and-cancel }",
     "bind -Tcopy-mode Escape { send -X cancel }",
+    "bind -Tcopy-mode C-[ { send -X cancel }",
     "bind -Tcopy-mode Space { send -X page-down }",
     "bind -Tcopy-mode , { send -X jump-reverse }",
     "bind -Tcopy-mode \\; { send -X jump-again }",
@@ -414,6 +421,7 @@ pub(crate) const DEFAULT_BINDING_STRINGS: &[&str] = &[
     "bind -Tcopy-mode-vi C-v { send -X rectangle-toggle }",
     "bind -Tcopy-mode-vi C-y { send -X scroll-up }",
     "bind -Tcopy-mode-vi Escape { send -X clear-selection }",
+    "bind -Tcopy-mode-vi C-[ { send -X clear-selection }",
     "bind -Tcopy-mode-vi Space { send -X begin-selection }",
     "bind -Tcopy-mode-vi '$' { send -X end-of-line }",
     "bind -Tcopy-mode-vi , { send -X jump-reverse }",
