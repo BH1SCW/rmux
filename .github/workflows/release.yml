@@ -226,13 +226,28 @@ jobs:
           $env:CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG = "0"
           $env:CARGO_PROFILE_TEST_DEBUG = "0"
           $env:RUSTFLAGS = "-Clink-arg=/DEBUG:NONE"
+          ./scripts/assert-cargo-filter-nonempty.ps1 1 -- test -p rmux-client --locked output_writer_failure_wakes
           cargo test -p rmux-client --locked output_writer_failure_wakes -- --test-threads=1
+          ./scripts/assert-cargo-filter-nonempty.ps1 1 -- test -p rmux-client --locked blocked_console_output_does_not_block_input_forwarding
           cargo test -p rmux-client --locked blocked_console_output_does_not_block_input_forwarding -- --test-threads=1
           ./scripts/windows_ctrl_matrix.ps1 -StaticMatrixSpec
+          ./scripts/windows_ctrl_matrix.ps1 -PortableSmokeOnly -OutDir target/windows-ctrl-matrix
+          ./scripts/assert-cargo-filter-nonempty.ps1 1 -- test -p rmux --locked --test windows_ctrl_matrix_spec
           cargo test -p rmux --locked --test windows_ctrl_matrix_spec -- --test-threads=1
+          ./scripts/assert-cargo-filter-nonempty.ps1 1 -- test -p rmux --locked --test windows_attach_exit
           cargo test -p rmux --locked --test windows_attach_exit -- --test-threads=1
+          ./scripts/assert-cargo-filter-nonempty.ps1 1 -- test -p rmux --locked --test automation_cli_windows
           cargo test -p rmux --locked --test automation_cli_windows -- --test-threads=1
+          ./scripts/assert-cargo-filter-nonempty.ps1 1 -- test -p rmux --locked --test internal_daemon_windows
           cargo test -p rmux --locked --test internal_daemon_windows -- --nocapture --test-threads=1
+
+      - name: Upload Windows Ctrl matrix smoke artifacts
+        if: runner.os == 'Windows' && always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rmux-${{ env.RELEASE_REF }}-${{ matrix.target }}-windows-ctrl-matrix
+          path: target/windows-ctrl-matrix
+          if-no-files-found: ignore
 
       - name: Create Unix archive
         if: matrix.archive == 'tar.gz'
@@ -291,6 +306,7 @@ jobs:
             -RunDaemonSmoke `
             -RunSdkSmoke `
             -RunMouseBorderSmoke `
+            -RunCtrlMatrixSmoke `
             -RequireReleaseArtifact
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

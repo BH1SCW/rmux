@@ -61,6 +61,13 @@ impl ShellSpec {
             #[cfg(windows)]
             ShellKind::Nu => ShellCommandPlan::new(&self.program).arg("-c").arg(command),
             #[cfg(windows)]
+            ShellKind::Batch => ShellCommandPlan::new(&cmd_wrapper_program())
+                .arg("/D")
+                .arg("/S")
+                .arg("/C")
+                .arg(self.program.as_os_str())
+                .arg(command),
+            #[cfg(windows)]
             ShellKind::Other => ShellCommandPlan::new(&self.program).arg(command),
         }
     }
@@ -97,6 +104,11 @@ impl ShellSpec {
             }
             #[cfg(windows)]
             ShellKind::Cmd => ShellCommandPlan::new(&self.program).arg("/D").arg("/K"),
+            #[cfg(windows)]
+            ShellKind::Batch => ShellCommandPlan::new(&cmd_wrapper_program())
+                .arg("/D")
+                .arg("/K")
+                .arg(self.program.as_os_str()),
             #[cfg(windows)]
             ShellKind::Posix | ShellKind::Nu | ShellKind::Other => {
                 ShellCommandPlan::new(&self.program)
@@ -166,6 +178,8 @@ enum ShellKind {
     #[cfg(windows)]
     Nu,
     #[cfg(windows)]
+    Batch,
+    #[cfg(windows)]
     Other,
 }
 
@@ -176,6 +190,10 @@ fn detect_shell_kind(_shell: &Path) -> ShellKind {
 
 #[cfg(windows)]
 fn detect_shell_kind(shell: &Path) -> ShellKind {
+    if is_windows_batch_script(shell) {
+        return ShellKind::Batch;
+    }
+
     match executable_name(shell)
         .as_deref()
         .map(str::to_ascii_lowercase)
@@ -188,6 +206,14 @@ fn detect_shell_kind(shell: &Path) -> ShellKind {
         Some("nu.exe" | "nu") => ShellKind::Nu,
         _ => ShellKind::Other,
     }
+}
+
+#[cfg(windows)]
+fn is_windows_batch_script(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| matches!(extension.to_ascii_lowercase().as_str(), "bat" | "cmd"))
+        .unwrap_or(false)
 }
 
 #[cfg(windows)]
@@ -234,6 +260,10 @@ mod tests {
         );
         assert_eq!(detect_shell_kind(Path::new("bash.exe")), ShellKind::Posix);
         assert_eq!(detect_shell_kind(Path::new("nu.exe")), ShellKind::Nu);
+        assert_eq!(
+            detect_shell_kind(Path::new(r"C:\Users\RMUX User\shells\custom.cmd")),
+            ShellKind::Batch
+        );
     }
 
     #[cfg(windows)]
@@ -332,6 +362,50 @@ mod tests {
         let plan = spec.command_plan(Path::new(r"C:\tmp"), "echo RMUX_OK");
 
         assert_eq!(plan.args, os_args(["echo RMUX_OK"]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn batch_default_shell_interactive_uses_cmd_keepalive_wrapper() {
+        let spec = ShellSpec::new(Path::new(r"C:\Users\RMUX User\shells\custom shell.cmd"));
+        let plan = spec.interactive_plan(Path::new(r"C:\tmp"));
+
+        assert_eq!(
+            plan.program
+                .file_name()
+                .map(|name| name.to_string_lossy().to_ascii_lowercase())
+                .as_deref(),
+            Some("cmd.exe")
+        );
+        assert_eq!(
+            plan.args,
+            os_args(["/D", "/K", r"C:\Users\RMUX User\shells\custom shell.cmd"])
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn batch_default_shell_command_uses_cmd_c_wrapper() {
+        let spec = ShellSpec::new(Path::new(r"C:\Users\RMUX User\shells\custom shell.bat"));
+        let plan = spec.command_plan(Path::new(r"C:\tmp"), "echo RMUX_OK");
+
+        assert_eq!(
+            plan.program
+                .file_name()
+                .map(|name| name.to_string_lossy().to_ascii_lowercase())
+                .as_deref(),
+            Some("cmd.exe")
+        );
+        assert_eq!(
+            plan.args,
+            os_args([
+                "/D",
+                "/S",
+                "/C",
+                r"C:\Users\RMUX User\shells\custom shell.bat",
+                "echo RMUX_OK",
+            ])
+        );
     }
 
     #[cfg(unix)]

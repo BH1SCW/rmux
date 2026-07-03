@@ -8,6 +8,8 @@ use rmux_client::{connect_or_absent, ConnectResult};
 use rmux_proto::ListSessionsRequest;
 #[cfg(not(windows))]
 use rmux_proto::RmuxError;
+#[cfg(windows)]
+use rmux_proto::CAPABILITY_DAEMON_STATUS;
 
 use super::{
     expect_command_output, resolve_session_target_or_current, run_command, run_command_resolved,
@@ -53,6 +55,7 @@ pub(super) fn run_start_server(
 pub(super) fn run_kill_server(socket_path: &Path) -> Result<i32, ExitFailure> {
     let mut connection = connect(socket_path)
         .map_err(|error| ExitFailure::from_client_connect(socket_path, error))?;
+    probe_kill_server_compatible(&mut connection, socket_path)?;
     match connection.kill_server_after_write() {
         Ok(()) => Ok(0),
         Err(error) if kill_server_connection_closed(&error) => Ok(0),
@@ -83,6 +86,18 @@ pub(super) fn run_kill_server(socket_path: &Path) -> Result<i32, ExitFailure> {
         }
         Err(error) => Err(ExitFailure::from_client(error)),
     }
+}
+
+#[cfg(windows)]
+fn probe_kill_server_compatible(
+    connection: &mut Connection,
+    socket_path: &Path,
+) -> Result<(), ExitFailure> {
+    connection
+        .supports_capability(CAPABILITY_DAEMON_STATUS)
+        .map(|_| ())
+        .map_err(ExitFailure::from_client)
+        .map_err(|error| error.with_socket_context(socket_path))
 }
 
 #[cfg(not(windows))]

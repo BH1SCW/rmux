@@ -63,7 +63,14 @@ if ($StaticMatrixSpec) {
 if ($PortableSmokeOnly -and -not $env:RMUX_FORCE_WINDOWS_CTRL_MATRIX_GUI) {
     $currentSession = (Get-Process -Id $PID).SessionId
     if ($currentSession -eq 0) {
-        Write-Host "windows-ctrl-matrix-portable-smoke=skipped reason=non-interactive-session-0"
+        New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+        $skipMessage = "windows-ctrl-matrix-portable-smoke=skipped reason=non-interactive-session-0"
+        Set-Content -LiteralPath (Join-Path $OutDir "portable-smoke.skip.txt") -Encoding ASCII -Value @(
+            $skipMessage
+            "owner=release-engineering"
+            "cadence=release-candidate-and-manual-windows-review"
+        )
+        Write-Host $skipMessage
         Write-Host "Set RMUX_FORCE_WINDOWS_CTRL_MATRIX_GUI=1 to force the GUI focus smoke from this session."
         exit 0
     }

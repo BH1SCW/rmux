@@ -6,6 +6,7 @@ param(
     [switch]$RunDaemonSmoke,
     [switch]$RunSdkSmoke,
     [switch]$RunMouseBorderSmoke,
+    [switch]$RunCtrlMatrixSmoke,
     [switch]$RequireReleaseArtifact
 )
 
@@ -206,6 +207,22 @@ function InvokeMouseBorderSmoke([string]$Binary) {
         } else {
             $env:RMUX_MOUSE_BORDER_RMUX_BIN = $previousBinary
         }
+    }
+}
+
+function InvokeCtrlMatrixSmoke([string]$Binary) {
+    $outDir = Join-Path ([System.IO.Path]::GetTempPath()) "rmux-package-ctrl-matrix-$PID-$([guid]::NewGuid().ToString('N'))"
+    try {
+        $global:LASTEXITCODE = 0
+        & (Join-Path $PSScriptRoot "windows_ctrl_matrix.ps1") `
+            -Rmux ([System.IO.Path]::GetFullPath($Binary)) `
+            -OutDir $outDir `
+            -PortableSmokeOnly
+        if ($LASTEXITCODE -ne 0) {
+            Fail "Windows Ctrl matrix package smoke failed with exit code $LASTEXITCODE"
+        }
+    } finally {
+        Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -418,6 +435,10 @@ try {
         InvokeMouseBorderSmoke $binary
     }
 
+    if ($RunCtrlMatrixSmoke) {
+        InvokeCtrlMatrixSmoke $binary
+    }
+
     Write-Output "archive=$archiveFull"
     Write-Output "sha256=$actualHash"
     Write-Output "binary_sha256=$packagedBinaryHash"
@@ -427,6 +448,7 @@ try {
     Write-Output "run_daemon_smoke=$($RunDaemonSmoke.ToString().ToLowerInvariant())"
     Write-Output "run_sdk_smoke=$($RunSdkSmoke.ToString().ToLowerInvariant())"
     Write-Output "run_mouse_border_smoke=$($RunMouseBorderSmoke.ToString().ToLowerInvariant())"
+    Write-Output "run_ctrl_matrix_smoke=$($RunCtrlMatrixSmoke.ToString().ToLowerInvariant())"
     Write-Output "require_release_artifact=$($RequireReleaseArtifact.ToString().ToLowerInvariant())"
 } finally {
     Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue

@@ -15,7 +15,7 @@ use rmux_client::attach_terminal_with_initial_bytes_and_resize_geometry;
 #[cfg(windows)]
 use rmux_client::attach_terminal_with_initial_bytes_and_windows_console_key;
 use rmux_client::{
-    connect, ensure_server_running_with_config, resolve_socket_path,
+    connect, default_socket_path, ensure_server_running_with_config, resolve_socket_path,
     resolve_tmux_compatible_socket_path, AttachTransition, AutoStartConfig, ClientError,
     Connection, StartServerError,
 };
@@ -26,14 +26,14 @@ use rmux_proto::request::{
     AttachSessionExt2Request, AttachSessionExt3Request, DisplayMessageRequest, KillSessionRequest,
     NewSessionExtRequest,
 };
-#[cfg(windows)]
-use rmux_proto::CAPABILITY_ATTACH_WINDOWS_CONSOLE_KEY;
 use rmux_proto::{
     CapturePaneTargetActionRequest, JoinPaneRequest, ListSessionsRequest, Request,
     ResizePaneTargetActionRequest, Response, RmuxError, SetOptionMode, SourceFileResponse,
     SplitDirection, SplitWindowTargetActionRequest, CAPABILITY_ATTACH_RENDER,
     CAPABILITY_ATTACH_RESIZE_GEOMETRY,
 };
+#[cfg(windows)]
+use rmux_proto::{CAPABILITY_ATTACH_WINDOWS_CONSOLE_KEY, CAPABILITY_DAEMON_STATUS};
 
 mod helper;
 mod output;
@@ -977,11 +977,29 @@ fn resolve_active_window_index(
 #[cfg(windows)]
 fn run_kill_server(socket_path: &Path) -> Result<i32, String> {
     let mut connection = connect(socket_path).map_err(|error| client_error(socket_path, error))?;
+    probe_kill_server_compatible(&mut connection, socket_path)?;
     match connection.kill_server_after_write() {
         Ok(()) => Ok(0),
         Err(error) if kill_server_connection_closed(&error) => Ok(0),
         Err(error) => Err(error.to_string()),
     }
+}
+
+#[cfg(windows)]
+fn probe_kill_server_compatible(
+    connection: &mut Connection,
+    socket_path: &Path,
+) -> Result<(), String> {
+    connection
+        .supports_capability(CAPABILITY_DAEMON_STATUS)
+        .map(|_| ())
+        .map_err(|error| {
+            if unsupported_wire_version(&error) {
+                incompatible_daemon_error(socket_path)
+            } else {
+                error.to_string()
+            }
+        })
 }
 
 #[cfg(not(windows))]
@@ -1380,12 +1398,44 @@ fn kill_server_connection_closed(error: &ClientError) -> bool {
         )
 }
 
-#[cfg(not(windows))]
 fn unsupported_wire_version(error: &ClientError) -> bool {
     matches!(
         error,
         ClientError::Protocol(RmuxError::UnsupportedWireVersion { .. })
     )
+}
+
+fn incompatible_daemon_error(socket_path: &Path) -> String {
+    format!(
+        "rmux: running daemon on '{}' uses an incompatible protocol.\nrmux: run `{}` to stop it, then retry.",
+        socket_path.display(),
+        incompatible_daemon_kill_server_command(socket_path)
+    )
+}
+
+fn incompatible_daemon_kill_server_command(socket_path: &Path) -> String {
+    if default_socket_path()
+        .ok()
+        .as_deref()
+        .is_some_and(|default_path| default_path == socket_path)
+    {
+        return "rmux kill-server".to_owned();
+    }
+
+    format!("rmux -S {} kill-server", shell_quote_path(socket_path))
+}
+
+fn shell_quote_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    if !text.is_empty()
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"/._-+=:@".contains(&byte))
+    {
+        return text;
+    }
+
+    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 fn response_needs_full_helper(
