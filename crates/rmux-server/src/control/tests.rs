@@ -190,7 +190,7 @@ async fn eof_on_empty_input_emits_bare_exit() {
         .expect("forward control task joins")
         .expect("forward control succeeds");
 
-    assert_initial_control_frame_then_exit(&rendered);
+    assert_bare_exit_without_initial_control_frame(&rendered);
 }
 
 #[tokio::test]
@@ -599,7 +599,7 @@ async fn empty_line_input_emits_bare_exit_without_begin() {
         .expect("forward control task joins")
         .expect("forward control succeeds");
 
-    assert_initial_control_frame_then_exit(&rendered);
+    assert_bare_exit_without_initial_control_frame(&rendered);
 }
 
 #[tokio::test]
@@ -636,7 +636,7 @@ async fn crlf_empty_line_also_emits_bare_exit() {
         .expect("forward control task joins")
         .expect("forward control succeeds");
 
-    assert_initial_control_frame_then_exit(&rendered);
+    assert_bare_exit_without_initial_control_frame(&rendered);
 }
 
 #[tokio::test]
@@ -680,17 +680,19 @@ async fn incomplete_trailing_line_is_discarded_on_eof() {
         .expect("forward control task joins")
         .expect("forward control succeeds");
 
-    assert_initial_control_frame_then_exit(&rendered);
+    assert_bare_exit_without_initial_control_frame(&rendered);
 }
 
-fn assert_initial_control_frame_then_exit(rendered: &[u8]) {
+fn assert_bare_exit_without_initial_control_frame(rendered: &[u8]) {
     let rendered = String::from_utf8(rendered.to_vec()).expect("utf-8 control stream");
-    let begin =
-        parse_guard_line(&rendered, "%begin ").expect("expected initial %begin guard tuple");
-    let end = parse_guard_line(&rendered, "%end ").expect("expected initial %end guard tuple");
-    assert_eq!(begin.command_number, end.command_number);
-    assert_eq!(begin.flags, 0);
-    assert_eq!(end.flags, 0);
+    assert!(
+        parse_guard_line(&rendered, "%begin ").is_none(),
+        "empty/discarded input must not emit %begin: {rendered:?}"
+    );
+    assert!(
+        parse_guard_line(&rendered, "%end ").is_none(),
+        "empty/discarded input must not emit %end: {rendered:?}"
+    );
     assert!(
         rendered.ends_with("%exit\n"),
         "control stream must end with bare %exit: {rendered:?}"

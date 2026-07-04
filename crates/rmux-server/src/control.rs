@@ -119,30 +119,6 @@ pub(crate) async fn forward_control(
     let mut current_command: Option<ActiveControlCommand> = None;
     let mut command_numbering = ControlCommandNumbering::new();
 
-    let timestamp = unix_epoch_seconds();
-    let initial_frame = command_numbering.initial_frame();
-    output_queue.enqueue_line(
-        format_guard_line(
-            ControlGuardKind::Begin,
-            timestamp,
-            initial_frame.number,
-            initial_frame.guard_flag,
-        )
-        .into_bytes(),
-        false,
-    );
-    output_queue.enqueue_line(
-        format_guard_line(
-            ControlGuardKind::End,
-            timestamp,
-            initial_frame.number,
-            initial_frame.guard_flag,
-        )
-        .into_bytes(),
-        false,
-    );
-    flush_output_queue(&mut output_queue, &mut write_half, flags, &mut paused_panes).await?;
-
     refresh_subscriptions(
         &handler,
         session_name.as_ref(),

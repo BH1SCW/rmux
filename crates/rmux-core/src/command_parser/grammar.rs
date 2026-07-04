@@ -11,7 +11,7 @@ use super::{
 // from control-mode). Cap the shared recursion node and fail closed with a parse
 // error well before the native stack is exhausted. Keep this below the known
 // 2 MiB worker-stack overflow range for later recursive tree passes too.
-const MAX_NESTING_DEPTH: usize = 64;
+const MAX_NESTING_DEPTH: usize = 124;
 
 pub(super) struct GrammarParser<'a> {
     lexer: Lexer<'a>,

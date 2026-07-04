@@ -402,6 +402,9 @@ fn list_keys_uses_default_table_without_server() -> Result<(), Box<dyn Error>> {
         .contains("bind-key    -T prefix M-6     select-layout main-horizontal-mirrored"));
     assert!(stdout(&output)
         .contains("bind-key    -T prefix M-7     select-layout main-vertical-mirrored"));
+    assert!(stdout(&output).contains("bind-key    -T prefix *       new-pane"));
+    assert!(stdout(&output).contains("bind-key    -T prefix \\\"      split-window"));
+    assert!(stdout(&output).contains("bind-key    -T prefix \\~      show-messages"));
     assert!(stderr(&output).is_empty());
     assert!(!harness.socket_path().exists());
     Ok(())
@@ -452,6 +455,33 @@ fn list_keys_matches_tmux_table_errors_notes_and_first_line_alignment() -> Resul
     );
     assert!(stderr(&first).is_empty());
     assert!(!harness.socket_path().exists());
+    Ok(())
+}
+
+#[test]
+fn list_keys_key_filter_is_silent_for_valid_keys() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("list-keys-key-filter-silent")?;
+
+    let absent_bound = harness.run(&["list-keys", "-T", "prefix", "d"])?;
+    assert_eq!(absent_bound.status.code(), Some(0));
+    assert!(stdout(&absent_bound).is_empty());
+    assert!(stderr(&absent_bound).is_empty());
+
+    let absent_unbound = harness.run(&["list-keys", "-T", "prefix", "F12"])?;
+    assert_eq!(absent_unbound.status.code(), Some(0));
+    assert!(stdout(&absent_unbound).is_empty());
+    assert!(stderr(&absent_unbound).is_empty());
+
+    let invalid = harness.run(&["list-keys", "no-such-key!!"])?;
+    assert_eq!(invalid.status.code(), Some(1));
+    assert_eq!(stderr(&invalid), "invalid key: no-such-key!!\n");
+
+    let _daemon = harness.start_hidden_daemon()?;
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
+    let connected = harness.run(&["list-keys", "-T", "prefix", "d"])?;
+    assert_eq!(connected.status.code(), Some(0));
+    assert!(stdout(&connected).is_empty());
+    assert!(stderr(&connected).is_empty());
     Ok(())
 }
 
@@ -955,6 +985,23 @@ fn direct_cli_list_windows_and_panes_forward_sort_and_reverse() -> Result<(), Bo
     assert_eq!(panes.status.code(), Some(0));
     assert!(stderr(&panes).is_empty());
     assert_eq!(stdout(&panes), "1\n0\n");
+
+    assert_success(&harness.run(&["new-session", "-d", "-s", "beta", "-n", "b"])?);
+    assert_success(&harness.run(&["new-window", "-d", "-t", "beta", "-n", "c"])?);
+    let all_windows = harness.run(&[
+        "list-windows",
+        "-a",
+        "-O",
+        "name",
+        "-F",
+        "#{session_name}:#{window_name}",
+    ])?;
+    assert_eq!(all_windows.status.code(), Some(0));
+    assert!(stderr(&all_windows).is_empty());
+    assert_eq!(
+        stdout(&all_windows),
+        "alpha:a\nbeta:b\nbeta:c\nalpha:m\nalpha:z\n"
+    );
 
     Ok(())
 }
@@ -1879,6 +1926,14 @@ fn show_options_default_shell_reports_resolved_shell() -> Result<(), Box<dyn Err
     assert_eq!(stdout(&shown), format!("{expected_shell}\n"));
     assert!(stderr(&shown).is_empty());
 
+    let all = harness.run(&["show-options", "-g"])?;
+    assert_eq!(all.status.code(), Some(0));
+    assert!(
+        stdout(&all).contains(&format!("default-shell {expected_shell}\n")),
+        "{}",
+        stdout(&all)
+    );
+
     let local = harness.run(&["show-options", "-qv", "default-shell"])?;
     assert_eq!(local.status.code(), Some(0));
     assert!(stdout(&local).is_empty());
@@ -2367,6 +2422,30 @@ fn set_option_combined_scope_flags_use_tmux_precedence() -> Result<(), Box<dyn E
 }
 
 #[test]
+fn show_options_global_pane_combination_is_empty_success() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("show-options-gp-empty")?;
+    let _daemon = harness.start_hidden_daemon()?;
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
+
+    for args in [
+        &["show-options", "-gp"][..],
+        &["show-options", "-gp", "allow-rename"][..],
+        &["show-options", "-pg", "remain-on-exit"][..],
+    ] {
+        let output = harness.run(args)?;
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        assert!(stdout(&output).is_empty(), "{args:?}: {}", stdout(&output));
+        assert!(stderr(&output).is_empty(), "{args:?}: {}", stderr(&output));
+    }
+
+    let queued = harness.run(&["run-shell", "-C", "show-options -gp allow-rename"])?;
+    assert_eq!(queued.status.code(), Some(0));
+    assert!(stdout(&queued).is_empty());
+    assert!(stderr(&queued).is_empty());
+    Ok(())
+}
+
+#[test]
 fn set_option_explicit_scopes_coerce_known_options_to_natural_table() -> Result<(), Box<dyn Error>>
 {
     let harness = CliHarness::new("set-option-explicit-scope-known-natural")?;
@@ -2394,6 +2473,20 @@ fn set_option_explicit_scopes_coerce_known_options_to_natural_table() -> Result<
     assert_success(&compact_target);
     let shown_compact_status = harness.run(&["show-options", "-v", "-t", "alpha", "status"])?;
     assert_eq!(stdout(&shown_compact_status), "off\n");
+
+    let pane_style = harness.run(&[
+        "set-option",
+        "-pg",
+        "-t",
+        "alpha:0.0",
+        "window-style",
+        "bg=blue",
+    ])?;
+    assert_success(&pane_style);
+    let pane_value = harness.run(&["show-options", "-pv", "-t", "alpha:0.0", "window-style"])?;
+    assert_eq!(stdout(&pane_value), "bg=blue\n");
+    let global_value = harness.run(&["show-options", "-gwv", "window-style"])?;
+    assert_eq!(stdout(&global_value), "default\n");
 
     Ok(())
 }

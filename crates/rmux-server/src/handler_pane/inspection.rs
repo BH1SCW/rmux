@@ -680,7 +680,7 @@ fn collect_list_pane_output_with_selection(
     };
 
     let mut stdout = Vec::new();
-    let mut rows = Vec::new();
+    let mut structured_lines = Vec::new();
     for (window_index, window) in session.windows() {
         if target_window_index.is_some_and(|target| *window_index != target) {
             continue;
@@ -692,6 +692,7 @@ fn collect_list_pane_output_with_selection(
             session_context
                 .clone()
                 .with_window(*window_index, window, active, last);
+        let mut window_rows = Vec::new();
 
         for pane in window.panes() {
             let pane_active = pane.index() == window.active_pane_index();
@@ -731,7 +732,7 @@ fn collect_list_pane_output_with_selection(
                 }
             }
             if structured {
-                rows.push(PaneListLine {
+                window_rows.push(PaneListLine {
                     window_index: *window_index,
                     pane_index: pane.index(),
                     size: pane.geometry(),
@@ -745,18 +746,17 @@ fn collect_list_pane_output_with_selection(
             }
             stdout.extend_from_slice(render_list_panes_line(&runtime, format).as_bytes());
         }
+
+        if structured {
+            if sort_order.is_explicit() {
+                sort_pane_list_lines(&mut window_rows, sort_order, reversed);
+            }
+            structured_lines.extend(window_rows.into_iter().map(|row| row.rendered));
+        }
     }
 
     if structured {
-        if sort_order.is_explicit() {
-            sort_pane_list_lines(&mut rows, sort_order, reversed);
-        }
-        stdout = rows
-            .into_iter()
-            .map(|row| row.rendered)
-            .collect::<Vec<_>>()
-            .join("\n")
-            .into_bytes();
+        stdout = structured_lines.join("\n").into_bytes();
     }
 
     if !stdout.is_empty() {

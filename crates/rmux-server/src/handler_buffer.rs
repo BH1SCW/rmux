@@ -3,10 +3,10 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rmux_core::{encode_paste_bytes, GridRenderOptions, LifecycleEvent, ScreenCaptureRange};
+use rmux_core::{encode_paste_bytes, LifecycleEvent, ScreenCaptureRange};
 use rmux_proto::{
     CapturePaneResponse, ClearHistoryResponse, CommandOutput, DeleteBufferResponse, ErrorResponse,
-    ListBuffersResponse, LoadBufferResponse, OptionName, PasteBufferResponse, Response, RmuxError,
+    ListBuffersResponse, LoadBufferResponse, PasteBufferResponse, Response, RmuxError,
     SaveBufferResponse, SetBufferResponse, ShowBufferResponse,
 };
 
@@ -16,9 +16,12 @@ use crate::outer_terminal::OuterTerminal;
 use crate::pane_io::AttachControl;
 use crate::pane_terminals::{session_not_found, PaneCaptureRequest};
 
+#[path = "handler_buffer/capture_format.rs"]
+mod capture_format;
 #[path = "handler_buffer/list.rs"]
 mod list;
 
+use capture_format::{apply_capture_format_flags, capture_render_options, parse_buffer_limit};
 use list::{
     command_output_from_lines, render_list_buffer_line, sort_buffer_entries, BufferSortOrder,
 };
@@ -449,54 +452,6 @@ impl RequestHandler {
             )
             .await;
     }
-}
-
-fn apply_capture_format_flags(content: &mut Vec<u8>, request: &rmux_proto::CapturePaneRequest) {
-    if request.hyperlinks {
-        content.clear();
-        return;
-    }
-    if !request.line_numbers && !request.include_format {
-        return;
-    }
-
-    let mut formatted = Vec::new();
-    let start = request.start.unwrap_or(0);
-    for (index, line) in content.split(|byte| *byte == b'\n').enumerate() {
-        if index > 0 {
-            formatted.push(b'\n');
-        }
-        if request.line_numbers {
-            let line_number = start + i64::try_from(index).unwrap_or(i64::MAX);
-            formatted.extend_from_slice(line_number.to_string().as_bytes());
-            formatted.push(b' ');
-        }
-        if request.include_format {
-            formatted.extend_from_slice(b"- ");
-        }
-        formatted.extend_from_slice(line);
-    }
-    *content = formatted;
-}
-
-fn capture_render_options(request: &rmux_proto::CapturePaneRequest) -> GridRenderOptions {
-    let join_wrapped = request.join_wrapped;
-    GridRenderOptions {
-        join_wrapped,
-        with_sequences: request.escape_ansi,
-        escape_sequences: request.escape_sequences,
-        include_empty_cells: !join_wrapped && !request.preserve_trailing_spaces,
-        use_tmux_cell_capacity: request.do_not_trim_spaces,
-        trim_spaces: !join_wrapped && !request.do_not_trim_spaces,
-    }
-}
-
-fn parse_buffer_limit(state: &crate::pane_terminals::HandlerState) -> usize {
-    state
-        .options
-        .resolve(None, OptionName::BufferLimit)
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(50)
 }
 
 fn resolve_buffer_path(path: &str, cwd: Option<&Path>) -> PathBuf {

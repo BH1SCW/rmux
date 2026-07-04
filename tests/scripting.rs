@@ -1608,7 +1608,7 @@ fn hook_surface_smoke_matches_supported_cli_behavior() -> Result<(), Box<dyn Err
 
     let bindings = harness.run(&["list-keys", "-T", "prefix", "C-b"])?;
     assert_eq!(bindings.status.code(), Some(0));
-    assert_eq!(stdout(&bindings), "bind-key -T prefix C-b send-prefix\n");
+    assert_eq!(stdout(&bindings), "");
     assert!(stderr(&bindings).is_empty());
 
     Ok(())

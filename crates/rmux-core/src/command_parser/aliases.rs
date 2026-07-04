@@ -37,6 +37,8 @@ impl CommandAlias {
 }
 
 const DEFAULT_COMMAND_ALIASES: &[(&str, &str)] = &[
+    ("new-pane", "split-window"),
+    ("newp", "split-window"),
     ("split-pane", "split-window"),
     ("splitp", "split-window"),
     ("server-info", "show-messages -JT"),

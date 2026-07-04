@@ -7,22 +7,20 @@ pub(super) struct ControlCommandFrame {
 #[derive(Debug)]
 pub(super) struct ControlCommandNumbering {
     next_number: u64,
+    first_command: bool,
 }
 
 impl ControlCommandNumbering {
     pub(super) fn new() -> Self {
-        Self { next_number: 1 }
-    }
-
-    pub(super) fn initial_frame(&mut self) -> ControlCommandFrame {
-        self.next_frame_with_guard_flag(0)
+        Self {
+            next_number: 1,
+            first_command: true,
+        }
     }
 
     pub(super) fn next_frame(&mut self) -> ControlCommandFrame {
-        self.next_frame_with_guard_flag(1)
-    }
-
-    fn next_frame_with_guard_flag(&mut self, guard_flag: u8) -> ControlCommandFrame {
+        let guard_flag = if self.first_command { 0 } else { 1 };
+        self.first_command = false;
         let number = self.next_number;
         self.next_number = self.next_number.saturating_add(1);
         ControlCommandFrame { number, guard_flag }

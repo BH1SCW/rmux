@@ -207,14 +207,6 @@ pub(super) fn assert_exact_tmux_compat(run: &TmuxCompatRun) {
     assert_eq!(run.tmux.stderr, run.rmux.stderr);
 }
 
-pub(super) fn drop_deferred_new_pane_binding(output: &str) -> String {
-    output
-        .lines()
-        .filter(|line| *line != "prefix:*:0")
-        .map(|line| format!("{line}\n"))
-        .collect()
-}
-
 pub(super) fn collapse_repeated_horizontal_borders(line: &str) -> String {
     let mut collapsed = String::with_capacity(line.len());
     let mut previous_horizontal = false;

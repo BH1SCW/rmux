@@ -1512,20 +1512,27 @@ fn verbose_line_for_command(
             .get(index.saturating_add(1))
             .is_some_and(|line| *line == raw_line);
     if !has_same_line_neighbor {
-        if let Some(line) = first_nested_command_line(command) {
+        if let Some(line) = last_nested_command_line(command) {
             return line;
         }
     }
     raw_line
 }
 
-fn first_nested_command_line(command: &ParsedCommand) -> Option<usize> {
-    command.arguments().iter().find_map(|argument| {
+fn last_nested_command_line(command: &ParsedCommand) -> Option<usize> {
+    command.arguments().iter().rev().find_map(|argument| {
         let CommandArgument::Commands(commands) = argument else {
             return None;
         };
-        commands.commands().first().map(ParsedCommand::line)
+        last_command_line(commands)
     })
+}
+
+fn last_command_line(commands: &ParsedCommands) -> Option<usize> {
+    commands
+        .commands()
+        .last()
+        .map(|command| last_nested_command_line(command).unwrap_or_else(|| command.line()))
 }
 
 fn append_verbose_group(

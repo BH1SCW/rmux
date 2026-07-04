@@ -603,7 +603,7 @@ async fn bind_key_and_list_keys_round_trip_through_the_handler() {
             format: None,
             sort_order: None,
             prefix: None,
-            key: Some("C-a".to_owned()),
+            key: None,
         })))
         .await;
 

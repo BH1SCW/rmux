@@ -177,6 +177,9 @@ pub(super) fn parse_queue_invocation(
     if let Some(command) = parse_prompt_history_queue_command(&command_name, arguments.clone())? {
         return Ok(QueueInvocation::PromptHistory(command));
     }
+    if command_name == "show-options" && show_options_global_pane_is_noop(&arguments) {
+        return Ok(QueueInvocation::NoOp);
+    }
     if command_name == "start-server" {
         let args = CommandTokens::new(arguments);
         parse_no_argument_request(args, "start-server")?;
@@ -191,6 +194,34 @@ pub(super) fn parse_queue_invocation(
         find_context,
     )
     .map(QueueInvocation::Request)
+}
+
+fn show_options_global_pane_is_noop(arguments: &[String]) -> bool {
+    let mut global = false;
+    let mut pane = false;
+    let mut index = 0;
+    while let Some(argument) = arguments.get(index) {
+        if argument == "--" || !argument.starts_with('-') || argument == "-" {
+            break;
+        }
+        if argument == "-t" {
+            index += 2;
+            continue;
+        }
+        if argument.starts_with("-t") && argument.len() > 2 {
+            index += 1;
+            continue;
+        }
+        for flag in argument[1..].chars() {
+            match flag {
+                'g' => global = true,
+                'p' => pane = true,
+                _ => {}
+            }
+        }
+        index += 1;
+    }
+    global && pane
 }
 
 pub(crate) fn parse_request_from_parts(

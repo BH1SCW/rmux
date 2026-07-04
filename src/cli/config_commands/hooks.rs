@@ -122,10 +122,7 @@ fn resolve_hook_scope(input: ResolveHookScopeInput<'_>) -> Result<HookScope, Exi
             kind: HookTargetKind::Natural(hook),
         }),
         (false, false, None) if run_immediately => Ok(HookScope::CurrentSession),
-        (false, false, None) => Err(ExitFailure::new(
-            1,
-            format!("{command} requires -g or a target"),
-        )),
+        (false, false, None) => Ok(HookScope::CurrentSession),
         (true, true, _) => unreachable!("validated conflicting hook scope flags"),
     }
 }
@@ -265,6 +262,12 @@ fn resolve_natural_hook_scope_for_session_target(
     hook: HookName,
     session_name: SessionName,
 ) -> Result<ScopeSelector, ExitFailure> {
+    if matches!(
+        rmux_core::hook_global_root(hook),
+        rmux_core::HookGlobalRoot::Session
+    ) {
+        return Ok(ScopeSelector::Session(session_name));
+    }
     let window_index = resolve_active_window_index(connection, &session_name, command)?;
     let pane_index = resolve_active_pane_index(connection, &session_name, window_index, command)?;
     Ok(rmux_core::hook_natural_scope_for_session_target(

@@ -980,10 +980,6 @@ fn run_kill_server(socket_path: &Path) -> Result<i32, String> {
     match probe_kill_server_compatible(&mut connection) {
         Ok(()) => {}
         Err(error) if kill_server_connection_closed(&error) => return Ok(0),
-        #[cfg(not(windows))]
-        Err(error) if legacy_wire_v1_fallback_applies(&error) => {
-            return run_legacy_wire_v1_kill_server(socket_path);
-        }
         Err(error) => return Err(error.to_string()),
     }
     match connection.kill_server_after_write() {

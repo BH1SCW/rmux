@@ -575,12 +575,13 @@ fn collect_window_entries(
                     return None;
                 }
             }
+            let rendered_name = render_runtime_template("#{window_name}", &runtime, false);
             let rendered = render_list_windows_line(&runtime, format);
 
             Some(WindowListEntry {
                 target: WindowTarget::with_window(session_name.clone(), *window_index),
                 window_id: window.id().to_string(),
-                name: window.name().map(str::to_owned),
+                name: (!rendered_name.is_empty()).then_some(rendered_name),
                 pane_count: u32::try_from(window.pane_count()).expect("pane count fits in u32"),
                 size: window.size(),
                 layout: window.layout(),
@@ -610,10 +611,14 @@ fn sort_window_entries(
                 left.target.window_index().cmp(&right.target.window_index())
             }
         };
-        let primary = if reversed { primary.reverse() } else { primary };
-        primary
+        let ordering = primary
             .then_with(|| stable_window_name_cmp(left, right))
-            .then_with(|| left.target.window_index().cmp(&right.target.window_index()))
+            .then_with(|| left.target.window_index().cmp(&right.target.window_index()));
+        if reversed {
+            ordering.reverse()
+        } else {
+            ordering
+        }
     });
 }
 

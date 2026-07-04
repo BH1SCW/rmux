@@ -171,6 +171,25 @@ function Check-CfgBudgets {
     Write-Host "cfg(target_os) check passed."
 }
 
+function Check-WorktreeHygiene {
+    $trackedLocal = @(& git ls-files ".claude" ".claude/**" ".codex" ".codex/**")
+    if ($trackedLocal.Count -gt 0) {
+        $trackedLocal | ForEach-Object { Write-Error $_ }
+        throw "tracked local assistant metadata is forbidden"
+    }
+    $trackedArtifacts = @(& git ls-files ".release-deployment" ".release-deployment/**" ".rmux-audit" ".rmux-audit/**" "dist" "dist/**")
+    if ($trackedArtifacts.Count -gt 0) {
+        $trackedArtifacts | ForEach-Object { Write-Error $_ }
+        throw "tracked local deployment artifacts are forbidden"
+    }
+    $untrackedSockets = @(& git ls-files --others --exclude-standard | Where-Object { $_ -match '\.(sock|socket)$' })
+    if ($untrackedSockets.Count -gt 0) {
+        $untrackedSockets | ForEach-Object { Write-Error $_ }
+        throw "untracked socket-like files are forbidden in the worktree"
+    }
+    Write-Host "worktree-hygiene=ok"
+}
+
 Step "release versions" { Check-ReleaseVersions }
 Step "changelog release audit" { Run-PythonScript "scripts\check-changelog-release.py" @("CHANGELOG.md") }
 Step "tmux divergence ledger" { Run-PythonScript "scripts\check-tmux-release-ledger.py" }
@@ -184,6 +203,7 @@ Write-Host "cargo-profile-test-debug=$env:CARGO_PROFILE_TEST_DEBUG"
 Write-Host "rustflags=$env:RUSTFLAGS"
 Step "formatting" { Run "cargo" @("fmt", "--all", "--check") }
 Step "platform cfg budget" { Check-CfgBudgets }
+Step "worktree hygiene" { Check-WorktreeHygiene }
 
 if (-not $SkipClippy) {
     Step "workspace clippy" {

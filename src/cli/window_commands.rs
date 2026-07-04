@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -5,7 +6,7 @@ use rmux_client::{connect, Connection};
 use rmux_core::formats::{is_truthy, DEFAULT_LIST_WINDOWS_ALL_FORMAT, DEFAULT_LIST_WINDOWS_FORMAT};
 use rmux_proto::{
     CommandOutput, ErrorResponse, KillSessionRequest, KillWindowResponse, ListWindowsResponse,
-    MoveWindowTarget, OptionScopeSelector, ResolveTargetType, Response,
+    MoveWindowTarget, OptionScopeSelector, ResolveTargetType, Response, WindowListEntry,
 };
 
 use super::format_print::print_target_format;
@@ -1210,13 +1211,19 @@ pub(super) fn run_list_windows(
     let mut lines = Vec::new();
     let mut windows = Vec::new();
     for target in targets {
+        let target_sort_order = if args.all_sessions {
+            None
+        } else {
+            args.sort_order.clone()
+        };
+        let target_reversed = !args.all_sessions && args.reversed;
         let response = connection
             .list_windows_with_options(
                 target,
                 format.clone(),
                 args.filter.clone(),
-                args.sort_order.clone(),
-                args.reversed,
+                target_sort_order,
+                target_reversed,
             )
             .map_err(ExitFailure::from_client)?;
         match response {
@@ -1236,7 +1243,7 @@ pub(super) fn run_list_windows(
                         Some(Ok(window))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                if json {
+                if json || args.all_sessions {
                     windows.extend(response.windows);
                 } else {
                     lines.extend(response.windows.into_iter().map(|window| window.rendered));
@@ -1248,6 +1255,12 @@ pub(super) fn run_list_windows(
             other => return Err(unexpected_response("list-windows", &other)),
         }
     }
+    if args.all_sessions {
+        sort_all_session_window_entries(&mut windows, args.sort_order.as_deref(), args.reversed)?;
+        if !json {
+            lines.extend(windows.iter().map(|window| window.rendered.clone()));
+        }
+    }
     if json {
         return write_list_windows_json(&ListWindowsResponse {
             windows,
@@ -1255,6 +1268,87 @@ pub(super) fn run_list_windows(
         });
     }
     write_lines_output(&lines)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliWindowListSortOrder {
+    Index,
+    Name,
+    Size,
+    Activity,
+    Creation,
+    ExplicitIndex,
+}
+
+impl CliWindowListSortOrder {
+    fn parse(value: Option<&str>) -> Result<Self, ExitFailure> {
+        match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            None | Some("") => Ok(Self::Index),
+            Some("index" | "order") => Ok(Self::ExplicitIndex),
+            Some("name" | "title") => Ok(Self::Name),
+            Some("size") => Ok(Self::Size),
+            Some("activity") => Ok(Self::Activity),
+            Some("creation") => Ok(Self::Creation),
+            Some(_) => Err(ExitFailure::new(
+                1,
+                rmux_core::INVALID_SORT_ORDER.to_owned(),
+            )),
+        }
+    }
+
+    const fn is_explicit(self) -> bool {
+        !matches!(self, Self::Index)
+    }
+}
+
+fn sort_all_session_window_entries(
+    windows: &mut [WindowListEntry],
+    sort_order: Option<&str>,
+    reversed: bool,
+) -> Result<(), ExitFailure> {
+    let sort_order = CliWindowListSortOrder::parse(sort_order)?;
+    if !sort_order.is_explicit() {
+        return Ok(());
+    }
+    windows.sort_by(|left, right| {
+        let primary = match sort_order {
+            CliWindowListSortOrder::Index | CliWindowListSortOrder::ExplicitIndex => left
+                .target
+                .session_name()
+                .as_str()
+                .cmp(right.target.session_name().as_str())
+                .then_with(|| left.target.window_index().cmp(&right.target.window_index())),
+            CliWindowListSortOrder::Name => stable_window_entry_name_cmp(left, right),
+            CliWindowListSortOrder::Size => {
+                (left.size.cols, left.size.rows).cmp(&(right.size.cols, right.size.rows))
+            }
+            CliWindowListSortOrder::Activity | CliWindowListSortOrder::Creation => left
+                .target
+                .session_name()
+                .as_str()
+                .cmp(right.target.session_name().as_str())
+                .then_with(|| left.target.window_index().cmp(&right.target.window_index())),
+        };
+        let ordering = primary
+            .then_with(|| stable_window_entry_name_cmp(left, right))
+            .then_with(|| {
+                left.target
+                    .session_name()
+                    .as_str()
+                    .cmp(right.target.session_name().as_str())
+            })
+            .then_with(|| left.target.window_index().cmp(&right.target.window_index()));
+        if reversed {
+            ordering.reverse()
+        } else {
+            ordering
+        }
+    });
+    Ok(())
+}
+
+fn stable_window_entry_name_cmp(left: &WindowListEntry, right: &WindowListEntry) -> Ordering {
+    left.name.cmp(&right.name)
 }
 
 fn list_windows_server_format(

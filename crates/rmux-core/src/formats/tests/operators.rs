@@ -417,6 +417,14 @@ fn repeat_modifier_matches_tmux_3_7() {
         render_template("#{R: ,#{n:#{session_name}}}", &StaticWindowValues),
         "     "
     );
+    assert_eq!(
+        render_template("#{R:0123456789,1000}", &StaticWindowValues).len(),
+        10_000
+    );
+    assert_eq!(
+        render_template("#{R:0123456789,1001}", &StaticWindowValues),
+        ""
+    );
 }
 
 #[test]

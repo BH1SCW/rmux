@@ -93,6 +93,9 @@ pub(crate) fn run_show_options(
 ) -> Result<i32, ExitFailure> {
     let command_name = command.command_name();
     let quiet = args.quiet;
+    if matches!(command, ShowOptionsCommandKind::ShowOptions) && args.global && args.pane {
+        return Ok(0);
+    }
     let scope = match resolve_show_options_scope(command, &args) {
         Ok(scope) => scope,
         Err(error) if quiet && quiet_option_failure(&error) => return Ok(0),

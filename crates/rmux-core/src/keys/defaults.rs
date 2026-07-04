@@ -87,6 +87,7 @@ pub(crate) const DEFAULT_BINDING_STRINGS: &[&str] = &[
     "bind -N 'Prompt for window index to select' \"'\" { command-prompt -T window-target -pindex { select-window -t ':%%' } }",
     "bind -N 'Switch to previous client' ( { switch-client -p }",
     "bind -N 'Switch to next client' ) { switch-client -n }",
+    "bind -N 'New floating pane' * { new-pane }",
     "bind -N 'Rename current window' , { command-prompt -I'#W' { rename-window -- '%%' } }",
     "bind -N 'Delete the most recent paste buffer' - { delete-buffer }",
     "bind -N 'Move the current window' . { command-prompt -T target { move-window -t '%%' } }",

@@ -311,9 +311,11 @@ fn resolve_hook_scope(request: HookScopeRequest<'_>) -> Result<ScopeSelector, Rm
         (false, false, None) if run_immediately => Ok(ScopeSelector::Session(
             implicit_session_name(sessions, find_context, command)?,
         )),
-        (false, false, None) => Err(RmuxError::Server(format!(
-            "{command} requires -g or a target"
-        ))),
+        (false, false, None) => Ok(ScopeSelector::Session(implicit_session_name(
+            sessions,
+            find_context,
+            command,
+        )?)),
         (true, true, _) => unreachable!("validated conflicting hook scope flags"),
     }?;
     rmux_core::validate_hook_registration(hook, &scope)?;

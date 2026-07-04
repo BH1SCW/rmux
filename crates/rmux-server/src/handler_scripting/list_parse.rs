@@ -8,7 +8,7 @@ use rmux_proto::{
 
 use crate::pane_terminals::session_not_found;
 
-use super::tokens::CommandTokens;
+use super::tokens::{parse_compact_flag_cluster, CommandTokens, CompactFlag};
 use super::values::{missing_argument, unsupported_flag};
 use super::{implicit_session_name, parse_session_name};
 
@@ -160,11 +160,31 @@ pub(super) fn parse_queued_list_panes_all(
             "-f" => filter = Some(args.required("-f filter")?),
             "-O" => sort_order = Some(args.required("-O order")?),
             "-r" => reversed = true,
-            flag if flag.starts_with('-') && compact_list_panes_all_flags(flag) => {
-                all_sessions = true;
-                reversed |= flag.contains('r');
+            flag if flag.starts_with('-') => {
+                let Some(flags) = parse_compact_flag_cluster(flag, "asr", "FfOt") else {
+                    return Ok(None);
+                };
+                for flag in flags {
+                    match flag {
+                        CompactFlag::Bare('a') => all_sessions = true,
+                        CompactFlag::Bare('s') => {}
+                        CompactFlag::Bare('r') => reversed = true,
+                        value @ CompactFlag::Value { flag: 'F', .. } => {
+                            format = Some(value.value_or_next(&mut args, "-F format")?)
+                        }
+                        value @ CompactFlag::Value { flag: 'f', .. } => {
+                            filter = Some(value.value_or_next(&mut args, "-f filter")?)
+                        }
+                        value @ CompactFlag::Value { flag: 'O', .. } => {
+                            sort_order = Some(value.value_or_next(&mut args, "-O order")?)
+                        }
+                        value @ CompactFlag::Value { flag: 't', .. } => {
+                            let _ = value.value_or_next(&mut args, "-t target")?;
+                        }
+                        _ => return Ok(None),
+                    }
+                }
             }
-            flag if flag.starts_with('-') => return Ok(None),
             _ => return Ok(None),
         }
     }
@@ -175,13 +195,6 @@ pub(super) fn parse_queued_list_panes_all(
         sort_order,
         reversed,
     }))
-}
-
-fn compact_list_panes_all_flags(flag: &str) -> bool {
-    let Some(rest) = flag.strip_prefix('-') else {
-        return false;
-    };
-    !rest.is_empty() && rest.chars().all(|ch| matches!(ch, 'a' | 's' | 'r')) && rest.contains('a')
 }
 
 fn implicit_list_panes_target(

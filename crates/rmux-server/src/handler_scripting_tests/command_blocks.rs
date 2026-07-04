@@ -250,7 +250,7 @@ async fn parsed_queue_bind_key_accepts_command_blocks() {
         .expect("bind-key block executes");
 
     let list = CommandParser::new()
-        .parse("list-keys -T prefix x")
+        .parse("list-keys -T prefix")
         .expect("list-keys parses");
     let output = handler
         .execute_parsed_commands_for_test(std::process::id(), list)

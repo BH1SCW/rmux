@@ -491,6 +491,9 @@ where
     let Some(capacity) = unit.len().checked_mul(count) else {
         return String::new();
     };
+    if capacity > FORMAT_PADDING_LIMIT {
+        return String::new();
+    }
     let mut repeated = String::with_capacity(capacity);
     for _ in 0..count {
         repeated.push_str(&unit);

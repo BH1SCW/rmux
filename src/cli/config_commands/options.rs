@@ -1,6 +1,6 @@
 use rmux_client::Connection;
 use rmux_proto::types::OptionScopeSelector;
-use rmux_proto::{PaneTarget, ResolveTargetType, SetOptionMode, Target, WindowTarget};
+use rmux_proto::{PaneTarget, ResolveTargetType, SessionName, SetOptionMode, Target, WindowTarget};
 
 #[path = "options/show_scope.rs"]
 mod show_scope;
@@ -196,6 +196,33 @@ fn resolve_set_option_scope(
         .is_some_and(|base| base.starts_with('@'));
     let supports_scope =
         |scope: &OptionScopeSelector| option_name_supports_scope(request.option, scope);
+
+    if request.global
+        && !is_user
+        && request.pane
+        && !request.server
+        && !request.window
+        && !force_window
+        && option_name_supports_pane_scope(request.option)
+    {
+        let target = match request.target {
+            Some(target) => resolver.resolve_target(target, ResolveTargetType::Pane)?,
+            None => Target::Pane(resolver.current_pane(request.command.command_name())?),
+        };
+        let Target::Pane(target) = target else {
+            return Err(ExitFailure::new(
+                1,
+                format!(
+                    "{} -p requires a pane target",
+                    request.command.command_name()
+                ),
+            ));
+        };
+        let scope = OptionScopeSelector::Pane(target);
+        if supports_scope(&scope) {
+            return Ok(scope.into());
+        }
+    }
 
     if request.global
         && !is_user
@@ -449,6 +476,11 @@ fn option_name_supports_scope(option: &str, scope: &OptionScopeSelector) -> bool
     rmux_core::resolve_option_name(option)
         .map(|query| query.supports_scope(scope))
         .unwrap_or(false)
+}
+
+fn option_name_supports_pane_scope(option: &str) -> bool {
+    let pane = PaneTarget::new(SessionName::new("_").expect("valid dummy session"), 0);
+    option_name_supports_scope(option, &OptionScopeSelector::Pane(pane))
 }
 
 fn target_type_for_scope(scope: &OptionScopeSelector) -> ResolveTargetType {

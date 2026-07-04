@@ -2,9 +2,9 @@ use rmux_core::{SessionStore, TargetFindContext};
 use rmux_proto::request::Request;
 use rmux_proto::types::OptionScopeSelector;
 use rmux_proto::{
-    OptionName, RmuxError, ScopeSelector, SessionName, SetEnvironmentMode, SetEnvironmentRequest,
-    SetOptionByNameRequest, SetOptionMode, ShowEnvironmentRequest, ShowOptionsRequest, Target,
-    WindowTarget,
+    OptionName, PaneTarget, RmuxError, ScopeSelector, SessionName, SetEnvironmentMode,
+    SetEnvironmentRequest, SetOptionByNameRequest, SetOptionMode, ShowEnvironmentRequest,
+    ShowOptionsRequest, Target, WindowTarget,
 };
 
 use super::targets::{implicit_pane_target, implicit_session_name, implicit_window_target};
@@ -556,6 +556,15 @@ fn resolve_set_option_scope(
         .is_some_and(|base| base.starts_with('@'));
     let supports_scope = |scope: &OptionScopeSelector| option_name_supports_scope(option, scope);
 
+    if global && !is_user && pane && !server && !window && option_name_supports_pane_scope(option) {
+        if let Some(Target::Pane(target)) = target.clone() {
+            let scope = OptionScopeSelector::Pane(target);
+            if supports_scope(&scope) {
+                return Ok(scope.into());
+            }
+        }
+    }
+
     if global && !is_user && (server || pane || window) {
         let scope = rmux_core::default_global_scope_for_option_name(option)?;
         if supports_scope(&scope) {
@@ -730,6 +739,11 @@ fn option_name_supports_scope(option: &str, scope: &OptionScopeSelector) -> bool
     rmux_core::resolve_option_name(option)
         .map(|query| query.supports_scope(scope))
         .unwrap_or(false)
+}
+
+fn option_name_supports_pane_scope(option: &str) -> bool {
+    let pane = PaneTarget::new(SessionName::new("_").expect("valid dummy session"), 0);
+    option_name_supports_scope(option, &OptionScopeSelector::Pane(pane))
 }
 
 enum ResolvedSetOptionScope {

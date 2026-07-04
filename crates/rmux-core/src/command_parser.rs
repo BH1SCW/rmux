@@ -134,11 +134,20 @@ impl ParsedCommands {
     /// Converts the parsed commands back to a tmux-style command string.
     #[must_use]
     pub fn to_tmux_string(&self) -> String {
-        self.commands
-            .iter()
-            .map(ParsedCommand::to_tmux_string)
-            .collect::<Vec<_>>()
-            .join(" ; ")
+        let mut rendered = String::new();
+        let mut previous_line = None;
+        for command in &self.commands {
+            if !rendered.is_empty() {
+                if previous_line.is_some_and(|line| line != command.line()) {
+                    rendered.push_str(" ;; ");
+                } else {
+                    rendered.push_str(" ; ");
+                }
+            }
+            rendered.push_str(&command.to_tmux_string());
+            previous_line = Some(command.line());
+        }
+        rendered
     }
 
     /// Converts the parsed commands to a command string suitable for

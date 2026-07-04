@@ -582,6 +582,15 @@ fn set_option_positionals_before_separator(arguments: &[String]) -> usize {
             continue;
         }
         if argument.starts_with('-') && argument.len() > 1 {
+            let flags = &argument[1..];
+            if let Some((offset, flag)) = flags.char_indices().find(|(_, flag)| *flag == 't') {
+                index += if offset + flag.len_utf8() == flags.len() {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
             index += 1;
             continue;
         }

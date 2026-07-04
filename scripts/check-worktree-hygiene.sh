@@ -29,6 +29,17 @@ if [ -n "$untracked_sockets" ]; then
   printf '%s\n' "$untracked_sockets" >&2
 fi
 
+filesystem_sockets="$(
+  find . \
+    \( -path ./.git -o -path ./target -o -path './target-*' \) -prune -o \
+    -type s \( -name '*.sock' -o -name '*.socket' \) \
+    -print
+)"
+if [ -n "$filesystem_sockets" ]; then
+  report_failure "socket files are forbidden in the worktree:"
+  printf '%s\n' "$filesystem_sockets" >&2
+fi
+
 if [ "${RMUX_STRICT_WORKTREE_HYGIENE:-0}" = "1" ]; then
   strict_matches="$(
     find . \
