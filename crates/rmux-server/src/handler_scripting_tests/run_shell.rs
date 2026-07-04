@@ -11,7 +11,7 @@ async fn run_shell_foreground_returns_stdout_like_tmux() {
     assert_eq!(
         response,
         Response::RunShell(RunShellResponse::from_output_and_exit_status(
-            rmux_proto::CommandOutput::from_stdout(b"hello".to_vec()),
+            rmux_proto::CommandOutput::from_stdout(b"hello\n".to_vec()),
             0,
         ))
     );
@@ -62,7 +62,7 @@ async fn run_shell_stderr_output_flag_merges_stdout_and_stderr_like_tmux() {
     let output = response
         .command_output()
         .expect("run-shell -E returns stdout and stderr output");
-    assert_eq!(output.stdout(), b"outerr");
+    assert_eq!(output.stdout(), b"outerr\n");
     match response {
         Response::RunShell(response) => assert_eq!(response.exit_status(), Some(0)),
         other => panic!("expected RunShell response, got {other:?}"),

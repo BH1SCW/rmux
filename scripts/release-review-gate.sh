@@ -103,6 +103,7 @@ run_step "perf comparator" \
     --fail-on-regression \
     --json-out "$target_dir/perf-baseline-self-diff.json"
 run_step "perf comparator self-test" python3 scripts/perf-diff.py --self-test
+run_step "worktree hygiene" scripts/check-worktree-hygiene.sh
 run_step "platform neutrality" scripts/check-platform-neutrality.sh
 run_step "workspace clippy" \
   cargo clippy --workspace --all-targets --locked -- -D warnings

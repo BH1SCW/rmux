@@ -449,7 +449,7 @@ fn colour_is_unset(colour: Colour) -> bool {
     matches!(colour, COLOUR_DEFAULT | COLOUR_TERMINAL | COLOUR_NONE)
 }
 
-fn style_sgr_bytes(style: &Style, use_fill_background: bool) -> Vec<u8> {
+pub(crate) fn style_sgr_bytes(style: &Style, use_fill_background: bool) -> Vec<u8> {
     let mut params = Vec::new();
     for code in attr_sgr_codes(style.cell.attr) {
         params.push(sgr_code_text(code));

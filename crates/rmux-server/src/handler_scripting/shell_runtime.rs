@@ -190,7 +190,12 @@ impl RequestHandler {
             .await?;
         let output = run_shell_foreground(command.clone(), &profile, request.show_stderr).await?;
         let exit_status = shell_exit_status(&output.status);
-        let stdout = run_shell_stdout_for_response(output.stdout, &command, exit_status);
+        let stdout = run_shell_stdout_for_response(
+            output.stdout,
+            &command,
+            exit_status,
+            shell_exit_signal(&output.status),
+        );
         let output = (!stdout.is_empty()).then(|| CommandOutput::from_stdout(stdout));
         Ok(RunShellTaskOutput::Shell {
             output,
@@ -494,12 +499,14 @@ impl RequestHandler {
                 return Ok(QueueCommandAction::Normal {
                     output: None,
                     error: Some(error),
+                    source_file_error: None,
                     exit_status: None,
                 });
             }
             return Ok(QueueCommandAction::Normal {
                 output: None,
                 error: None,
+                source_file_error: None,
                 exit_status: None,
             });
         }
@@ -553,6 +560,7 @@ impl RequestHandler {
             return Ok(QueueCommandAction::Normal {
                 output: None,
                 error: None,
+                source_file_error: None,
                 exit_status: None,
             });
         };
@@ -571,6 +579,7 @@ impl RequestHandler {
             )],
             output: None,
             error: None,
+            source_file_error: None,
             exit_status: None,
         })
     }
@@ -764,12 +773,34 @@ fn shell_exit_status(status: &std::process::ExitStatus) -> i32 {
     }
 }
 
-fn run_shell_stdout_for_response(mut stdout: Vec<u8>, command: &str, exit_status: i32) -> Vec<u8> {
+fn shell_exit_signal(status: &std::process::ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        status.signal()
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        None
+    }
+}
+
+fn run_shell_stdout_for_response(
+    mut stdout: Vec<u8>,
+    command: &str,
+    exit_status: i32,
+    signal: Option<i32>,
+) -> Vec<u8> {
+    if !stdout.is_empty() && !stdout.ends_with(b"\n") {
+        stdout.push(b'\n');
+    }
     if exit_status == 0 {
         return stdout;
     }
-    if !stdout.is_empty() && !stdout.ends_with(b"\n") {
-        stdout.push(b'\n');
+    if let Some(signal) = signal {
+        stdout.extend_from_slice(format!("'{command}' terminated by signal {signal}\n").as_bytes());
+        return stdout;
     }
     stdout.extend_from_slice(format!("'{command}' returned {exit_status}\n").as_bytes());
     stdout

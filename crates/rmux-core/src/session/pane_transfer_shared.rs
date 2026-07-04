@@ -93,7 +93,7 @@ fn swapped_window_last_pane_id(
     active_before_id: PaneId,
     last_before_id: Option<PaneId>,
     outgoing_pane_id: PaneId,
-    incoming_pane_id: PaneId,
+    _incoming_pane_id: PaneId,
     selects_incoming: bool,
 ) -> Option<PaneId> {
     if selects_incoming {
@@ -104,9 +104,7 @@ fn swapped_window_last_pane_id(
     }
 
     match last_before_id {
-        Some(last_pane_id) if last_pane_id == outgoing_pane_id => {
-            Some(incoming_pane_id).filter(|pane_id| *pane_id != active_before_id)
-        }
+        Some(last_pane_id) if last_pane_id == outgoing_pane_id => None,
         other => other,
     }
 }

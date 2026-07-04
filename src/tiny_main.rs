@@ -980,7 +980,8 @@ fn run_kill_server(socket_path: &Path) -> Result<i32, String> {
     match probe_kill_server_compatible(&mut connection) {
         Ok(()) => {}
         Err(error) if kill_server_connection_closed(&error) => return Ok(0),
-        Err(error) if unsupported_wire_version(&error) => {
+        #[cfg(not(windows))]
+        Err(error) if legacy_wire_v1_fallback_applies(&error) => {
             return run_legacy_wire_v1_kill_server(socket_path);
         }
         Err(error) => return Err(error.to_string()),
@@ -1012,7 +1013,7 @@ fn run_kill_server(socket_path: &Path) -> Result<i32, String> {
             wait_for_killed_server_socket_cleanup(socket_path);
             Ok(0)
         }
-        Err(error) if unsupported_wire_version(&error) => {
+        Err(error) if legacy_wire_v1_fallback_applies(&error) => {
             run_legacy_wire_v1_kill_server(socket_path)
         }
         Err(error) => Err(error.to_string()),
@@ -1395,10 +1396,11 @@ fn kill_server_connection_closed(error: &ClientError) -> bool {
         )
 }
 
-fn unsupported_wire_version(error: &ClientError) -> bool {
+#[cfg(not(windows))]
+fn legacy_wire_v1_fallback_applies(error: &ClientError) -> bool {
     matches!(
         error,
-        ClientError::Protocol(RmuxError::UnsupportedWireVersion { .. })
+        ClientError::Protocol(RmuxError::UnsupportedWireVersion { got, .. }) if *got <= 1
     )
 }
 

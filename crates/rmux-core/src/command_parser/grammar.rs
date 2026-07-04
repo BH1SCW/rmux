@@ -9,9 +9,9 @@ use super::{
 // (parse_condition) both re-enter parse_until, so without a cap an attacker can
 // nest either one arbitrarily deep and overflow the stack (a SIGABRT DoS reachable
 // from control-mode). Cap the shared recursion node and fail closed with a parse
-// error well before the native stack is exhausted. 256 is far beyond any real
-// config yet leaves ample stack headroom.
-const MAX_NESTING_DEPTH: usize = 256;
+// error well before the native stack is exhausted. Keep this below the known
+// 2 MiB worker-stack overflow range for later recursive tree passes too.
+const MAX_NESTING_DEPTH: usize = 64;
 
 pub(super) struct GrammarParser<'a> {
     lexer: Lexer<'a>,

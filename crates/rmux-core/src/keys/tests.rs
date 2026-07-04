@@ -183,6 +183,27 @@ fn default_store_matches_tmux37_status_and_pane_menu_rows() {
 }
 
 #[test]
+fn default_key_string_format_exposes_unescaped_key_names() {
+    let store = KeyBindingStore::default();
+    let prefix_bindings = store.list_bindings(Some("prefix"), KeyBindingSortOrder::Key, false);
+
+    for key in ["\"", "#", "$", "'", ";"] {
+        assert!(
+            prefix_bindings
+                .iter()
+                .any(|binding| binding.key_string() == key),
+            "missing unescaped prefix key string {key:?}"
+        );
+    }
+    assert!(
+        !prefix_bindings
+            .iter()
+            .any(|binding| matches!(binding.key_string(), "\\\"" | "\\#" | "\\$" | "\\'" | "\\;")),
+        "default key_string values must not expose command-line escaping"
+    );
+}
+
+#[test]
 fn reset_restores_defaults_from_snapshot() {
     let mut store = KeyBindingStore::default();
     let original = store

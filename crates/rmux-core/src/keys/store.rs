@@ -518,7 +518,7 @@ fn display_bindings(table: &KeyBindingTable, binding: KeyBinding) -> Vec<KeyBind
         .map(|display| KeyBindingDisplay {
             table_name: table.name.clone(),
             binding: binding.clone(),
-            key_string: display.key_string.to_owned(),
+            key_string: display.key_string,
             command_string: display.command_string.to_owned(),
             default_index: Some(display.index),
         })

@@ -184,8 +184,8 @@ fn tmux_compat_key_tables_and_list_keys_exact_surface_when_frozen_tmux_is_availa
     assert_eq!(list_keys.tmux.timed_out, list_keys.rmux.timed_out);
     assert_eq!(list_keys.tmux.stderr, list_keys.rmux.stderr);
     assert_eq!(
-        drop_frozen_mirrored_layout_bindings(&list_keys.tmux.stdout),
-        list_keys.rmux.stdout
+        drop_deferred_new_pane_binding(&list_keys.tmux.stdout_string()).as_bytes(),
+        list_keys.rmux.stdout.as_slice()
     );
     assert_run_metadata(
         &list_keys,

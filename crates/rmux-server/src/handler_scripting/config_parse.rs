@@ -556,7 +556,17 @@ fn resolve_set_option_scope(
         .is_some_and(|base| base.starts_with('@'));
     let supports_scope = |scope: &OptionScopeSelector| option_name_supports_scope(option, scope);
 
-    if !is_user && pane {
+    if global && !is_user && (server || pane || window) {
+        let scope = rmux_core::default_global_scope_for_option_name(option)?;
+        if supports_scope(&scope) {
+            return Ok(scope.into());
+        }
+        return Err(RmuxError::Server(
+            "global scope is not supported for this option".to_owned(),
+        ));
+    }
+
+    if !global && !is_user && pane {
         if let Some(Target::Pane(target)) = target.clone() {
             let scope = OptionScopeSelector::Pane(target);
             if supports_scope(&scope) {

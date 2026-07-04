@@ -6,6 +6,9 @@
 //! This crate models sessions, windows, panes, layout geometry, and exact
 //! target resolution without any OS, network, or process integration.
 
+/// tmux-compatible message for invalid `-O` sort-order arguments.
+pub const INVALID_SORT_ORDER: &str = "invalid sort order";
+
 mod box_lines;
 mod buffers;
 pub mod command_parser;

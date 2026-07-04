@@ -307,6 +307,7 @@ fn resolve_hook_scope(request: HookScopeRequest<'_>) -> Result<ScopeSelector, Rm
         ))),
         (false, true, None) => Err(RmuxError::Server(format!("{command} -p requires a target"))),
         (false, false, Some(target)) => resolve_natural_hook_scope(command, hook, target, sessions),
+        (false, false, None) if run_immediately && sessions.is_empty() => Ok(ScopeSelector::Global),
         (false, false, None) if run_immediately => Ok(ScopeSelector::Session(
             implicit_session_name(sessions, find_context, command)?,
         )),

@@ -1211,7 +1211,13 @@ pub(super) fn run_list_windows(
     let mut windows = Vec::new();
     for target in targets {
         let response = connection
-            .list_windows(target, format.clone())
+            .list_windows_with_options(
+                target,
+                format.clone(),
+                args.filter.clone(),
+                args.sort_order.clone(),
+                args.reversed,
+            )
             .map_err(ExitFailure::from_client)?;
         match response {
             Response::ListWindows(mut response) => {

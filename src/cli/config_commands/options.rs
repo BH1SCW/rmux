@@ -197,10 +197,44 @@ fn resolve_set_option_scope(
     let supports_scope =
         |scope: &OptionScopeSelector| option_name_supports_scope(request.option, scope);
 
-    if matches!(request.command, SetOptionCommandKind::SetOption)
-        && !request.global
+    if request.global
         && !is_user
-        && (request.server || request.pane || request.window)
+        && (request.server || request.pane || request.window || force_window)
+    {
+        let scope = rmux_core::default_global_scope_for_option_name(request.option)
+            .map_err(|error| ExitFailure::new(1, error.to_string()))?;
+        if supports_scope(&scope) {
+            return Ok(scope.into());
+        }
+        return Err(ExitFailure::new(
+            1,
+            "global scope is not supported for this option",
+        ));
+    }
+
+    if !request.global && !is_user && request.pane {
+        let target = match request.target {
+            Some(target) => resolver.resolve_target(target, ResolveTargetType::Pane)?,
+            None => Target::Pane(resolver.current_pane(request.command.command_name())?),
+        };
+        let Target::Pane(target) = target else {
+            return Err(ExitFailure::new(
+                1,
+                format!(
+                    "{} -p requires a pane target",
+                    request.command.command_name()
+                ),
+            ));
+        };
+        let scope = OptionScopeSelector::Pane(target);
+        if supports_scope(&scope) {
+            return Ok(scope.into());
+        }
+    }
+
+    if !request.global
+        && !is_user
+        && (request.server || request.pane || request.window || force_window)
     {
         let scope = resolve_natural_known_set_option_scope(
             request.option,

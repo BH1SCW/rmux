@@ -237,7 +237,7 @@ async fn source_file_verbose_execution_errors_go_to_stderr() {
     );
     assert_eq!(
         std::str::from_utf8(response.stderr()).expect("stderr is UTF-8"),
-        format!("{}:1: invalid option: xyzzy\n", config.display())
+        "invalid option: xyzzy\n"
     );
 }
 
@@ -269,7 +269,7 @@ async fn source_file_read_diagnostics_do_not_move_execution_errors_to_stdout() {
         "stderr should include directory read diagnostic: {stderr:?}"
     );
     assert!(
-        stderr.contains("b.conf:1: invalid option: xyzzy"),
+        stderr.contains("invalid option: xyzzy"),
         "stderr should include execution error: {stderr:?}"
     );
 }
@@ -936,12 +936,14 @@ async fn source_file_nested_limit_reports_too_many_nested_files() {
         ))
         .await;
 
-    let Response::Error(error) = response else {
-        panic!("source-file should report recursion limit, got {response:?}");
+    let Response::SourceFile(response) = response else {
+        panic!("source-file should report recursion limit on stderr, got {response:?}");
     };
+    assert_eq!(response.exit_status(), Some(1));
+    let error = std::str::from_utf8(response.stderr()).expect("stderr is UTF-8");
     assert!(
-        error.error.to_string().contains("too many nested files"),
-        "unexpected error: {:?}",
+        error.contains("too many nested files"),
+        "unexpected error: {}",
         error
     );
 }
@@ -1152,17 +1154,12 @@ async fn source_file_continues_after_non_quiet_legacy_option_lookup_errors() {
         ))
         .await;
 
-    let Response::Error(error) = response else {
-        panic!("non-quiet legacy option should report an error, got {response:?}");
+    let Response::SourceFile(response) = response else {
+        panic!("non-quiet legacy option should report stderr, got {response:?}");
     };
-    assert!(
-        error
-            .error
-            .to_string()
-            .contains("invalid option: status-utf8"),
-        "{}",
-        error.error
-    );
+    assert_eq!(response.exit_status(), Some(1));
+    let error = std::str::from_utf8(response.stderr()).expect("stderr is UTF-8");
+    assert!(error.contains("invalid option: status-utf8"), "{}", error);
 
     for name in ["@before_legacy_error", "@after_legacy_error"] {
         assert_eq!(
@@ -1244,14 +1241,12 @@ async fn source_file_set_option_quiet_does_not_suppress_bad_values() {
         ))
         .await;
 
-    let Response::Error(error) = response else {
-        panic!("bad option value should remain an error, got {response:?}");
+    let Response::SourceFile(response) = response else {
+        panic!("bad option value should remain stderr, got {response:?}");
     };
-    assert!(
-        error.error.to_string().contains("unknown value: maybe"),
-        "{}",
-        error.error
-    );
+    assert_eq!(response.exit_status(), Some(1));
+    let error = std::str::from_utf8(response.stderr()).expect("stderr is UTF-8");
+    assert!(error.contains("unknown value: maybe"), "{}", error);
     let state = handler.state.lock().await;
     assert_eq!(
         state.options.global_value(OptionName::BaseIndex),

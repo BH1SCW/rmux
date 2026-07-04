@@ -26,8 +26,11 @@ fn show_options_lines_render_names_or_values_for_the_selected_scope() {
             Some("terminal-overrides"),
             false,
         )
-        .expect("show empty option succeeds");
-    assert_eq!(server_lines, vec!["terminal-overrides".to_owned()]);
+        .expect("show terminal-overrides succeeds");
+    assert_eq!(
+        server_lines,
+        vec!["terminal-overrides[0] linux*:AX@".to_owned()]
+    );
 
     let values = store
         .show_options_lines(&OptionScopeSelector::Session(alpha), true)

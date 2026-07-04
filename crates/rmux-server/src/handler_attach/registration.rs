@@ -171,6 +171,7 @@ impl RequestHandler {
             );
         }
         drop(active_attach);
+        self.bump_active_attach_epoch();
 
         if let Some(table_name) = replaced_key_table {
             let mut state = self.state.lock().await;
@@ -211,6 +212,9 @@ impl RequestHandler {
                 (None, None, None, false)
             }
         };
+        if removed_session.is_some() {
+            self.bump_active_attach_epoch();
+        }
         super::terminate_overlay_job(removed_overlay);
         if let Some(table_name) = removed_key_table {
             let mut state = self.state.lock().await;

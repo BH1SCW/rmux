@@ -6,7 +6,6 @@ use rmux_client::{connect, ClientError, Connection, StartServerError};
 #[cfg(not(windows))]
 use rmux_client::{connect_or_absent, ConnectResult};
 use rmux_proto::ListSessionsRequest;
-#[cfg(not(windows))]
 use rmux_proto::RmuxError;
 #[cfg(windows)]
 use rmux_proto::CAPABILITY_DAEMON_STATUS;
@@ -58,7 +57,8 @@ pub(super) fn run_kill_server(socket_path: &Path) -> Result<i32, ExitFailure> {
     match probe_kill_server_compatible(&mut connection) {
         Ok(()) => {}
         Err(error) if kill_server_connection_closed(&error) => return Ok(0),
-        Err(error) if unsupported_wire_version(&error) => {
+        #[cfg(not(windows))]
+        Err(error) if legacy_wire_v1_fallback_applies(&error) => {
             return run_legacy_wire_v1_kill_server(socket_path);
         }
         Err(error) => return Err(ExitFailure::from_client(error)),
@@ -88,7 +88,7 @@ pub(super) fn run_kill_server(socket_path: &Path) -> Result<i32, ExitFailure> {
             wait_for_killed_server_socket_cleanup(socket_path);
             Ok(0)
         }
-        Err(error) if unsupported_wire_version(&error) => {
+        Err(error) if legacy_wire_v1_fallback_applies(&error) => {
             run_legacy_wire_v1_kill_server(socket_path)
         }
         Err(error) => Err(ExitFailure::from_client(error)),
@@ -200,9 +200,9 @@ fn kill_server_connection_closed(error: &ClientError) -> bool {
 }
 
 #[cfg(not(windows))]
-fn unsupported_wire_version(error: &ClientError) -> bool {
+fn legacy_wire_v1_fallback_applies(error: &ClientError) -> bool {
     matches!(
         error,
-        ClientError::Protocol(RmuxError::UnsupportedWireVersion { .. })
+        ClientError::Protocol(RmuxError::UnsupportedWireVersion { got, .. }) if *got <= 1
     )
 }

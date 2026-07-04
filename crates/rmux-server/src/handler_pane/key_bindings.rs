@@ -126,7 +126,7 @@ impl RequestHandler {
                 Some(value) => value,
                 None => {
                     return Response::Error(ErrorResponse {
-                        error: RmuxError::Server(format!("invalid sort order: {value}")),
+                        error: RmuxError::Server(rmux_core::INVALID_SORT_ORDER.to_owned()),
                     });
                 }
             },

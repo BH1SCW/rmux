@@ -521,8 +521,10 @@ fn set_option_scope(
                 's' => scopes.server = true,
                 'w' | 'U' => scopes.window = true,
                 'p' => scopes.pane = true,
-                't' if chars.peek().is_none() => {
-                    index += 1;
+                't' => {
+                    if chars.peek().is_none() {
+                        index += 1;
+                    }
                     break;
                 }
                 _ => {}

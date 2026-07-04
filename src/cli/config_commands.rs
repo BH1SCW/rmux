@@ -252,7 +252,7 @@ mod tests {
         parse_target_spec, SetEnvironmentArgs, SetOptionArgs, SetOptionCommandKind,
         ShowOptionsArgs, ShowOptionsCommandKind, TargetSpec,
     };
-    use rmux_proto::{OptionScopeSelector, SessionName, WindowTarget};
+    use rmux_proto::{OptionScopeSelector, PaneTarget, SessionName, WindowTarget};
     use std::path::Path;
 
     fn target_spec(value: &str) -> TargetSpec {
@@ -441,6 +441,95 @@ mod tests {
         .expect("set-option -gw resolves");
 
         assert_eq!(resolved.scope, OptionScopeSelector::WindowGlobal);
+    }
+
+    #[test]
+    fn set_option_global_with_scope_flag_uses_named_option_global_root() {
+        for (server, window, pane) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let resolved = resolve_set_option_args(
+                SetOptionCommandKind::SetOption,
+                SetOptionArgs {
+                    server,
+                    window,
+                    pane,
+                    ..global_set_args("status", "off")
+                },
+            )
+            .expect("set-option -g plus scope flag resolves");
+
+            assert_eq!(resolved.scope, OptionScopeSelector::SessionGlobal);
+        }
+    }
+
+    #[test]
+    fn set_option_explicit_pane_scope_wins_for_pane_capable_known_options() {
+        let session = SessionName::new("alpha").expect("valid session");
+        let resolved = resolve_set_option_args(
+            SetOptionCommandKind::SetOption,
+            SetOptionArgs {
+                global: false,
+                server: false,
+                window: false,
+                pane: true,
+                quiet: false,
+                append: false,
+                format: false,
+                only_if_unset: false,
+                unset: false,
+                unset_pane_overrides: false,
+                target: Some(target_spec("alpha:0.1")),
+                option: "window-style".to_owned(),
+                value: Some("bg=red".to_owned()),
+            },
+        )
+        .expect("set-option -p resolves to a pane scope");
+
+        assert_eq!(
+            resolved.scope,
+            OptionScopeSelector::Pane(PaneTarget::with_window(session, 0, 1))
+        );
+    }
+
+    #[test]
+    fn set_window_option_uses_natural_scope_for_session_options() {
+        let resolved = resolve_set_option_args(
+            SetOptionCommandKind::SetWindowOption,
+            SetOptionArgs {
+                global: false,
+                server: false,
+                window: false,
+                pane: false,
+                quiet: false,
+                append: false,
+                format: false,
+                only_if_unset: false,
+                unset: false,
+                unset_pane_overrides: false,
+                target: Some(target_spec("alpha")),
+                option: "status".to_owned(),
+                value: Some("off".to_owned()),
+            },
+        )
+        .expect("set-window-option session option resolves");
+
+        assert_eq!(
+            resolved.scope,
+            OptionScopeSelector::Session(SessionName::new("alpha").expect("valid session"))
+        );
+
+        let resolved = resolve_set_option_args(
+            SetOptionCommandKind::SetWindowOption,
+            SetOptionArgs {
+                ..global_set_args("history-limit", "1234")
+            },
+        )
+        .expect("set-window-option -g session option resolves");
+
+        assert_eq!(resolved.scope, OptionScopeSelector::SessionGlobal);
     }
 
     #[test]

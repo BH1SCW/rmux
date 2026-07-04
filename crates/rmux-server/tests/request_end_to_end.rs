@@ -361,6 +361,9 @@ async fn buffer_capture_and_scripting_requests_round_trip_over_real_socket(
             alternate: false,
             escape_ansi: false,
             escape_sequences: false,
+            include_format: false,
+            hyperlinks: false,
+            line_numbers: false,
             join_wrapped: false,
             use_mode_screen: false,
             preserve_trailing_spaces: false,
@@ -452,7 +455,7 @@ async fn buffer_capture_and_scripting_requests_round_trip_over_real_socket(
                 .expect("run-shell -E returns foreground command output");
             assert_eq!(
                 output.stdout(),
-                b"server-run-shell-output",
+                b"server-run-shell-output\n",
                 "foreground run-shell -E should return stdout like tmux 3.7"
             );
         }
@@ -873,6 +876,9 @@ async fn wait_for_capture(
                 alternate: false,
                 escape_ansi: false,
                 escape_sequences: false,
+                include_format: false,
+                hyperlinks: false,
+                line_numbers: false,
                 join_wrapped: false,
                 use_mode_screen: false,
                 preserve_trailing_spaces: false,

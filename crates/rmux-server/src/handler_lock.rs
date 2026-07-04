@@ -172,6 +172,7 @@ impl RequestHandler {
             .is_err()
         {
             active_attach.remove_attached_client(attach_pid);
+            self.bump_active_attach_epoch();
             return Ok(None);
         }
         Ok(Some(active.session_name.clone()))

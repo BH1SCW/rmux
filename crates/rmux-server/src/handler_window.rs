@@ -126,6 +126,7 @@ impl RequestHandler {
                         success.target.window_index(),
                     );
                 }
+                self.bump_active_attach_epoch();
                 self.queue_inline_hook(
                     HookName::AfterNewWindow,
                     ScopeSelector::Session(session_name.clone()),
@@ -185,6 +186,7 @@ impl RequestHandler {
                     active_attach.forget_window(&removed_window.target);
                 }
             }
+            self.bump_active_attach_epoch();
             for removed_window in removed_windows {
                 let removed_session_name = removed_window.target.session_name().clone();
                 self.emit(LifecycleEvent::WindowUnlinked {
@@ -246,6 +248,8 @@ impl RequestHandler {
                     &session_name,
                     target_window_index,
                 );
+                drop(active_attach);
+                self.bump_active_attach_epoch();
             }
             if window_changed {
                 self.emit(LifecycleEvent::SessionWindowChanged {

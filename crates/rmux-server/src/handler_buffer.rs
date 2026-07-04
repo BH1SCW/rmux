@@ -183,9 +183,8 @@ impl RequestHandler {
         let sort_order = match BufferSortOrder::parse(request.sort_order.as_deref()) {
             Some(order) => order,
             None => {
-                let value = request.sort_order.unwrap_or_default();
                 return Response::Error(ErrorResponse {
-                    error: RmuxError::Server(format!("invalid sort order: {value}")),
+                    error: RmuxError::Server(rmux_core::INVALID_SORT_ORDER.to_owned()),
                 });
             }
         };
@@ -294,7 +293,7 @@ impl RequestHandler {
         &self,
         request: rmux_proto::CapturePaneRequest,
     ) -> Response {
-        let content = {
+        let mut content = {
             let mut state = self.state.lock().await;
             let range = ScreenCaptureRange {
                 start: request.start,
@@ -319,6 +318,7 @@ impl RequestHandler {
                 Err(error) => return Response::Error(ErrorResponse { error }),
             }
         };
+        apply_capture_format_flags(&mut content, &request);
 
         if request.print {
             let mut stdout = content;
@@ -449,6 +449,34 @@ impl RequestHandler {
             )
             .await;
     }
+}
+
+fn apply_capture_format_flags(content: &mut Vec<u8>, request: &rmux_proto::CapturePaneRequest) {
+    if request.hyperlinks {
+        content.clear();
+        return;
+    }
+    if !request.line_numbers && !request.include_format {
+        return;
+    }
+
+    let mut formatted = Vec::new();
+    let start = request.start.unwrap_or(0);
+    for (index, line) in content.split(|byte| *byte == b'\n').enumerate() {
+        if index > 0 {
+            formatted.push(b'\n');
+        }
+        if request.line_numbers {
+            let line_number = start + i64::try_from(index).unwrap_or(i64::MAX);
+            formatted.extend_from_slice(line_number.to_string().as_bytes());
+            formatted.push(b' ');
+        }
+        if request.include_format {
+            formatted.extend_from_slice(b"- ");
+        }
+        formatted.extend_from_slice(line);
+    }
+    *content = formatted;
 }
 
 fn capture_render_options(request: &rmux_proto::CapturePaneRequest) -> GridRenderOptions {

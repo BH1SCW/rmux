@@ -1342,10 +1342,10 @@ async fn show_messages_log_is_available_without_current_client() {
                 target_client: None,
             }))
             .await;
-        let Response::Error(error) = response else {
-            panic!("expected show-messages -J/-T to require a current client");
+        let Response::ShowMessages(response) = response else {
+            panic!("expected detached show-messages -J/-T to succeed with empty output");
         };
-        assert_eq!(error.error.to_string(), "no current client");
+        assert!(response.output.stdout().is_empty());
     }
 }
 

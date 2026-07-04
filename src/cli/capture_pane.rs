@@ -20,6 +20,9 @@ pub(super) struct PendingCapturePaneRequest {
     alternate: bool,
     escape_ansi: bool,
     escape_sequences: bool,
+    include_format: bool,
+    hyperlinks: bool,
+    line_numbers: bool,
     join_wrapped: bool,
     use_mode_screen: bool,
     preserve_trailing_spaces: bool,
@@ -33,18 +36,6 @@ pub(super) struct PendingCapturePaneRequest {
 pub(super) fn capture_pane_request(
     args: CapturePaneArgs,
 ) -> Result<PendingCapturePaneRequest, ExitFailure> {
-    for (flag, enabled) in [
-        ("-F", args.include_format),
-        ("-H", args.hyperlinks),
-        ("-L", args.line_numbers),
-    ] {
-        if enabled {
-            return Err(ExitFailure::new(
-                1,
-                format!("command capture-pane: unknown flag {flag}"),
-            ));
-        }
-    }
     let (start, start_is_absolute) = parse_capture_bound(args.start.as_deref(), "-S")?;
     let (end, end_is_absolute) = parse_capture_bound(args.end.as_deref(), "-E")?;
 
@@ -57,6 +48,9 @@ pub(super) fn capture_pane_request(
         alternate: args.alternate,
         escape_ansi: args.escape_ansi,
         escape_sequences: args.escape_sequences,
+        include_format: args.include_format,
+        hyperlinks: args.hyperlinks,
+        line_numbers: args.line_numbers,
         join_wrapped: args.join_wrapped,
         use_mode_screen: args.use_mode_screen,
         preserve_trailing_spaces: args.preserve_trailing_spaces,
@@ -85,6 +79,9 @@ pub(super) fn build_capture_pane_request(
         alternate: request.alternate,
         escape_ansi: request.escape_ansi,
         escape_sequences: request.escape_sequences,
+        include_format: request.include_format,
+        hyperlinks: request.hyperlinks,
+        line_numbers: request.line_numbers,
         join_wrapped: request.join_wrapped,
         use_mode_screen: request.use_mode_screen,
         preserve_trailing_spaces: request.preserve_trailing_spaces,
@@ -111,6 +108,9 @@ pub(super) fn build_capture_pane_target_action_request(
         alternate: request.alternate,
         escape_ansi: request.escape_ansi,
         escape_sequences: request.escape_sequences,
+        include_format: request.include_format,
+        hyperlinks: request.hyperlinks,
+        line_numbers: request.line_numbers,
         join_wrapped: request.join_wrapped,
         use_mode_screen: request.use_mode_screen,
         preserve_trailing_spaces: request.preserve_trailing_spaces,

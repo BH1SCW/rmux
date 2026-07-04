@@ -202,6 +202,40 @@ async fn parsed_set_option_scope_flags_use_tmux_precedence_and_natural_tables() 
         .await
         .expect("show-options session status executes");
     assert_eq!(output.stdout(), b"off\n");
+
+    let parsed = CommandParser::new()
+        .parse("set-option -wg status on")
+        .expect("set-option -wg known option parses");
+    handler
+        .execute_parsed_commands_for_test(std::process::id(), parsed)
+        .await
+        .expect("set-option -wg known option executes");
+    let shown = CommandParser::new()
+        .parse("show-options -gv status")
+        .expect("show-options global status parses");
+    let output = handler
+        .execute_parsed_commands_for_test(std::process::id(), shown)
+        .await
+        .expect("show-options global status executes");
+    assert_eq!(output.stdout(), b"on\n");
+
+    let parsed = CommandParser::new()
+        .parse("set-option -pg status off")
+        .expect("set-option -pg known option parses");
+    handler
+        .execute_parsed_commands_for_test(std::process::id(), parsed)
+        .await
+        .expect("set-option -pg known option executes");
+    let output = handler
+        .execute_parsed_commands_for_test(
+            std::process::id(),
+            CommandParser::new()
+                .parse("show-options -gv status")
+                .expect("show-options global status parses"),
+        )
+        .await
+        .expect("show-options global status executes");
+    assert_eq!(output.stdout(), b"off\n");
 }
 
 #[tokio::test]

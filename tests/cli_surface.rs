@@ -916,6 +916,50 @@ fn current_target_commands_accept_tmux_style_implicit_defaults() -> Result<(), B
 }
 
 #[test]
+fn direct_cli_list_windows_and_panes_forward_sort_and_reverse() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("direct-list-sort-reverse")?;
+    let _daemon = harness.start_hidden_daemon()?;
+
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha", "-n", "z"])?);
+    assert_success(&harness.run(&["new-window", "-d", "-t", "alpha", "-n", "a"])?);
+    assert_success(&harness.run(&["new-window", "-d", "-t", "alpha", "-n", "m"])?);
+
+    let windows = harness.run(&[
+        "list-windows",
+        "-t",
+        "alpha",
+        "-O",
+        "name",
+        "-F",
+        "#{window_name}",
+    ])?;
+    assert_eq!(windows.status.code(), Some(0));
+    assert!(stderr(&windows).is_empty());
+    assert_eq!(stdout(&windows), "a\nm\nz\n");
+
+    let invalid = harness.run(&["list-windows", "-t", "alpha", "-O", "bogus"])?;
+    assert_eq!(invalid.status.code(), Some(1));
+    assert_eq!(stderr(&invalid), "invalid sort order\n");
+
+    assert_success(&harness.run(&["split-window", "-d", "-t", "alpha:0"])?);
+    let panes = harness.run(&[
+        "list-panes",
+        "-t",
+        "alpha:0",
+        "-O",
+        "index",
+        "-r",
+        "-F",
+        "#{pane_index}",
+    ])?;
+    assert_eq!(panes.status.code(), Some(0));
+    assert!(stderr(&panes).is_empty());
+    assert_eq!(stdout(&panes), "1\n0\n");
+
+    Ok(())
+}
+
+#[test]
 fn capture_pane_invalid_bounds_are_rejected() -> Result<(), Box<dyn Error>> {
     let harness = CliHarness::new("capture-pane-invalid-bounds")?;
     let _daemon = harness.start_hidden_daemon()?;
@@ -2466,7 +2510,7 @@ fn set_option_scalar_mutations_keep_product_semantics() -> Result<(), Box<dyn Er
     assert_eq!(stdout(&exit_empty_window), "off\n");
     let exit_empty = harness.run(&["show-options", "-gqv", "exit-empty"])?;
     assert_eq!(exit_empty.status.code(), Some(0));
-    assert_eq!(stdout(&exit_empty), "on\n");
+    assert_eq!(stdout(&exit_empty), "off\n");
 
     let already_set = harness.run(&["set-option", "-o", "-g", "status", "on"])?;
     assert_eq!(already_set.status.code(), Some(1));

@@ -659,8 +659,7 @@ fn collect_list_pane_output_with_selection(
     let sort_order = match PaneListSortOrder::parse(sort_order) {
         Some(sort_order) => sort_order,
         None if sort_order.is_some() => {
-            let value = sort_order.unwrap_or_default();
-            return Err(RmuxError::Server(format!("invalid sort order: {value}")));
+            return Err(RmuxError::Message(rmux_core::INVALID_SORT_ORDER.to_owned()));
         }
         None => PaneListSortOrder::Index,
     };
@@ -736,6 +735,7 @@ fn collect_list_pane_output_with_selection(
                     window_index: *window_index,
                     pane_index: pane.index(),
                     size: pane.geometry(),
+                    title: render_runtime_template("#{pane_title}", &runtime, false),
                     rendered: render_list_panes_line(&runtime, format),
                 });
                 continue;
@@ -771,6 +771,8 @@ enum PaneListSortOrder {
     ExplicitIndex,
     Name,
     Size,
+    Activity,
+    Creation,
 }
 
 impl PaneListSortOrder {
@@ -780,6 +782,8 @@ impl PaneListSortOrder {
             Some("index" | "order") => Some(Self::ExplicitIndex),
             Some("name" | "title") => Some(Self::Name),
             Some("size") => Some(Self::Size),
+            Some("activity") => Some(Self::Activity),
+            Some("creation") => Some(Self::Creation),
             Some(_) => None,
         }
     }
@@ -793,6 +797,7 @@ struct PaneListLine {
     window_index: u32,
     pane_index: u32,
     size: rmux_core::PaneGeometry,
+    title: String,
     rendered: String,
 }
 
@@ -802,9 +807,12 @@ fn sort_pane_list_lines(rows: &mut [PaneListLine], sort_order: PaneListSortOrder
             PaneListSortOrder::Index | PaneListSortOrder::ExplicitIndex => {
                 (left.window_index, left.pane_index).cmp(&(right.window_index, right.pane_index))
             }
-            PaneListSortOrder::Name => left.rendered.cmp(&right.rendered),
+            PaneListSortOrder::Name => left.title.cmp(&right.title),
             PaneListSortOrder::Size => {
                 (left.size.cols(), left.size.rows()).cmp(&(right.size.cols(), right.size.rows()))
+            }
+            PaneListSortOrder::Activity | PaneListSortOrder::Creation => {
+                (left.window_index, left.pane_index).cmp(&(right.window_index, right.pane_index))
             }
         };
         let primary = if reversed { primary.reverse() } else { primary };

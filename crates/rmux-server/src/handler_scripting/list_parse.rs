@@ -139,6 +139,9 @@ pub(super) fn parse_list_panes(
 #[derive(Debug, Clone)]
 pub(in crate::handler) struct ParsedListPanesAllCommand {
     pub(in crate::handler) format: Option<String>,
+    pub(in crate::handler) filter: Option<String>,
+    pub(in crate::handler) sort_order: Option<String>,
+    pub(in crate::handler) reversed: bool,
 }
 
 pub(super) fn parse_queued_list_panes_all(
@@ -146,27 +149,39 @@ pub(super) fn parse_queued_list_panes_all(
 ) -> Result<Option<ParsedListPanesAllCommand>, RmuxError> {
     let mut all_sessions = false;
     let mut format = None;
+    let mut filter = None;
+    let mut sort_order = None;
+    let mut reversed = false;
 
     while let Some(token) = args.optional() {
         match token.as_str() {
             "-a" => all_sessions = true,
             "-F" => format = Some(args.required("-F format")?),
+            "-f" => filter = Some(args.required("-f filter")?),
+            "-O" => sort_order = Some(args.required("-O order")?),
+            "-r" => reversed = true,
             flag if flag.starts_with('-') && compact_list_panes_all_flags(flag) => {
                 all_sessions = true;
+                reversed |= flag.contains('r');
             }
             flag if flag.starts_with('-') => return Ok(None),
             _ => return Ok(None),
         }
     }
 
-    Ok(all_sessions.then_some(ParsedListPanesAllCommand { format }))
+    Ok(all_sessions.then_some(ParsedListPanesAllCommand {
+        format,
+        filter,
+        sort_order,
+        reversed,
+    }))
 }
 
 fn compact_list_panes_all_flags(flag: &str) -> bool {
     let Some(rest) = flag.strip_prefix('-') else {
         return false;
     };
-    !rest.is_empty() && rest.chars().all(|ch| matches!(ch, 'a' | 's')) && rest.contains('a')
+    !rest.is_empty() && rest.chars().all(|ch| matches!(ch, 'a' | 's' | 'r')) && rest.contains('a')
 }
 
 fn implicit_list_panes_target(

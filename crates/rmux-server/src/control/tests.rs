@@ -190,10 +190,7 @@ async fn eof_on_empty_input_emits_bare_exit() {
         .expect("forward control task joins")
         .expect("forward control succeeds");
 
-    assert_eq!(
-        rendered, b"%exit\n",
-        "EOF must be promoted to a bare %exit with no guard tuple"
-    );
+    assert_initial_control_frame_then_exit(&rendered);
 }
 
 #[tokio::test]
@@ -300,8 +297,10 @@ async fn command_with_more_than_one_thousand_arguments_errors() {
         "oversized MSG_COMMAND should close the block with %error: {rendered:?}"
     );
     assert!(
-        !rendered.contains("%end "),
-        "oversized MSG_COMMAND must not execute successfully: {rendered:?}"
+        !rendered
+            .lines()
+            .any(|line| line.starts_with("%end ") && line.ends_with(" 1")),
+        "oversized MSG_COMMAND must not close the user block with %end: {rendered:?}"
     );
     assert!(
         rendered.ends_with("%exit\n"),
@@ -354,8 +353,10 @@ async fn nested_command_with_more_than_one_thousand_arguments_errors() {
         "oversized nested command should close the block with %error: {rendered:?}"
     );
     assert!(
-        !rendered.contains("%end "),
-        "oversized nested command must not execute successfully: {rendered:?}"
+        !rendered
+            .lines()
+            .any(|line| line.starts_with("%end ") && line.ends_with(" 1")),
+        "oversized nested command must not close the user block with %end: {rendered:?}"
     );
     assert!(
         rendered.ends_with("%exit\n"),
@@ -434,6 +435,72 @@ async fn pending_control_command_waits_for_completion_without_execution_timeout(
     assert!(
         rendered.ends_with("%exit\n"),
         "empty trailing line should close control mode after command completion: {rendered:?}"
+    );
+}
+
+#[tokio::test]
+async fn eof_while_control_command_is_pending_closes_guard_and_exits() {
+    let handler = Arc::new(RequestHandler::new());
+    let (server_stream, mut client_stream) = UnixStream::pair().expect("unix stream pair");
+    let (_shutdown_tx, shutdown_rx) = watch::channel(());
+    let (_server_event_tx, server_event_rx) = mpsc::unbounded_channel();
+    let closing = Arc::new(AtomicBool::new(false));
+    let (shutdown_handle, _shutdown_request_rx) = ShutdownHandle::new();
+    let _requester_access_guard = handler.begin_detached_requester_access(4242, true);
+
+    let control_task = tokio::spawn(forward_control(
+        server_stream,
+        Arc::clone(&handler),
+        4242,
+        b"wait-for control-eof-block\n".to_vec(),
+        shutdown_rx,
+        server_event_rx,
+        ControlLifecycle {
+            closing: Arc::clone(&closing),
+            shutdown_handle,
+        },
+    ));
+
+    let mut begin_prefix = vec![0_u8; 256];
+    let bytes_read = client_stream
+        .read(&mut begin_prefix)
+        .await
+        .expect("control output begins");
+    let begin_prefix =
+        String::from_utf8(begin_prefix[..bytes_read].to_vec()).expect("control output is utf-8");
+    assert!(
+        begin_prefix.contains("%begin "),
+        "expected begin guard in initial output: {begin_prefix:?}"
+    );
+    wait_for_waiter(&handler, "control-eof-block").await;
+
+    client_stream
+        .shutdown()
+        .await
+        .expect("client write half closes");
+
+    let mut remaining = Vec::new();
+    read_control_to_end(&mut client_stream, &mut remaining).await;
+    control_task
+        .await
+        .expect("forward control task joins")
+        .expect("forward control succeeds");
+
+    let rendered = format!(
+        "{begin_prefix}{}",
+        String::from_utf8(remaining).expect("utf-8 control stream")
+    );
+    assert!(
+        rendered.contains("%end "),
+        "EOF while a command is pending must close the guard: {rendered:?}"
+    );
+    assert!(
+        !rendered.contains("%error "),
+        "EOF cancellation should be a clean end guard: {rendered:?}"
+    );
+    assert!(
+        rendered.ends_with("%exit\n"),
+        "EOF while a command is pending must terminate control mode: {rendered:?}"
     );
 }
 
@@ -532,10 +599,7 @@ async fn empty_line_input_emits_bare_exit_without_begin() {
         .expect("forward control task joins")
         .expect("forward control succeeds");
 
-    assert_eq!(
-        rendered, b"%exit\n",
-        "empty-line input must emit bare %exit with no guard tuple"
-    );
+    assert_initial_control_frame_then_exit(&rendered);
 }
 
 #[tokio::test]
@@ -572,7 +636,7 @@ async fn crlf_empty_line_also_emits_bare_exit() {
         .expect("forward control task joins")
         .expect("forward control succeeds");
 
-    assert_eq!(rendered, b"%exit\n");
+    assert_initial_control_frame_then_exit(&rendered);
 }
 
 #[tokio::test]
@@ -616,9 +680,20 @@ async fn incomplete_trailing_line_is_discarded_on_eof() {
         .expect("forward control task joins")
         .expect("forward control succeeds");
 
-    assert_eq!(
-        rendered, b"%exit\n",
-        "incomplete trailing line must be dropped and EOF must emit bare %exit"
+    assert_initial_control_frame_then_exit(&rendered);
+}
+
+fn assert_initial_control_frame_then_exit(rendered: &[u8]) {
+    let rendered = String::from_utf8(rendered.to_vec()).expect("utf-8 control stream");
+    let begin =
+        parse_guard_line(&rendered, "%begin ").expect("expected initial %begin guard tuple");
+    let end = parse_guard_line(&rendered, "%end ").expect("expected initial %end guard tuple");
+    assert_eq!(begin.command_number, end.command_number);
+    assert_eq!(begin.flags, 0);
+    assert_eq!(end.flags, 0);
+    assert!(
+        rendered.ends_with("%exit\n"),
+        "control stream must end with bare %exit: {rendered:?}"
     );
 }
 

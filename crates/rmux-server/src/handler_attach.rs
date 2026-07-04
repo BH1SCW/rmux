@@ -196,6 +196,7 @@ impl RequestHandler {
                 active.render_refresh_pending = true;
                 if active.control_tx.send(AttachControl::Refresh).is_err() {
                     active_attach.remove_attached_client(attach_pid);
+                    self.bump_active_attach_epoch();
                     return Err(attached_client_required(command_name));
                 }
             }
@@ -212,6 +213,7 @@ impl RequestHandler {
             let _ = active.control_tx.send(AttachControl::Detach);
             active.closing.store(true, Ordering::SeqCst);
             active_attach.remove_attached_client(attach_pid);
+            self.bump_active_attach_epoch();
             return Err(rmux_proto::RmuxError::Server(
                 "attached client is not draining updates".to_owned(),
             ));
@@ -228,6 +230,7 @@ impl RequestHandler {
                 );
             }
             active_attach.remove_attached_client(attach_pid);
+            self.bump_active_attach_epoch();
             return Err(attached_client_required(command_name));
         }
         if closing_control {
@@ -279,6 +282,7 @@ impl RequestHandler {
         });
         active_attach.forget_session_windows(session_name);
         drop(active_attach);
+        self.bump_active_attach_epoch();
         for overlay in overlay_jobs {
             terminate_overlay_job(overlay);
         }
@@ -336,8 +340,13 @@ impl RequestHandler {
             delivered = true;
             true
         });
+        let removed_any = !removed_pids.is_empty();
         for pid in removed_pids {
             active_attach.forget_attached_client_windows(pid);
+        }
+        if removed_any {
+            drop(active_attach);
+            self.bump_active_attach_epoch();
         }
 
         delivered
@@ -373,6 +382,7 @@ impl RequestHandler {
             .is_err()
         {
             active_attach.remove_attached_client(attach_pid);
+            self.bump_active_attach_epoch();
             return false;
         }
 

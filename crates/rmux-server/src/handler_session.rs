@@ -915,9 +915,8 @@ impl RequestHandler {
         let sort_order = match parse_session_sort_order(request.sort_order.as_deref()) {
             Some(sort_order) => sort_order,
             None if request.sort_order.is_some() => {
-                let value = request.sort_order.unwrap_or_default();
                 return Response::Error(ErrorResponse {
-                    error: RmuxError::Server(format!("invalid sort order: {value}")),
+                    error: RmuxError::Server(rmux_core::INVALID_SORT_ORDER.to_owned()),
                 });
             }
             None => SessionSortOrder::Name,

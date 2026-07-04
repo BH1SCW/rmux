@@ -490,8 +490,7 @@ impl HandlerState {
         let sort_order = match WindowListSortOrder::parse(sort_order) {
             Some(sort_order) => sort_order,
             None if sort_order.is_some() => {
-                let value = sort_order.unwrap_or_default();
-                return Err(RmuxError::Server(format!("invalid sort order: {value}")));
+                return Err(RmuxError::Message(rmux_core::INVALID_SORT_ORDER.to_owned()));
             }
             None => WindowListSortOrder::Index,
         };
@@ -511,6 +510,8 @@ enum WindowListSortOrder {
     Index,
     Name,
     Size,
+    Activity,
+    Creation,
     ExplicitIndex,
 }
 
@@ -521,6 +522,8 @@ impl WindowListSortOrder {
             Some("index" | "order") => Some(Self::ExplicitIndex),
             Some("name" | "title") => Some(Self::Name),
             Some("size") => Some(Self::Size),
+            Some("activity") => Some(Self::Activity),
+            Some("creation") => Some(Self::Creation),
             Some(_) => None,
         }
     }
@@ -603,14 +606,14 @@ fn sort_window_entries(
             WindowListSortOrder::Size => {
                 (left.size.cols, left.size.rows).cmp(&(right.size.cols, right.size.rows))
             }
+            WindowListSortOrder::Activity | WindowListSortOrder::Creation => {
+                left.target.window_index().cmp(&right.target.window_index())
+            }
         };
         let primary = if reversed { primary.reverse() } else { primary };
-        primary.then_with(|| {
-            left.target
-                .window_index()
-                .cmp(&right.target.window_index())
-                .then_with(|| stable_window_name_cmp(left, right))
-        })
+        primary
+            .then_with(|| stable_window_name_cmp(left, right))
+            .then_with(|| left.target.window_index().cmp(&right.target.window_index()))
     });
 }
 

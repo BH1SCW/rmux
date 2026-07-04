@@ -7,7 +7,7 @@ pub(super) use std::io::Write;
 pub(super) use std::os::fd::AsRawFd;
 pub(super) use std::path::{Path, PathBuf};
 pub(super) use std::process::{Child, Command, Stdio};
-pub(super) use std::sync::{Mutex, OnceLock};
+pub(super) use std::sync::{Mutex, MutexGuard, OnceLock};
 pub(super) use std::time::{Duration, Instant};
 
 pub(super) use crate::common::{
@@ -207,17 +207,12 @@ pub(super) fn assert_exact_tmux_compat(run: &TmuxCompatRun) {
     assert_eq!(run.tmux.stderr, run.rmux.stderr);
 }
 
-pub(super) fn drop_frozen_mirrored_layout_bindings(output: &[u8]) -> Vec<u8> {
-    let output = std::str::from_utf8(output).expect("list-keys output is UTF-8");
-    let mut normalized = String::new();
-    for line in output.lines() {
-        if matches!(line, "prefix:M-6:0" | "prefix:M-7:0") {
-            continue;
-        }
-        normalized.push_str(line);
-        normalized.push('\n');
-    }
-    normalized.into_bytes()
+pub(super) fn drop_deferred_new_pane_binding(output: &str) -> String {
+    output
+        .lines()
+        .filter(|line| *line != "prefix:*:0")
+        .map(|line| format!("{line}\n"))
+        .collect()
 }
 
 pub(super) fn collapse_repeated_horizontal_borders(line: &str) -> String {
@@ -309,9 +304,11 @@ impl Drop for PtyAttachedClient {
     }
 }
 
-pub(super) fn pty_tmux_compat_lock() -> &'static Mutex<()> {
+pub(super) fn pty_tmux_compat_lock() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 pub(super) fn spawn_rmux_attached_client(

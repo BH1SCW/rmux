@@ -2,10 +2,10 @@ use super::{key_code_lookup_bits, key_string_lookup_string, KeyCode};
 
 const DEFAULT_LIST_KEYS_TMUX_3_4: &str = include_str!("default_list_keys_tmux_3_4.txt");
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DefaultListKeysDisplay<'a> {
     pub(crate) index: usize,
-    pub(crate) key_string: &'a str,
+    pub(crate) key_string: String,
     pub(crate) command_string: &'a str,
 }
 
@@ -23,7 +23,7 @@ pub(crate) fn list_keys_displays(
         })
         .map(|row| DefaultListKeysDisplay {
             index: row.index,
-            key_string: row.key_string,
+            key_string: normalize_default_display_key(row.key_string).into_owned(),
             command_string: row.command_string,
         })
         .collect()

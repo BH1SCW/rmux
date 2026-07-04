@@ -41,7 +41,7 @@ async fn run_shell_foreground_returns_status_and_stdout() -> Result<(), Box<dyn 
             .command_output()
             .expect("run-shell stdout")
             .stdout(),
-        b"server"
+        b"server\n"
     );
     handle.shutdown().await?;
     Ok(())

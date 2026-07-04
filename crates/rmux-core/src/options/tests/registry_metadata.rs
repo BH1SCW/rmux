@@ -170,8 +170,9 @@ fn style_and_array_metadata_capture_tmux_specific_defaults() {
         update_environment.default_value(),
         registry::DefaultValue::Scalar(concat!(
             "DISPLAY KRB5CCNAME SSH_ASKPASS SSH_AUTH_SOCK SSH_",
-            "AG",
-            "ENT_PID SSH_CONNECTION WINDOWID XAUTHORITY"
+            "AGENT_PID SSH_CONNECTION WINDOWID XAUTHORITY MSYSTEM ",
+            "WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP ",
+            "XDG_SESSION_TYPE"
         ))
     );
 }

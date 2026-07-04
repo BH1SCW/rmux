@@ -248,7 +248,7 @@ fn detached_move_pane_before_target_keeps_tmux_geometry_and_active_fallback() {
 }
 
 #[test]
-fn swap_panes_across_windows_promotes_incoming_when_detached_swap_replaces_last_pane() {
+fn swap_panes_across_windows_removes_detached_last_pane_without_promoting_incoming() {
     let mut session = Session::new(
         session_name("alpha"),
         TerminalSize {
@@ -297,14 +297,14 @@ fn swap_panes_across_windows_promotes_incoming_when_detached_swap_replaces_last_
             .window_at(0)
             .expect("window 0 exists")
             .last_pane_index(),
-        Some(1)
+        None
     );
     assert_eq!(
         session
             .window_at(1)
             .expect("window 1 exists")
             .last_pane_index(),
-        Some(1)
+        None
     );
     assert_eq!(
         session

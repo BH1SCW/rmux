@@ -27,6 +27,9 @@ pub(super) fn parse_capture_pane(
     let mut alternate = false;
     let mut escape_ansi = false;
     let mut escape_sequences = false;
+    let mut include_format = false;
+    let mut hyperlinks = false;
+    let mut line_numbers = false;
     let mut join_wrapped = false;
     let mut use_mode_screen = false;
     let mut do_not_trim_spaces = false;
@@ -41,10 +44,10 @@ pub(super) fn parse_capture_pane(
             "-a" => alternate = true,
             "-e" => escape_ansi = true,
             "-C" => escape_sequences = true,
-            "-F" => return Err(unsupported_flag("capture-pane", "-F")),
-            "-H" => return Err(unsupported_flag("capture-pane", "-H")),
+            "-F" => include_format = true,
+            "-H" => hyperlinks = true,
             "-J" => join_wrapped = true,
-            "-L" => return Err(unsupported_flag("capture-pane", "-L")),
+            "-L" => line_numbers = true,
             "-M" => use_mode_screen = true,
             "-N" => do_not_trim_spaces = true,
             "-T" => preserve_trailing_spaces = true,
@@ -96,6 +99,9 @@ pub(super) fn parse_capture_pane(
         alternate,
         escape_ansi,
         escape_sequences,
+        include_format,
+        hyperlinks,
+        line_numbers,
         join_wrapped,
         use_mode_screen,
         preserve_trailing_spaces,

@@ -54,9 +54,7 @@ fn prefix_pane_right_matches_attached_client_surface_when_frozen_tmux_is_availab
     let Some(tmux_binary) = frozen_tmux_or_skip(&harness)? else {
         return Ok(());
     };
-    let _guard = pty_tmux_compat_lock()
-        .lock()
-        .expect("pty compatibility lock");
+    let _guard = pty_tmux_compat_lock();
     let deadline = AttachedClientDeadline::new();
     let config = attached_client_config();
 
@@ -198,9 +196,7 @@ fn prefix_q_display_panes_timeout_matches_tmux_when_frozen_tmux_is_available(
     let Some(tmux_binary) = frozen_tmux_or_skip(&harness)? else {
         return Ok(());
     };
-    let _guard = pty_tmux_compat_lock()
-        .lock()
-        .expect("pty compatibility lock");
+    let _guard = pty_tmux_compat_lock();
     let deadline = AttachedClientDeadline::new();
     let config = attached_client_config();
 
@@ -263,9 +259,7 @@ fn copy_mode_search_select_matches_attached_client_surface_when_frozen_tmux_is_a
     let Some(tmux_binary) = frozen_tmux_or_skip(&harness)? else {
         return Ok(());
     };
-    let _guard = pty_tmux_compat_lock()
-        .lock()
-        .expect("pty compatibility lock");
+    let _guard = pty_tmux_compat_lock();
     let deadline = AttachedClientDeadline::new();
     let config = attached_client_config();
 
@@ -321,9 +315,7 @@ fn copy_mode_q_exit_matches_attached_client_surface_when_frozen_tmux_is_availabl
     let Some(tmux_binary) = frozen_tmux_or_skip(&harness)? else {
         return Ok(());
     };
-    let _guard = pty_tmux_compat_lock()
-        .lock()
-        .expect("pty compatibility lock");
+    let _guard = pty_tmux_compat_lock();
     let deadline = AttachedClientDeadline::new();
     let config = attached_client_config();
 
@@ -407,9 +399,7 @@ fn copy_mode_escape_exit_matches_attached_client_surface_when_frozen_tmux_is_ava
     let Some(tmux_binary) = frozen_tmux_or_skip(&harness)? else {
         return Ok(());
     };
-    let _guard = pty_tmux_compat_lock()
-        .lock()
-        .expect("pty compatibility lock");
+    let _guard = pty_tmux_compat_lock();
     let deadline = AttachedClientDeadline::new();
     let config = attached_client_config();
 
@@ -478,9 +468,7 @@ fn copy_mode_u_render_matches_attached_client_surface_when_frozen_tmux_is_availa
     let Some(tmux_binary) = frozen_tmux_or_skip(&harness)? else {
         return Ok(());
     };
-    let _guard = pty_tmux_compat_lock()
-        .lock()
-        .expect("pty compatibility lock");
+    let _guard = pty_tmux_compat_lock();
     let deadline = AttachedClientDeadline::new();
     let config = attached_client_config();
 
@@ -550,9 +538,7 @@ fn choose_tree_window_matches_attached_client_surface_when_frozen_tmux_is_availa
     let Some(tmux_binary) = frozen_tmux_or_skip(&harness)? else {
         return Ok(());
     };
-    let _guard = pty_tmux_compat_lock()
-        .lock()
-        .expect("pty compatibility lock");
+    let _guard = pty_tmux_compat_lock();
     let deadline = AttachedClientDeadline::new();
     let config = attached_client_config();
 

@@ -35,6 +35,27 @@ fn unix_default_shell_starts_empty_for_runtime_resolution() {
 }
 
 #[test]
+fn tmux37_default_option_surface_matches_pinned_oracle() {
+    let store = OptionStore::new();
+
+    assert_eq!(store.resolve(None, OptionName::EscapeTime), Some("10"));
+    assert_eq!(
+        store.resolve(None, OptionName::TerminalOverrides),
+        Some("linux*:AX@")
+    );
+    assert_eq!(
+        store.resolve(None, OptionName::UpdateEnvironment),
+        Some(
+            "DISPLAY KRB5CCNAME SSH_ASKPASS SSH_AUTH_SOCK SSH_AGENT_PID SSH_CONNECTION WINDOWID XAUTHORITY MSYSTEM WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_SESSION_TYPE"
+        )
+    );
+    assert_eq!(
+        store.resolve(None, OptionName::ModeStyle),
+        Some("noattr,bg=yellow,fg=black")
+    );
+}
+
+#[test]
 fn notification_effects_are_reported_for_known_options() {
     let mut store = OptionStore::new();
 

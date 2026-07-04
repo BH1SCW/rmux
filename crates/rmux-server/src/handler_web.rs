@@ -665,6 +665,7 @@ impl RequestHandler {
             let _ = active.control_tx.send(AttachControl::Detach);
             active.closing.store(true, Ordering::SeqCst);
             active_attach.remove_attached_client(attach_pid);
+            self.bump_active_attach_epoch();
             return Err(RmuxError::Server(
                 "web session attach is not draining updates".to_owned(),
             ));
@@ -684,6 +685,7 @@ impl RequestHandler {
                         value.checked_sub(1)
                     });
             active_attach.remove_attached_client(attach_pid);
+            self.bump_active_attach_epoch();
             return Err(RmuxError::Server(
                 "web session attach disappeared".to_owned(),
             ));

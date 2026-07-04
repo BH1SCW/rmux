@@ -1,11 +1,13 @@
 use std::path::Path;
 
 use rmux_client::Connection;
-use rmux_proto::{HookLifecycle, HookName, ResolveTargetType, ScopeSelector, Target, WindowTarget};
+use rmux_proto::{
+    HookLifecycle, HookName, ResolveTargetType, ScopeSelector, SessionName, Target, WindowTarget,
+};
 
 use crate::cli::{
-    resolve_current_pane_target, resolve_current_session_target, resolve_target_spec,
-    run_command_resolved, run_payload_command_resolved, ExitFailure,
+    expect_command_output, resolve_current_pane_target, resolve_current_session_target,
+    resolve_target_spec, run_command_resolved, run_payload_command_resolved, ExitFailure,
 };
 use crate::cli_args::{SetHookArgs, ShowHooksArgs, TargetSpec};
 
@@ -241,6 +243,9 @@ fn resolve_unresolved_hook_scope(
         (HookTargetKind::Window, Target::Pane(target)) => Ok(ScopeSelector::Window(
             WindowTarget::with_window(target.session_name().clone(), target.window_index()),
         )),
+        (HookTargetKind::Natural(Some(hook)), Target::Session(session_name)) => {
+            resolve_natural_hook_scope_for_session_target(connection, command, hook, session_name)
+        }
         (HookTargetKind::Natural(Some(hook)), target) => {
             Ok(rmux_core::hook_natural_scope_for_target(hook, target))
         }
@@ -252,6 +257,82 @@ fn resolve_unresolved_hook_scope(
         }
         (HookTargetKind::Natural(None), Target::Pane(target)) => Ok(ScopeSelector::Pane(target)),
     }
+}
+
+fn resolve_natural_hook_scope_for_session_target(
+    connection: &mut Connection,
+    command: &str,
+    hook: HookName,
+    session_name: SessionName,
+) -> Result<ScopeSelector, ExitFailure> {
+    let window_index = resolve_active_window_index(connection, &session_name, command)?;
+    let pane_index = resolve_active_pane_index(connection, &session_name, window_index, command)?;
+    Ok(rmux_core::hook_natural_scope_for_session_target(
+        hook,
+        session_name,
+        window_index,
+        pane_index,
+    ))
+}
+
+fn resolve_active_window_index(
+    connection: &mut Connection,
+    session_name: &SessionName,
+    command: &str,
+) -> Result<u32, ExitFailure> {
+    let response = connection
+        .list_windows(
+            session_name.clone(),
+            Some("#{window_index}:#{window_active}".to_owned()),
+        )
+        .map_err(ExitFailure::from_client)?;
+    let output = expect_command_output(&response, "list-windows")?;
+    let stdout = String::from_utf8_lossy(output.stdout());
+    for line in stdout.lines() {
+        let Some((index, active)) = line.split_once(':') else {
+            continue;
+        };
+        if active == "1" {
+            return index.parse::<u32>().map_err(|error| {
+                ExitFailure::new(1, format!("{command}: invalid active window: {error}"))
+            });
+        }
+    }
+    Err(ExitFailure::new(
+        1,
+        format!("{command}: no active window in session {session_name}"),
+    ))
+}
+
+fn resolve_active_pane_index(
+    connection: &mut Connection,
+    session_name: &SessionName,
+    window_index: u32,
+    command: &str,
+) -> Result<u32, ExitFailure> {
+    let response = connection
+        .list_panes_in_window(
+            session_name.clone(),
+            Some(window_index),
+            Some("#{pane_index}:#{pane_active}".to_owned()),
+        )
+        .map_err(ExitFailure::from_client)?;
+    let output = expect_command_output(&response, "list-panes")?;
+    let stdout = String::from_utf8_lossy(output.stdout());
+    for line in stdout.lines() {
+        let Some((index, active)) = line.split_once(':') else {
+            continue;
+        };
+        if active == "1" {
+            return index.parse::<u32>().map_err(|error| {
+                ExitFailure::new(1, format!("{command}: invalid active pane: {error}"))
+            });
+        }
+    }
+    Err(ExitFailure::new(
+        1,
+        format!("{command}: no active pane in session {session_name}:{window_index}"),
+    ))
 }
 
 fn validate_hook_registration(hook: HookName, scope: &ScopeSelector) -> Result<(), ExitFailure> {

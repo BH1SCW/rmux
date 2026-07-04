@@ -115,6 +115,7 @@ pub(crate) async fn forward_attach(
     let stream = stream.into();
     let mut decoder = AttachFrameDecoder::new();
     let mut pending_input = Vec::new();
+    let mut active_emit_cache = None;
     let mut attach_controls = Some(control_rx);
     let mut deferred_controls = VecDeque::new();
     let mut pending_escape_flush = PendingEscapeFlush::default();
@@ -280,6 +281,7 @@ pub(crate) async fn forward_attach(
                 &live_input,
                 &mut current_target,
                 &mut pending_input,
+                &mut active_emit_cache,
                 &mut locked,
                 &mut pane_refresh,
                 &mut pending_escape_flush,
@@ -431,6 +433,7 @@ pub(crate) async fn forward_attach(
                         &live_input,
                         &mut current_target,
                         &mut pending_input,
+                        &mut active_emit_cache,
                         &mut locked,
                         &mut pane_refresh,
                         &mut pending_escape_flush,
@@ -1433,6 +1436,7 @@ async fn process_attach_socket_messages(
     live_input: &LiveAttachInputContext,
     current_target: &mut types::OpenAttachTarget,
     pending_input: &mut Vec<u8>,
+    active_emit_cache: &mut Option<(u64, rmux_proto::WindowTarget)>,
     locked: &mut bool,
     pane_refresh: &mut AttachRefreshScheduler,
     pending_escape_flush: &mut PendingEscapeFlush,
@@ -1444,6 +1448,7 @@ async fn process_attach_socket_messages(
         live_input,
         Some(current_target),
         pending_input,
+        active_emit_cache,
         locked,
     )
     .await?
@@ -1473,6 +1478,7 @@ async fn process_socket_messages(
     live_input: &LiveAttachInputContext,
     mut current_target: Option<&mut types::OpenAttachTarget>,
     pending_input: &mut Vec<u8>,
+    active_emit_cache: &mut Option<(u64, rmux_proto::WindowTarget)>,
     locked: &mut bool,
 ) -> io::Result<bool> {
     let mut saw_client_activity = false;
@@ -1488,6 +1494,7 @@ async fn process_socket_messages(
                 stream,
                 current_target.as_deref_mut(),
                 pending_input,
+                active_emit_cache,
                 locked,
                 bytes,
             )
@@ -1505,6 +1512,7 @@ async fn process_socket_messages(
                     stream,
                     current_target.as_deref_mut(),
                     pending_input,
+                    active_emit_cache,
                     locked,
                     &bytes,
                 )
@@ -1518,10 +1526,11 @@ async fn process_socket_messages(
                 } else {
                     live_input
                         .handler
-                        .handle_attached_keystroke_input(
+                        .handle_attached_keystroke_input_with_active_cache(
                             live_input.attach_pid,
                             pending_input,
                             &keystroke,
+                            active_emit_cache,
                         )
                         .await?
                 };
@@ -1599,6 +1608,7 @@ async fn process_attach_data_payload(
     stream: &AttachTransport,
     current_target: Option<&mut types::OpenAttachTarget>,
     pending_input: &mut Vec<u8>,
+    active_emit_cache: &mut Option<(u64, rmux_proto::WindowTarget)>,
     locked: &mut bool,
     bytes: &[u8],
 ) -> io::Result<()> {
@@ -1622,6 +1632,7 @@ async fn process_attach_data_payload(
                     bytes,
                     &current_target.input_target,
                     master,
+                    active_emit_cache,
                 )
                 .await?
             {
@@ -1636,7 +1647,12 @@ async fn process_attach_data_payload(
     }
     live_input
         .handler
-        .handle_attached_live_input(live_input.attach_pid, pending_input, bytes)
+        .handle_attached_live_input_with_active_cache(
+            live_input.attach_pid,
+            pending_input,
+            bytes,
+            active_emit_cache,
+        )
         .await
 }
 

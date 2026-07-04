@@ -222,6 +222,9 @@ impl RequestHandler {
             }
             (removed, key_tables, overlays)
         };
+        if !removed.is_empty() {
+            self.bump_active_attach_epoch();
+        }
 
         for overlay in overlays {
             super::terminate_overlay_job(overlay);

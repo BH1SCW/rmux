@@ -79,6 +79,8 @@ pub(crate) enum ControlServerEvent {
 pub(crate) struct ControlCommandResult {
     pub(crate) stdout: Vec<u8>,
     pub(crate) error: Option<rmux_proto::RmuxError>,
+    pub(crate) source_file_error: Option<rmux_proto::RmuxError>,
+    pub(crate) execution_error: Option<rmux_proto::RmuxError>,
     pub(crate) exit_status: Option<i32>,
 }
 
@@ -116,6 +118,30 @@ pub(crate) async fn forward_control(
         .unwrap_or_default();
     let mut current_command: Option<ActiveControlCommand> = None;
     let mut command_numbering = ControlCommandNumbering::new();
+
+    let timestamp = unix_epoch_seconds();
+    let initial_frame = command_numbering.initial_frame();
+    output_queue.enqueue_line(
+        format_guard_line(
+            ControlGuardKind::Begin,
+            timestamp,
+            initial_frame.number,
+            initial_frame.guard_flag,
+        )
+        .into_bytes(),
+        false,
+    );
+    output_queue.enqueue_line(
+        format_guard_line(
+            ControlGuardKind::End,
+            timestamp,
+            initial_frame.number,
+            initial_frame.guard_flag,
+        )
+        .into_bytes(),
+        false,
+    );
+    flush_output_queue(&mut output_queue, &mut write_half, flags, &mut paused_panes).await?;
 
     refresh_subscriptions(
         &handler,
@@ -199,7 +225,7 @@ pub(crate) async fn forward_control(
             }
 
             let timestamp = unix_epoch_seconds();
-            let command_frame = command_numbering.next_frame(&line);
+            let command_frame = command_numbering.next_frame();
             output_queue.enqueue_line(
                 format_guard_line(
                     ControlGuardKind::Begin,
@@ -267,6 +293,8 @@ pub(crate) async fn forward_control(
         }
 
         tokio::select! {
+            biased;
+
             result = shutdown.changed() => {
                 let _ = result;
                 output_queue.enqueue_line(
@@ -363,8 +391,45 @@ pub(crate) async fn forward_control(
                     lifecycle.shutdown_handle.request_shutdown();
                 }
             }
+            _ = tokio::task::yield_now(), if input_closed && current_command.is_some() => {
+                close_active_control_command_on_eof(
+                    &mut current_command,
+                    &mut output_queue,
+                    &mut write_half,
+                    flags,
+                    &mut paused_panes,
+                )
+                .await?;
+                return Ok(());
+            }
         }
     }
+}
+
+#[cfg(any(unix, windows))]
+async fn close_active_control_command_on_eof(
+    current_command: &mut Option<ActiveControlCommand>,
+    output_queue: &mut ControlOutputQueue,
+    write_half: &mut WriteHalf<LocalStream>,
+    flags: ControlClientFlags,
+    paused_panes: &mut HashSet<u32>,
+) -> io::Result<()> {
+    let Some(command) = current_command.take() else {
+        return Ok(());
+    };
+    output_queue.enqueue_line(
+        format_guard_line(
+            ControlGuardKind::End,
+            command.timestamp,
+            command.command_number,
+            command.guard_flag,
+        )
+        .into_bytes(),
+        false,
+    );
+    output_queue.enqueue_line(format_exit_line(None).into_bytes(), false);
+    drop(command);
+    flush_output_queue(output_queue, write_half, flags, paused_panes).await
 }
 
 #[cfg(any(unix, windows))]

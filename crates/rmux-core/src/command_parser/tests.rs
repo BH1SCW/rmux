@@ -261,6 +261,10 @@ fn serializes_arguments_with_tmux_quote_style() {
             r#"display-message 'has"quote'"#,
             r#"display-message 'has"quote'"#,
         ),
+        (r#"display-message 'a b"c'"#, r#"display-message "a b\"c""#),
+        ("display-message 'a\"\\b'", "display-message 'a\"\\\\b'"),
+        (r#"display-message "~ foo""#, r#"display-message "\~ foo""#),
+        (r#"display-message "%""#, r#"display-message \%"#),
         (
             r#"display-message "both'\"quotes""#,
             r#"display-message "both'\"quotes""#,
@@ -289,10 +293,11 @@ fn serializes_arguments_with_tmux_quote_style() {
             r#"display-message '~nosuchuser/file'"#,
             r#"display-message \~nosuchuser/file"#,
         ),
+        (r#"display-message '~ foo'"#, r#"display-message "\~ foo""#),
         (r#"display-message '100%'"#, r#"display-message "100%""#),
         (
             "display-message \"has\\\"quote\tthere\"",
-            "display-message \"has\\\"quote\\tthere\"",
+            "display-message 'has\"quote\\tthere'",
         ),
     ] {
         let commands = CommandParser::new().parse(input).expect("command parses");
@@ -872,7 +877,7 @@ fn only_whitespace_produces_no_commands() {
 #[test]
 fn deeply_nested_command_blocks_fail_closed_instead_of_overflowing() {
     // `{ … }` blocks recurse through parse_command -> parse_until. Without a cap
-    // this overflows the native stack (SIGABRT). 400 > the 256 cap, and the cap
+    // this overflows the native stack (SIGABRT). 400 > the depth cap, and the cap
     // returns a parse error before the recursion ever reaches the stack limit.
     let depth = 400;
     let input = "if-shell true { ".repeat(depth) + &"}".repeat(depth);
@@ -898,8 +903,8 @@ fn deeply_nested_conditionals_fail_closed_instead_of_overflowing() {
 
 #[test]
 fn modest_block_and_conditional_nesting_still_parses() {
-    // The cap must not regress real configs: nesting well under 256 still parses.
-    let depth = 64;
+    // The cap must not regress real configs: moderate nesting still parses.
+    let depth = 32;
     let braces = "if-shell true { ".repeat(depth) + "display-message ok " + &"}".repeat(depth);
     CommandParser::new()
         .parse(&braces)

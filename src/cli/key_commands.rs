@@ -145,7 +145,7 @@ pub(super) fn run_list_keys(args: ListKeysArgs, socket_path: &Path) -> Result<i3
 fn run_default_list_keys(request: ListKeysRequest) -> Result<i32, ExitFailure> {
     let sort_order = match request.sort_order.as_deref() {
         Some(value) => KeyBindingSortOrder::parse(value)
-            .ok_or_else(|| ExitFailure::new(1, format!("invalid sort order: {value}")))?,
+            .ok_or_else(|| ExitFailure::new(1, rmux_core::INVALID_SORT_ORDER))?,
         None => KeyBindingSortOrder::default(),
     };
     let filter_key = match request.key.as_deref() {

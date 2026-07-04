@@ -17,7 +17,7 @@ fn foreground_run_shell_prints_stdout_like_tmux() -> Result<(), Box<dyn Error>> 
     let output = harness.run(&["run-shell", "printf hello"])?;
 
     assert_eq!(output.status.code(), Some(0));
-    assert_eq!(stdout(&output), "hello");
+    assert_eq!(stdout(&output), "hello\n");
     assert!(stderr(&output).is_empty());
     Ok(())
 }
@@ -169,7 +169,21 @@ fn run_shell_dash_e_merges_stderr_like_tmux37() -> Result<(), Box<dyn Error>> {
     let output = harness.run(&["run-shell", "-E", "printf err >&2"])?;
 
     assert_eq!(output.status.code(), Some(0));
-    assert_eq!(stdout(&output), "err");
+    assert_eq!(stdout(&output), "err\n");
+    assert!(stderr(&output).is_empty());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn run_shell_signal_termination_uses_tmux_message() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("run-shell-signal-message")?;
+    let _daemon = harness.start_hidden_daemon()?;
+
+    let output = harness.run(&["run-shell", "kill -9 $$"])?;
+
+    assert_eq!(output.status.code(), Some(137));
+    assert_eq!(stdout(&output), "'kill -9 $$' terminated by signal 9\n");
     assert!(stderr(&output).is_empty());
     Ok(())
 }
@@ -331,6 +345,30 @@ fn run_shell_commands_use_explicit_target_for_implicit_nested_target() -> Result
         !panes.lines().any(|line| line == "beta:1"),
         "run-shell -C -t should not ignore the explicit target, got:\n{panes}"
     );
+    Ok(())
+}
+
+#[test]
+fn source_file_list_panes_all_preserves_filter_sort_and_reverse() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("source-file-list-panes-all-options")?;
+    let _daemon = harness.start_hidden_daemon()?;
+
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
+    assert_success(&harness.run(&["split-window", "-d", "-t", "alpha"])?);
+    assert_success(&harness.run(&["new-session", "-d", "-s", "beta"])?);
+    assert_success(&harness.run(&["split-window", "-d", "-t", "beta"])?);
+
+    let config = harness.tmpdir().join("list-panes-all.conf");
+    fs::write(
+        &config,
+        "list-panes -ar -O index -f '#{||:#{==:#{pane_index},0},#{==:#{pane_index},1}}' -F '#{session_name}:#{pane_index}'\n",
+    )?;
+
+    let output = harness.run(&["source-file", config.to_str().expect("utf-8 config path")])?;
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout(&output), "alpha:1\nalpha:0\nbeta:1\nbeta:0\n");
+    assert!(stderr(&output).is_empty());
+
     Ok(())
 }
 
@@ -524,6 +562,22 @@ fn source_file_reports_invalid_command_flags_on_stdout_with_line_prefix(
         )
     );
     assert!(stderr(&output).is_empty());
+    Ok(())
+}
+
+#[test]
+fn source_file_execution_errors_report_on_stderr_without_line_prefix() -> Result<(), Box<dyn Error>>
+{
+    let harness = CliHarness::new("source-file-execution-error-stderr")?;
+    let _daemon = harness.start_hidden_daemon()?;
+    let config = harness.tmpdir().join("execution-error.conf");
+    fs::write(&config, "has-session -t missing\n")?;
+
+    let output = harness.run(&["source-file", config.to_str().expect("utf-8 config path")])?;
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).is_empty());
+    assert_eq!(stderr(&output), "can't find session: missing\n");
     Ok(())
 }
 
@@ -1285,6 +1339,36 @@ fn source_file_verbose_prefixes_each_command_with_path_and_line() -> Result<(), 
 }
 
 #[test]
+fn source_file_verbose_includes_nested_brace_groups() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("source-file-verbose-nested")?;
+    let _daemon = harness.start_hidden_daemon()?;
+    let config = harness.tmpdir().join("verbose-nested.conf");
+    fs::write(
+        &config,
+        "if-shell -F 1 {\n  display-message -p hi\n}\ndisplay-message -p bye\n",
+    )?;
+
+    let output = harness.run(&[
+        "source-file",
+        "-v",
+        config.to_str().expect("utf-8 config path"),
+    ])?;
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        stdout(&output),
+        format!(
+            "{}:2: display-message -p hi\n{}:2: if-shell -F 1 {{ display-message -p hi }}\n{}:4: display-message -p bye\nhi\nbye\n",
+            config.display(),
+            config.display(),
+            config.display(),
+        )
+    );
+    assert!(stderr(&output).is_empty());
+    Ok(())
+}
+
+#[test]
 fn source_file_missing_path_reports_plain_no_such_file_surface() -> Result<(), Box<dyn Error>> {
     let harness = CliHarness::new("source-file-missing")?;
     let _daemon = harness.start_hidden_daemon()?;
@@ -1573,6 +1657,39 @@ fn source_file_set_hook_run_immediately_uses_current_session_scope() -> Result<(
     assert_success(&harness.run(&["source-file", config.to_str().expect("utf-8 config")])?);
 
     wait_for_buffer(&harness, "run-hook", "yes")?;
+    Ok(())
+}
+
+#[test]
+fn startup_config_set_hook_run_immediately_without_sessions_does_not_abort_file(
+) -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("startup-set-hook-run-immediate-no-session")?;
+    let _cleanup = harness.auto_start_cleanup()?;
+    let config = harness.tmpdir().join("startup-hooks.conf");
+    fs::write(
+        &config,
+        "set -g @a 1\nset-hook -R client-attached\nset -g @b 2\n",
+    )?;
+
+    let output = harness.run(&[
+        "-f",
+        config.to_str().expect("utf-8 config"),
+        "new-session",
+        "-d",
+        "-s",
+        "y",
+    ])?;
+    assert_success(&output);
+
+    let show_a = harness.run(&["show-options", "-gv", "@a"])?;
+    assert_eq!(show_a.status.code(), Some(0));
+    assert!(stderr(&show_a).is_empty());
+    assert_eq!(stdout(&show_a), "1\n");
+    let show_b = harness.run(&["show-options", "-gv", "@b"])?;
+    assert_eq!(show_b.status.code(), Some(0));
+    assert!(stderr(&show_b).is_empty());
+    assert_eq!(stdout(&show_b), "2\n");
+
     Ok(())
 }
 

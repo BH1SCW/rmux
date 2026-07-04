@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use rmux_core::{
     command_parser::{
-        CommandParseErrorKind, CommandParser, ParsedCommand, ParsedCommands,
+        CommandArgument, CommandParseErrorKind, CommandParser, ParsedCommand, ParsedCommands,
         SOURCE_FILE_MAX_COMMAND_BYTES,
     },
     parse_binding_command_tokens,
@@ -129,7 +129,10 @@ impl RequestHandler {
                 guard,
             )
             .await;
-        if let Some(error) = execution.error {
+        if let Some(error) = execution.source_file_error {
+            errors.push(error);
+        }
+        if let Some(error) = execution.execution_error {
             errors.push(error);
         }
         if let Some(error) = super::aggregate_rmux_errors(errors) {
@@ -227,7 +230,8 @@ impl RequestHandler {
             }
             let SourceFileExecution {
                 output,
-                error,
+                source_file_error,
+                execution_error,
                 exit_status: execution_exit_status,
             } = self
                 .execute_loaded_source_file(requester_pid, loaded, context, depth)
@@ -236,7 +240,10 @@ impl RequestHandler {
             if let Some(status) = execution_exit_status {
                 exit_status = Some(status);
             }
-            if let Some(error) = error {
+            if let Some(error) = source_file_error {
+                stdout_errors.push(error);
+            }
+            if let Some(error) = execution_error {
                 stderr_errors.push(error);
             }
         }
@@ -261,12 +268,8 @@ impl RequestHandler {
             self.log_source_file_error_messages(&error, invoked_from_sourced_shell)
                 .await;
             if strict_errors {
-                if !stdout.is_empty() || !stderr.is_empty() {
-                    append_error_output(&mut stderr, &error);
-                    error_exit_status = true;
-                } else {
-                    return Response::Error(ErrorResponse { error });
-                }
+                append_execution_error_output(&mut stderr, &error);
+                error_exit_status = true;
             } else {
                 append_error_output(&mut stdout, &error);
                 error_exit_status = true;
@@ -331,7 +334,8 @@ impl RequestHandler {
         let mut loaded = self
             .load_nested_source_file_command(&command, depth, explicit_target)
             .await?;
-        let mut errors = Vec::new();
+        let mut source_file_errors = Vec::new();
+        let mut execution_errors = Vec::new();
         let load_error = loaded.take_error();
 
         let mut batches = Vec::new();
@@ -354,23 +358,29 @@ impl RequestHandler {
                 .await
             {
                 Ok(()) => batches.push((batch.commands, batch_context)),
-                Err(error) => errors.push(error),
+                Err(error) => source_file_errors.push(error),
             }
-            if command.parse_only && !errors.is_empty() {
+            if command.parse_only && !source_file_errors.is_empty() {
                 break;
             }
         }
         if let Some(error) = load_error {
-            if !command.parse_only || errors.is_empty() {
-                errors.push(error);
+            if !command.parse_only || source_file_errors.is_empty() {
+                if source_error_has_line_prefix(&error) {
+                    source_file_errors.push(error);
+                } else {
+                    execution_errors.push(error);
+                }
             }
         }
-        let error = super::aggregate_rmux_errors(errors);
+        let error = super::aggregate_rmux_errors(execution_errors);
+        let source_file_error = super::aggregate_rmux_errors(source_file_errors);
 
         if command.parse_only || batches.is_empty() {
             return Ok(QueueCommandAction::Normal {
                 output: nonempty_stdout(loaded.stdout),
                 error,
+                source_file_error,
                 exit_status: None,
             });
         }
@@ -379,6 +389,7 @@ impl RequestHandler {
             batches,
             output: nonempty_stdout(loaded.stdout),
             error,
+            source_file_error,
             exit_status: None,
         })
     }
@@ -391,7 +402,8 @@ impl RequestHandler {
         depth: usize,
     ) -> SourceFileExecution {
         let mut stdout = Vec::new();
-        let mut errors = Vec::new();
+        let mut source_file_errors = Vec::new();
+        let mut execution_errors = Vec::new();
         let mut exit_status = None;
         for batch in loaded.commands {
             let batch_context = context.for_sourced_commands(depth, batch.current_file);
@@ -406,7 +418,7 @@ impl RequestHandler {
                 )
                 .await
             {
-                errors.push(error);
+                source_file_errors.push(error);
                 continue;
             }
             let result = self
@@ -421,8 +433,11 @@ impl RequestHandler {
             if let Some(status) = result.exit_status {
                 exit_status = Some(status);
             }
-            if let Some(error) = result.error {
-                errors.push(error);
+            if let Some(error) = result.source_file_error {
+                source_file_errors.push(error);
+            }
+            if let Some(error) = result.execution_error {
+                execution_errors.push(error);
             }
             if !context.uses_explicit_current_target() {
                 context = context.with_implicit_current_target(
@@ -433,10 +448,10 @@ impl RequestHandler {
             }
         }
 
-        let error = super::aggregate_rmux_errors(errors);
         SourceFileExecution {
             output: CommandOutput::from_stdout(stdout),
-            error,
+            source_file_error: super::aggregate_rmux_errors(source_file_errors),
+            execution_error: super::aggregate_rmux_errors(execution_errors),
             exit_status,
         }
     }
@@ -1130,7 +1145,8 @@ struct ParsedSourceInput {
 
 struct SourceFileExecution {
     output: CommandOutput,
-    error: Option<RmuxError>,
+    source_file_error: Option<RmuxError>,
+    execution_error: Option<RmuxError>,
     exit_status: Option<i32>,
 }
 
@@ -1149,6 +1165,62 @@ fn source_file_response(
         SourceFileResponse::from_output(CommandOutput::from_stdout(stdout))
     };
     response.with_stderr(stderr).with_exit_status(exit_status)
+}
+
+fn append_execution_error_output(stderr: &mut Vec<u8>, error: &RmuxError) {
+    for line in config_error_lines(error) {
+        let line = strip_execution_error_prefixes(&line);
+        stderr.extend_from_slice(line.as_bytes());
+        stderr.push(b'\n');
+    }
+}
+
+fn strip_execution_error_prefixes(line: &str) -> &str {
+    let line = strip_source_file_line_prefix(line);
+    let Some(rest) = line.strip_prefix("invalid target '") else {
+        return line;
+    };
+    match rest.split_once("': ") {
+        Some((_, reason)) => reason,
+        None => line,
+    }
+}
+
+fn strip_source_file_line_prefix(line: &str) -> &str {
+    let Some((_, rest)) = line.split_once(':') else {
+        return line;
+    };
+    let Some((line_number, message)) = rest.split_once(':') else {
+        return line;
+    };
+    if !line_number.is_empty() && line_number.bytes().all(|byte| byte.is_ascii_digit()) {
+        message.strip_prefix(' ').unwrap_or(message)
+    } else {
+        line
+    }
+}
+
+fn source_error_has_line_prefix(error: &RmuxError) -> bool {
+    error.to_string().lines().any(|line| {
+        let bytes = line.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] != b':' {
+                index += 1;
+                continue;
+            }
+
+            let mut cursor = index + 1;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+                cursor += 1;
+            }
+            if cursor > index + 1 && cursor < bytes.len() && bytes[cursor] == b':' {
+                return true;
+            }
+            index += 1;
+        }
+        false
+    })
 }
 
 fn parse_source_fragment_recovering_for_import_compat(
@@ -1387,26 +1459,73 @@ fn append_verbose_command_groups(
     commands: &[ParsedCommand],
     stop_line: Option<usize>,
 ) -> bool {
+    let command_lines = commands.iter().map(ParsedCommand::line).collect::<Vec<_>>();
     let mut current_line = None;
+    let mut current_raw_line = None;
     let mut current_commands = Vec::new();
 
-    for command in commands {
+    for (index, command) in commands.iter().enumerate() {
         if stop_line.is_some_and(|stop_line| command.line() >= stop_line) {
             append_verbose_group(stdout, current_file, current_line, &current_commands);
             return true;
         }
 
-        if current_line.is_some_and(|line| line != command.line()) {
+        let raw_line = command.line();
+        if current_raw_line.is_some_and(|line| line != raw_line) {
             append_verbose_group(stdout, current_file, current_line, &current_commands);
             current_commands.clear();
         }
 
-        current_line = Some(command.line());
+        for argument in command.arguments() {
+            if let CommandArgument::Commands(commands) = argument {
+                if append_verbose_command_groups(
+                    stdout,
+                    current_file,
+                    commands.commands(),
+                    stop_line,
+                ) {
+                    return true;
+                }
+            }
+        }
+
+        current_line = Some(verbose_line_for_command(command, &command_lines, index));
+        current_raw_line = Some(raw_line);
         current_commands.push(command.to_tmux_string());
     }
 
     append_verbose_group(stdout, current_file, current_line, &current_commands);
     false
+}
+
+fn verbose_line_for_command(
+    command: &ParsedCommand,
+    command_lines: &[usize],
+    index: usize,
+) -> usize {
+    let raw_line = command.line();
+    let has_same_line_neighbor = index
+        .checked_sub(1)
+        .and_then(|previous| command_lines.get(previous))
+        .is_some_and(|line| *line == raw_line)
+        || command_lines
+            .get(index.saturating_add(1))
+            .is_some_and(|line| *line == raw_line);
+    if !has_same_line_neighbor {
+        if let Some(line) = first_nested_command_line(command) {
+            return line;
+        }
+    }
+    raw_line
+}
+
+fn first_nested_command_line(command: &ParsedCommand) -> Option<usize> {
+    command.arguments().iter().find_map(|argument| {
+        let CommandArgument::Commands(commands) = argument else {
+            return None;
+        };
+        commands.commands().first().map(ParsedCommand::line)
+    })
 }
 
 fn append_verbose_group(
