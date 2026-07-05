@@ -84,6 +84,34 @@ fn display_message_keeps_tmux_format_edge_semantics() -> Result<(), Box<dyn Erro
 }
 
 #[test]
+fn display_message_repeat_expansion_budget_survives_nested_dos_probe() -> Result<(), Box<dyn Error>>
+{
+    let harness = CliHarness::new("display-message-repeat-budget")?;
+    let mut daemon = harness.start_hidden_daemon()?;
+
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
+
+    let output = harness.run(&[
+        "display-message",
+        "-p",
+        "-t",
+        "alpha:0.0",
+        "#{n:#{R:#{R:#{p10000:a},10000},10000}}",
+    ])?;
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout(&output), "0\n");
+    assert!(stderr(&output).is_empty());
+
+    let still_alive = harness.run(&["list-sessions", "-F", "#{session_name}"])?;
+    assert_eq!(still_alive.status.code(), Some(0));
+    assert!(stderr(&still_alive).is_empty());
+    assert_eq!(stdout(&still_alive), "alpha\n");
+
+    terminate_child(daemon.child_mut())?;
+    Ok(())
+}
+
+#[test]
 fn display_message_target_keeps_session_context_when_window_lookup_can_fail(
 ) -> Result<(), Box<dyn Error>> {
     let harness = CliHarness::new("display-message-canfail-window-context")?;

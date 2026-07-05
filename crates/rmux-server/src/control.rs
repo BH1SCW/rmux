@@ -106,6 +106,10 @@ pub(crate) async fn forward_control(
     let mut input_buffer = initial_socket_bytes;
     let mut queued_lines: VecDeque<String> =
         extract_complete_control_lines(&mut input_buffer).into();
+    let initial_command_count = queued_lines
+        .iter()
+        .take_while(|line| !line.is_empty())
+        .count();
     let mut output_queue = ControlOutputQueue::default();
     let mut subscriptions = HashMap::new();
     let mut paused_panes = HashSet::new();
@@ -117,17 +121,20 @@ pub(crate) async fn forward_control(
         .await
         .unwrap_or_default();
     let mut current_command: Option<ActiveControlCommand> = None;
-    let mut command_numbering = ControlCommandNumbering::new();
-
-    let initial_timestamp = unix_epoch_seconds();
-    output_queue.enqueue_line(
-        format_guard_line(ControlGuardKind::Begin, initial_timestamp, 1, 0).into_bytes(),
-        false,
-    );
-    output_queue.enqueue_line(
-        format_guard_line(ControlGuardKind::End, initial_timestamp, 1, 0).into_bytes(),
-        false,
-    );
+    let mut command_numbering = if initial_command_count == 0 {
+        let initial_timestamp = unix_epoch_seconds();
+        output_queue.enqueue_line(
+            format_guard_line(ControlGuardKind::Begin, initial_timestamp, 1, 0).into_bytes(),
+            false,
+        );
+        output_queue.enqueue_line(
+            format_guard_line(ControlGuardKind::End, initial_timestamp, 1, 0).into_bytes(),
+            false,
+        );
+        ControlCommandNumbering::after_initial_ack()
+    } else {
+        ControlCommandNumbering::with_initial_commands(initial_command_count)
+    };
 
     refresh_subscriptions(
         &handler,

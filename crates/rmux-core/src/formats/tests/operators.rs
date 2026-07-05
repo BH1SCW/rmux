@@ -425,6 +425,21 @@ fn repeat_modifier_matches_tmux_3_7() {
         render_template("#{R:0123456789,1001}", &StaticWindowValues).len(),
         10_010
     );
+    assert_eq!(
+        render_template("#{n:#{R:#{p10000:a},100}}", &StaticWindowValues),
+        "1000000"
+    );
+    assert_eq!(
+        render_template("#{n:#{R:#{p10000:a},1000}}", &StaticWindowValues),
+        "0"
+    );
+    assert_eq!(
+        render_template(
+            "#{n:#{R:#{R:#{p10000:a},10000},10000}}",
+            &StaticWindowValues
+        ),
+        "0"
+    );
     assert_eq!(render_template("#{R:x,10001}", &StaticWindowValues), "");
 }
 

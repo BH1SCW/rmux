@@ -15,7 +15,6 @@ pub(in crate::cli::config_commands) fn resolve_show_options_scope(
     args: &ShowOptionsArgs,
 ) -> Result<ShowOptionsScope, ExitFailure> {
     let force_window = matches!(command, ShowOptionsCommandKind::ShowWindowOptions);
-    let command_name = command.command_name();
     if args.server {
         if let Some(name) = args.name.as_deref() {
             if !option_supports_show_scope(name, &OptionScopeSelector::ServerGlobal) {
@@ -46,10 +45,13 @@ pub(in crate::cli::config_commands) fn resolve_show_options_scope(
             }
             Ok(ShowOptionsScope::CurrentWindow)
         }
-        (false, true, _) if args.global => Err(ExitFailure::new(
-            1,
-            format!("{command_name} does not support combining -g and -p"),
-        )),
+        (false, true, _) if args.global => Ok(if let Some(name) = args.name.as_deref() {
+            rmux_core::default_global_scope_for_option_name(name)
+                .map_err(option_lookup_exit_failure)?
+        } else {
+            OptionScopeSelector::SessionGlobal
+        }
+        .into()),
         (false, true, Some(target)) => {
             if let Some(name) = args.name.as_deref() {
                 if !option_supports_show_scope(name, &dummy_pane_scope()) {

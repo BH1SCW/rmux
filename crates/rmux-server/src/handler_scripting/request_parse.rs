@@ -199,9 +199,11 @@ pub(super) fn parse_queue_invocation(
 fn show_options_global_pane_is_noop(arguments: &[String]) -> bool {
     let mut global = false;
     let mut pane = false;
+    let mut name = None;
     let mut index = 0;
     while let Some(argument) = arguments.get(index) {
         if argument == "--" || !argument.starts_with('-') || argument == "-" {
+            name = arguments.get(index).map(String::as_str);
             break;
         }
         if argument == "-t" {
@@ -221,7 +223,25 @@ fn show_options_global_pane_is_noop(arguments: &[String]) -> bool {
         }
         index += 1;
     }
-    global && pane
+    global
+        && pane
+        && name
+            .map(show_option_name_supports_pane_scope)
+            .unwrap_or(true)
+}
+
+fn show_option_name_supports_pane_scope(name: &str) -> bool {
+    rmux_core::resolve_option_name(name)
+        .map(|query| query.supports_scope(&dummy_pane_scope()))
+        .unwrap_or(false)
+}
+
+fn dummy_pane_scope() -> rmux_proto::types::OptionScopeSelector {
+    rmux_proto::types::OptionScopeSelector::Pane(rmux_proto::PaneTarget::with_window(
+        rmux_proto::SessionName::new("show-options").expect("valid session name"),
+        0,
+        0,
+    ))
 }
 
 pub(crate) fn parse_request_from_parts(

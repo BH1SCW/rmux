@@ -201,15 +201,15 @@ pub(super) fn run_control_mode(
 ) -> Result<i32, ExitFailure> {
     let connection = connect_with_startserver(socket_path, startup)?;
     match connection
-        .begin_control_mode(
+        .begin_control_mode_with_initial_commands(
             ControlMode::from_count(cli.control_mode),
             client_terminal_context_from_cli(cli),
+            cli.control_command_lines(),
         )
         .map_err(ExitFailure::from_client)?
     {
         ControlTransition::Upgraded(upgrade) => {
-            drive_control_mode(upgrade, cli.control_command_lines())
-                .map_err(ExitFailure::from_client)?;
+            drive_control_mode(upgrade, &[]).map_err(ExitFailure::from_client)?;
             Ok(0)
         }
         ControlTransition::Rejected(Response::Error(ErrorResponse { error })) => {

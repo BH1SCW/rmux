@@ -236,7 +236,8 @@ async fn eof_after_command_block_appends_exit() {
         .expect("expected %end guard for the command block");
     assert_eq!(begin.command_number, end.command_number);
     assert_eq!(begin.flags, end.flags);
-    assert_eq!(begin.flags, 1);
+    assert_eq!(begin.command_number, 1);
+    assert_eq!(begin.flags, 0);
     assert!(
         begin.time_secs > 0,
         "begin timestamp must be populated: {begin:?}"
@@ -252,6 +253,69 @@ async fn eof_after_command_block_appends_exit() {
     assert_eq!(
         last_line, "%exit",
         "EOF after a command block must terminate with %exit: {rendered:?}"
+    );
+}
+
+#[tokio::test]
+async fn stdin_command_after_upgrade_uses_flags_one_after_initial_ack() {
+    let handler = Arc::new(RequestHandler::new());
+    let (server_stream, mut client_stream) = UnixStream::pair().expect("unix stream pair");
+    let (_shutdown_tx, shutdown_rx) = watch::channel(());
+    let (_server_event_tx, server_event_rx) = mpsc::unbounded_channel();
+    let closing = Arc::new(AtomicBool::new(false));
+    let (shutdown_handle, _shutdown_request_rx) = ShutdownHandle::new();
+
+    let control_task = tokio::spawn(forward_control(
+        server_stream,
+        Arc::clone(&handler),
+        4242,
+        Vec::new(),
+        shutdown_rx,
+        server_event_rx,
+        ControlLifecycle {
+            closing: Arc::clone(&closing),
+            shutdown_handle,
+        },
+    ));
+
+    client_stream
+        .write_all(b"display-message -p ok\n")
+        .await
+        .expect("stdin command writes");
+    client_stream
+        .shutdown()
+        .await
+        .expect("client write half closes");
+
+    let mut rendered = Vec::new();
+    read_control_to_end(&mut client_stream, &mut rendered).await;
+    control_task
+        .await
+        .expect("forward control task joins")
+        .expect("forward control succeeds");
+
+    let rendered = String::from_utf8(rendered).expect("utf-8 control stream");
+    let begins = parse_guard_lines(&rendered, "%begin ");
+    let ends = parse_guard_lines(&rendered, "%end ");
+    assert_eq!(
+        begins.len(),
+        2,
+        "expected ack plus stdin block: {rendered:?}"
+    );
+    assert_eq!(ends.len(), 2, "expected ack plus stdin block: {rendered:?}");
+    assert_eq!(begins[0].command_number, 1);
+    assert_eq!(begins[0].flags, 0);
+    assert_eq!(begins[1].command_number, 2);
+    assert_eq!(begins[1].flags, 1);
+    assert_eq!(ends[1].command_number, begins[1].command_number);
+    assert_eq!(ends[1].flags, begins[1].flags);
+    assert!(
+        rendered.contains("ok\n"),
+        "stdin command output should be present: {rendered:?}"
+    );
+    assert!(
+        rendered.ends_with("%exit\n"),
+        "EOF after stdin command must terminate with %exit: {rendered:?}"
     );
 }
 

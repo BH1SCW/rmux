@@ -139,7 +139,7 @@ fn wait_for_killed_server_socket_cleanup(socket_path: &Path) {
     }
 }
 
-#[cfg(all(not(unix), not(windows)))]
+#[cfg(not(unix))]
 fn wait_for_killed_server_socket_cleanup(_socket_path: &Path) {}
 
 pub(super) fn run_server_access(

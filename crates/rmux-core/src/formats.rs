@@ -55,6 +55,8 @@ use transforms::{
     apply_substitution, format_unescape, shell_quote, style_quote, truncate_left, truncate_right,
 };
 
+const FORMAT_REPEAT_BYTES_LIMIT: usize = 5 * 1024 * 1024;
+
 // ---------------------------------------------------------------------------
 // Public entry points
 // ---------------------------------------------------------------------------
@@ -491,6 +493,9 @@ where
     let Some(capacity) = unit.len().checked_mul(count) else {
         return String::new();
     };
+    if capacity > FORMAT_REPEAT_BYTES_LIMIT {
+        return String::new();
+    }
     let mut repeated = String::with_capacity(capacity);
     for _ in 0..count {
         repeated.push_str(&unit);

@@ -1321,6 +1321,52 @@ fn control_mode_uses_tmux_text_protocol() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn control_mode_argv_command_uses_initial_flags_zero_frame() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("control-mode-argv-frame")?;
+    let _daemon = harness.start_hidden_daemon()?;
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
+
+    let output = harness.run(&["-C", "display-message", "-p", "hello"])?;
+    assert_eq!(output.status.code(), Some(0));
+    assert!(stderr(&output).is_empty());
+    let rendered = stdout(&output);
+    assert!(
+        !rendered.contains("%begin 1 0\n%end 1 0"),
+        "argv command must not be preceded by an empty flags-0 pair: {rendered:?}"
+    );
+    assert!(
+        rendered.contains("%begin ") && rendered.contains(" 1 0\nhello\n%end "),
+        "argv command output must be inside its flags-0 frame: {rendered:?}"
+    );
+    assert!(
+        !rendered.contains(" 2 1\nhello\n"),
+        "argv command must not be reframed as stdin flags-1: {rendered:?}"
+    );
+
+    let list = harness.run(&[
+        "-C",
+        "display-message",
+        "-p",
+        "one",
+        ";",
+        "display-message",
+        "-p",
+        "two",
+    ])?;
+    assert_eq!(list.status.code(), Some(0));
+    assert!(stderr(&list).is_empty());
+    let rendered = stdout(&list);
+    assert_eq!(
+        rendered.matches(" 0\n").count(),
+        4,
+        "two argv commands should have two begin/end flags-0 pairs: {rendered:?}"
+    );
+    assert!(rendered.contains("one\n"));
+    assert!(rendered.contains("two\n"));
+    Ok(())
+}
+
+#[test]
 fn control_mode_blocking_command_exits_on_server_shutdown() -> Result<(), Box<dyn Error>> {
     let harness = CliHarness::new("control-mode-shutdown-aborts")?;
     let _daemon = harness.start_hidden_daemon()?;
@@ -2549,14 +2595,15 @@ fn set_option_combined_scope_flags_use_tmux_precedence() -> Result<(), Box<dyn E
 }
 
 #[test]
-fn show_options_global_pane_combination_is_empty_success() -> Result<(), Box<dyn Error>> {
-    let harness = CliHarness::new("show-options-gp-empty")?;
+fn show_options_global_pane_combination_matches_tmux_scope_precedence() -> Result<(), Box<dyn Error>>
+{
+    let harness = CliHarness::new("show-options-gp-precedence")?;
     let _daemon = harness.start_hidden_daemon()?;
     assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
 
     for args in [
         &["show-options", "-gp"][..],
-        &["show-options", "-gp", "allow-rename"][..],
+        &["show-options", "-gp", "pane-border-style"][..],
         &["show-options", "-pg", "remain-on-exit"][..],
     ] {
         let output = harness.run(args)?;
@@ -2565,10 +2612,25 @@ fn show_options_global_pane_combination_is_empty_success() -> Result<(), Box<dyn
         assert!(stderr(&output).is_empty(), "{args:?}: {}", stderr(&output));
     }
 
-    let queued = harness.run(&["run-shell", "-C", "show-options -gp allow-rename"])?;
+    let status = harness.run(&["show-options", "-gp", "status"])?;
+    assert_eq!(status.status.code(), Some(0));
+    assert_eq!(stdout(&status), "status on\n");
+    assert!(stderr(&status).is_empty());
+
+    let history_limit = harness.run(&["show-options", "-pg", "history-limit"])?;
+    assert_eq!(history_limit.status.code(), Some(0));
+    assert_eq!(stdout(&history_limit), "history-limit 2000\n");
+    assert!(stderr(&history_limit).is_empty());
+
+    let queued = harness.run(&["run-shell", "-C", "show-options -gp pane-border-style"])?;
     assert_eq!(queued.status.code(), Some(0));
     assert!(stdout(&queued).is_empty());
     assert!(stderr(&queued).is_empty());
+
+    let queued_status = harness.run(&["run-shell", "-C", "show-options -gp status"])?;
+    assert_eq!(queued_status.status.code(), Some(0));
+    assert_eq!(stdout(&queued_status), "status on\n");
+    assert!(stderr(&queued_status).is_empty());
     Ok(())
 }
 

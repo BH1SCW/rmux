@@ -802,12 +802,6 @@ fn resolve_show_options_scope(
         sessions,
         find_context,
     } = request;
-    if global && pane {
-        return Err(RmuxError::Server(format!(
-            "{command} does not support combining -g and -p"
-        )));
-    }
-
     if [server, window, pane]
         .into_iter()
         .filter(|flag| *flag)
@@ -852,6 +846,7 @@ fn resolve_show_options_scope(
             find_context,
             command,
         )?)),
+        (false, true, _) if global => resolve_show_options_global_scope(name, quiet),
         (false, true, Some(Target::Pane(target))) => Ok(OptionScopeSelector::Pane(target)),
         (false, true, Some(_)) => Err(RmuxError::Server(format!(
             "{command} -p requires a pane target"

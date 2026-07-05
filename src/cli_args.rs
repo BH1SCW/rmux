@@ -362,7 +362,11 @@ impl Cli {
         let control_command_lines = if parsed_commands.is_empty() {
             Vec::new()
         } else {
-            vec![parsed_commands.to_tmux_string()]
+            parsed_commands
+                .commands()
+                .iter()
+                .map(rmux_core::command_parser::ParsedCommand::to_tmux_string)
+                .collect()
         };
         let mut command_queue = parsed_commands
             .into_commands()
