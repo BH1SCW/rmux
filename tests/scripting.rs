@@ -1661,14 +1661,18 @@ fn source_file_set_hook_run_immediately_uses_current_session_scope() -> Result<(
 }
 
 #[test]
-fn startup_config_set_hook_run_immediately_without_sessions_does_not_abort_file(
-) -> Result<(), Box<dyn Error>> {
-    let harness = CliHarness::new("startup-set-hook-run-immediate-no-session")?;
+fn startup_config_set_hook_without_sessions_does_not_abort_file() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("startup-set-hook-no-session")?;
     let _cleanup = harness.auto_start_cleanup()?;
     let config = harness.tmpdir().join("startup-hooks.conf");
     fs::write(
         &config,
-        "set -g @a 1\nset-hook -R client-attached\nset -g @b 2\n",
+        concat!(
+            "set -g @a 1\n",
+            "set-hook client-attached 'display-message startup-hook'\n",
+            "set-hook -R client-attached\n",
+            "set -g @b 2\n",
+        ),
     )?;
 
     let output = harness.run(&[
@@ -1689,6 +1693,57 @@ fn startup_config_set_hook_run_immediately_without_sessions_does_not_abort_file(
     assert_eq!(show_b.status.code(), Some(0));
     assert!(stderr(&show_b).is_empty());
     assert_eq!(stdout(&show_b), "2\n");
+    let hook = harness.run(&["show-hooks", "-g", "client-attached"])?;
+    assert_eq!(hook.status.code(), Some(0));
+    assert!(stderr(&hook).is_empty());
+    assert_eq!(
+        stdout(&hook),
+        "client-attached[0] display-message startup-hook\n"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn startup_config_set_option_pg_without_sessions_is_noop() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("startup-set-option-pg-no-session")?;
+    let _cleanup = harness.auto_start_cleanup()?;
+    let config = harness.tmpdir().join("startup-set-option-pg.conf");
+    fs::write(
+        &config,
+        "set -pg pane-border-style fg=colour3\nset -g @after-set-pg yes\n",
+    )?;
+
+    let output = harness.run(&[
+        "-f",
+        config.to_str().expect("utf-8 config"),
+        "new-session",
+        "-d",
+        "-s",
+        "alpha",
+    ])?;
+    assert_success(&output);
+
+    let after = harness.run(&["show-options", "-gqv", "@after-set-pg"])?;
+    assert_eq!(after.status.code(), Some(0));
+    assert!(stderr(&after).is_empty());
+    assert_eq!(stdout(&after), "yes\n");
+
+    let global = harness.run(&["show-options", "-gqv", "pane-border-style"])?;
+    assert_eq!(global.status.code(), Some(0));
+    assert!(stderr(&global).is_empty());
+    assert_eq!(stdout(&global), "default\n");
+
+    let pane = harness.run(&[
+        "show-options",
+        "-pqv",
+        "-t",
+        "alpha:0.0",
+        "pane-border-style",
+    ])?;
+    assert_eq!(pane.status.code(), Some(0));
+    assert!(stderr(&pane).is_empty());
+    assert!(stdout(&pane).is_empty());
 
     Ok(())
 }

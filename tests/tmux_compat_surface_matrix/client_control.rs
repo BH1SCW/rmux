@@ -166,16 +166,33 @@ fn tmux_compat_choose_client_multi_attached_overlay_rows_when_frozen_tmux_is_ava
 
     let choose = harness.run_pair_with(&tmux_binary, &["choose-client"], config)?;
     assert_quiet_success(&choose);
-    std::thread::sleep(Duration::from_millis(250));
-
-    let rmux_cells = render_cells(&drain_pty(&mut rmux_first)?, 80, 24)
-        .into_iter()
-        .map(|line| normalize_pts_paths(line.trim_end()))
-        .collect::<Vec<_>>();
-    let tmux_cells = render_cells(&drain_pty(&mut tmux_first)?, 80, 24)
-        .into_iter()
-        .map(|line| normalize_pts_paths(line.trim_end()))
-        .collect::<Vec<_>>();
+    let mut rmux_bytes = Vec::new();
+    let mut tmux_bytes = Vec::new();
+    let mut rmux_cells = Vec::new();
+    let mut tmux_cells = Vec::new();
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(100));
+        rmux_bytes.extend(drain_pty(&mut rmux_first)?);
+        tmux_bytes.extend(drain_pty(&mut tmux_first)?);
+        rmux_cells = render_cells(&rmux_bytes, 80, 24)
+            .into_iter()
+            .map(|line| normalize_pts_paths(line.trim_end()))
+            .collect::<Vec<_>>();
+        tmux_cells = render_cells(&tmux_bytes, 80, 24)
+            .into_iter()
+            .map(|line| normalize_pts_paths(line.trim_end()))
+            .collect::<Vec<_>>();
+        if [0usize, 1, 11, 22].into_iter().all(|row| {
+            if row == 11 {
+                collapse_repeated_horizontal_borders(&rmux_cells[row])
+                    == collapse_repeated_horizontal_borders(&tmux_cells[row])
+            } else {
+                rmux_cells[row] == tmux_cells[row]
+            }
+        }) {
+            break;
+        }
+    }
 
     for row in [0usize, 1, 11, 22] {
         if row == 11 {

@@ -190,7 +190,7 @@ async fn eof_on_empty_input_emits_bare_exit() {
         .expect("forward control task joins")
         .expect("forward control succeeds");
 
-    assert_bare_exit_without_initial_control_frame(&rendered);
+    assert_initial_control_frame_then_exit(&rendered);
 }
 
 #[tokio::test]
@@ -228,12 +228,15 @@ async fn eof_after_command_block_appends_exit() {
         .expect("forward control succeeds");
 
     let rendered = String::from_utf8(rendered).expect("utf-8 control stream");
-    let begin = parse_guard_line(&rendered, "%begin ")
+    let begin = parse_guard_lines(&rendered, "%begin ")
+        .pop()
         .expect("expected %begin guard for the command block");
-    let end =
-        parse_guard_line(&rendered, "%end ").expect("expected %end guard for the command block");
+    let end = parse_guard_lines(&rendered, "%end ")
+        .pop()
+        .expect("expected %end guard for the command block");
     assert_eq!(begin.command_number, end.command_number);
     assert_eq!(begin.flags, end.flags);
+    assert_eq!(begin.flags, 1);
     assert!(
         begin.time_secs > 0,
         "begin timestamp must be populated: {begin:?}"
@@ -565,10 +568,10 @@ async fn wait_for_waiter(handler: &RequestHandler, channel: &str) {
 }
 
 #[tokio::test]
-async fn empty_line_input_emits_bare_exit_without_begin() {
-    // Minimal control-mode scenario: a bare `\n` as the first input
-    // byte must route through the in-loop empty-line branch and emit a
-    // bare `%exit\n` with no preceding %begin/%end/%error guard tuple.
+async fn empty_line_input_emits_initial_frame_and_bare_exit() {
+    // Minimal control-mode scenario: a bare `\n` as the first input byte must
+    // route through the in-loop empty-line branch after the initial tmux-style
+    // control guard pair, then terminate with a bare `%exit\n`.
     let handler = Arc::new(RequestHandler::new());
     let (server_stream, mut client_stream) = UnixStream::pair().expect("unix stream pair");
     let (_shutdown_tx, shutdown_rx) = watch::channel(());
@@ -599,7 +602,7 @@ async fn empty_line_input_emits_bare_exit_without_begin() {
         .expect("forward control task joins")
         .expect("forward control succeeds");
 
-    assert_bare_exit_without_initial_control_frame(&rendered);
+    assert_initial_control_frame_then_exit(&rendered);
 }
 
 #[tokio::test]
@@ -636,15 +639,15 @@ async fn crlf_empty_line_also_emits_bare_exit() {
         .expect("forward control task joins")
         .expect("forward control succeeds");
 
-    assert_bare_exit_without_initial_control_frame(&rendered);
+    assert_initial_control_frame_then_exit(&rendered);
 }
 
 #[tokio::test]
 async fn incomplete_trailing_line_is_discarded_on_eof() {
     // control-mode contract: `extract_complete_control_lines` discards any
     // incomplete trailing line on EOF (tmux `evbuffer_readln` semantics).
-    // The command-without-newline must not trigger a %begin, and the
-    // transcript must still terminate in a bare `%exit\n`.
+    // The command-without-newline must not trigger a user-command %begin, and
+    // the transcript must still terminate in a bare `%exit\n`.
     let handler = Arc::new(RequestHandler::new());
     let (server_stream, mut client_stream) = UnixStream::pair().expect("unix stream pair");
     let (_shutdown_tx, shutdown_rx) = watch::channel(());
@@ -680,18 +683,30 @@ async fn incomplete_trailing_line_is_discarded_on_eof() {
         .expect("forward control task joins")
         .expect("forward control succeeds");
 
-    assert_bare_exit_without_initial_control_frame(&rendered);
+    assert_initial_control_frame_then_exit(&rendered);
 }
 
-fn assert_bare_exit_without_initial_control_frame(rendered: &[u8]) {
+fn assert_initial_control_frame_then_exit(rendered: &[u8]) {
     let rendered = String::from_utf8(rendered.to_vec()).expect("utf-8 control stream");
-    assert!(
-        parse_guard_line(&rendered, "%begin ").is_none(),
-        "empty/discarded input must not emit %begin: {rendered:?}"
+    let begins = parse_guard_lines(&rendered, "%begin ");
+    let ends = parse_guard_lines(&rendered, "%end ");
+    assert_eq!(
+        begins.len(),
+        1,
+        "empty/discarded input must emit only the initial %begin: {rendered:?}"
     );
+    assert_eq!(
+        ends.len(),
+        1,
+        "empty/discarded input must emit only the initial %end: {rendered:?}"
+    );
+    assert_eq!(begins[0].command_number, 1);
+    assert_eq!(begins[0].flags, 0);
+    assert_eq!(ends[0].command_number, 1);
+    assert_eq!(ends[0].flags, 0);
     assert!(
-        parse_guard_line(&rendered, "%end ").is_none(),
-        "empty/discarded input must not emit %end: {rendered:?}"
+        !rendered.contains("%error "),
+        "empty/discarded input must not emit %error: {rendered:?}"
     );
     assert!(
         rendered.ends_with("%exit\n"),
@@ -706,8 +721,17 @@ struct TestGuardTuple {
     flags: u8,
 }
 
-fn parse_guard_line(output: &str, prefix: &str) -> Option<TestGuardTuple> {
-    let line = output.lines().find(|line| line.starts_with(prefix))?;
+fn parse_guard_lines(output: &str, prefix: &str) -> Vec<TestGuardTuple> {
+    output
+        .lines()
+        .filter_map(|line| parse_guard_tuple(line, prefix))
+        .collect()
+}
+
+fn parse_guard_tuple(line: &str, prefix: &str) -> Option<TestGuardTuple> {
+    if !line.starts_with(prefix) {
+        return None;
+    }
     let rest = line.strip_prefix(prefix)?;
     let mut parts = rest.split_whitespace();
     let time_secs = parts.next()?.parse::<i64>().ok()?;

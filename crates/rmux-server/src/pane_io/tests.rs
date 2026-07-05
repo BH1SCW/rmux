@@ -65,6 +65,20 @@ fn overlay_generation_rejects_stale_clears_after_switches_or_newer_overlays() {
         &mut current_overlay_generation,
         &OverlayFrame::new(Vec::new(), 0, 3)
     ));
+    assert_eq!(current_overlay_generation, 2);
+
+    assert!(should_emit_overlay(
+        1,
+        &mut current_overlay_generation,
+        &OverlayFrame::new(Vec::new(), 2, 3)
+    ));
+    assert_eq!(current_overlay_generation, 3);
+
+    assert!(!should_emit_overlay(
+        2,
+        &mut current_overlay_generation,
+        &OverlayFrame::new(Vec::new(), 1, 4)
+    ));
 }
 
 #[test]

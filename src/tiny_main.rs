@@ -1365,7 +1365,7 @@ fn run_legacy_wire_v1_kill_server(socket_path: &Path) -> Result<i32, String> {
             }
         };
 
-    match connection.kill_server_legacy_wire_v1() {
+    match connection.kill_server_legacy_wire(1) {
         Ok(()) => {
             wait_for_killed_server_socket_cleanup(socket_path);
             Ok(0)

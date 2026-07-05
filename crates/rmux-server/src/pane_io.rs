@@ -1481,15 +1481,14 @@ async fn process_socket_messages(
     active_emit_cache: &mut Option<(u64, rmux_proto::WindowTarget)>,
     locked: &mut bool,
 ) -> io::Result<bool> {
-    let mut saw_client_activity = false;
+    let mut forwarded_to_pane = false;
     let mut data_scratch = [0_u8; ATTACH_INPUT_STACK_PAYLOAD];
     loop {
         while let Some(bytes) = decoder
             .next_data_payload_into(&mut data_scratch)
             .map_err(invalid_attach_message)?
         {
-            saw_client_activity = true;
-            process_attach_data_payload(
+            forwarded_to_pane |= process_attach_data_payload(
                 live_input,
                 stream,
                 current_target.as_deref_mut(),
@@ -1506,8 +1505,7 @@ async fn process_socket_messages(
         };
         match message {
             AttachMessage::Data(bytes) => {
-                saw_client_activity = true;
-                process_attach_data_payload(
+                forwarded_to_pane |= process_attach_data_payload(
                     live_input,
                     stream,
                     current_target.as_deref_mut(),
@@ -1519,8 +1517,7 @@ async fn process_socket_messages(
                 .await?;
             }
             AttachMessage::Keystroke(keystroke) => {
-                saw_client_activity = true;
-                let forwarded_to_pane = if *locked {
+                let keystroke_forwarded_to_pane = if *locked {
                     pending_input.clear();
                     false
                 } else {
@@ -1534,12 +1531,13 @@ async fn process_socket_messages(
                         )
                         .await?
                 };
+                forwarded_to_pane |= keystroke_forwarded_to_pane;
                 let response = live_input
                     .handler
                     .handle_attached_keystroke(
                         live_input.attach_pid,
                         &keystroke,
-                        !forwarded_to_pane,
+                        !keystroke_forwarded_to_pane,
                     )
                     .await
                     .map_err(io::Error::other)?;
@@ -1599,7 +1597,7 @@ async fn process_socket_messages(
         }
     }
 
-    Ok(saw_client_activity)
+    Ok(forwarded_to_pane)
 }
 
 #[cfg(any(unix, windows))]
@@ -1611,10 +1609,10 @@ async fn process_attach_data_payload(
     active_emit_cache: &mut Option<(u64, rmux_proto::WindowTarget)>,
     locked: &mut bool,
     bytes: &[u8],
-) -> io::Result<()> {
+) -> io::Result<bool> {
     if *locked {
         pending_input.clear();
-        return Ok(());
+        return Ok(false);
     }
     #[cfg(windows)]
     {
@@ -1640,7 +1638,7 @@ async fn process_attach_data_payload(
                     let echo_enabled = master.local_echo_enabled().unwrap_or(false);
                     maybe_emit_predicted_local_echo(stream, current_target, echo_enabled, bytes)
                         .await?;
-                    return Ok(());
+                    return Ok(true);
                 }
             }
         }

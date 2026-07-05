@@ -311,6 +311,7 @@ fn resolve_hook_scope(request: HookScopeRequest<'_>) -> Result<ScopeSelector, Rm
         (false, false, None) if run_immediately => Ok(ScopeSelector::Session(
             implicit_session_name(sessions, find_context, command)?,
         )),
+        (false, false, None) if sessions.is_empty() => Ok(ScopeSelector::Global),
         (false, false, None) => Ok(ScopeSelector::Session(implicit_session_name(
             sessions,
             find_context,

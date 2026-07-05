@@ -212,16 +212,23 @@ fn prefix_q_display_panes_timeout_matches_tmux_when_frozen_tmux_is_available(
     let mut tmux_attach = spawn_tmux_attached_input_client(&harness, &tmux_binary, "alpha")?;
     wait_for_attached_clients(&harness, &tmux_binary, config, &deadline)?;
 
-    std::thread::sleep(Duration::from_millis(200));
+    std::thread::sleep(Duration::from_millis(1_500));
     let mut rmux_bytes = drain_pty(&mut rmux_attach)?;
     let mut tmux_bytes = drain_pty(&mut tmux_attach)?;
 
     write_attached_keys(&mut rmux_attach, b"\x02q", &deadline)?;
     write_attached_keys(&mut tmux_attach, b"\x02q", &deadline)?;
 
-    std::thread::sleep(Duration::from_millis(200));
-    rmux_bytes.extend(drain_pty(&mut rmux_attach)?);
-    tmux_bytes.extend(drain_pty(&mut tmux_attach)?);
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(100));
+        rmux_bytes.extend(drain_pty(&mut rmux_attach)?);
+        tmux_bytes.extend(drain_pty(&mut tmux_attach)?);
+        if display_panes_overlay_visible(&render_transcript(&rmux_bytes, 80, 24))
+            && display_panes_overlay_visible(&render_transcript(&tmux_bytes, 80, 24))
+        {
+            break;
+        }
+    }
 
     let rmux_early = render_transcript(&rmux_bytes, 80, 24);
     let tmux_early = render_transcript(&tmux_bytes, 80, 24);

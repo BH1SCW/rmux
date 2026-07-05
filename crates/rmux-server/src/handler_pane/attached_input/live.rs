@@ -99,7 +99,7 @@ impl RequestHandler {
         pending_input: &mut Vec<u8>,
         bytes: &[u8],
         active_emit_cache: &mut ActiveClientEmitCache,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         self.handle_attached_live_input_inner_cached(
             attach_pid,
             pending_input,
@@ -107,7 +107,6 @@ impl RequestHandler {
             active_emit_cache,
         )
         .await
-        .map(|_| ())
     }
 
     #[async_recursion::async_recursion]

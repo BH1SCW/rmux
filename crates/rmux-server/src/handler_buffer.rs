@@ -296,7 +296,7 @@ impl RequestHandler {
         &self,
         request: rmux_proto::CapturePaneRequest,
     ) -> Response {
-        let mut content = {
+        let (mut content, line_flags) = {
             let mut state = self.state.lock().await;
             let range = ScreenCaptureRange {
                 start: request.start,
@@ -305,23 +305,31 @@ impl RequestHandler {
                 end_is_absolute: request.end_is_absolute,
             };
             let options = capture_render_options(&request);
-            match state.capture_transcript_for_command(
-                &request.target,
-                PaneCaptureRequest {
-                    range,
-                    options,
-                    alternate: request.alternate,
-                    use_mode_screen: request.use_mode_screen,
-                    pending_input: request.pending_input,
-                    quiet: request.quiet,
-                    escape_pending: request.escape_sequences,
-                },
-            ) {
-                Ok(content) => content,
-                Err(error) => return Response::Error(ErrorResponse { error }),
-            }
+            let capture_request = PaneCaptureRequest {
+                range,
+                options,
+                alternate: request.alternate,
+                use_mode_screen: request.use_mode_screen,
+                pending_input: request.pending_input,
+                quiet: request.quiet,
+                escape_pending: request.escape_sequences,
+            };
+            let line_flags = if request.include_format {
+                match state.capture_line_format_flags(&request.target, capture_request) {
+                    Ok(flags) => Some(flags),
+                    Err(error) => return Response::Error(ErrorResponse { error }),
+                }
+            } else {
+                None
+            };
+            let content =
+                match state.capture_transcript_for_command(&request.target, capture_request) {
+                    Ok(content) => content,
+                    Err(error) => return Response::Error(ErrorResponse { error }),
+                };
+            (content, line_flags)
         };
-        apply_capture_format_flags(&mut content, &request);
+        apply_capture_format_flags(&mut content, &request, line_flags.as_deref());
 
         if request.print {
             let mut stdout = content;

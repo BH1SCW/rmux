@@ -119,6 +119,16 @@ pub(crate) async fn forward_control(
     let mut current_command: Option<ActiveControlCommand> = None;
     let mut command_numbering = ControlCommandNumbering::new();
 
+    let initial_timestamp = unix_epoch_seconds();
+    output_queue.enqueue_line(
+        format_guard_line(ControlGuardKind::Begin, initial_timestamp, 1, 0).into_bytes(),
+        false,
+    );
+    output_queue.enqueue_line(
+        format_guard_line(ControlGuardKind::End, initial_timestamp, 1, 0).into_bytes(),
+        false,
+    );
+
     refresh_subscriptions(
         &handler,
         session_name.as_ref(),

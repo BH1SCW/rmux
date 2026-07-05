@@ -155,10 +155,6 @@ fn run_default_list_keys(request: ListKeysRequest) -> Result<i32, ExitFailure> {
         },
         None => None,
     };
-    if filter_key.is_some() {
-        write_command_output(&CommandOutput::from_stdout(Vec::new()))?;
-        return Ok(0);
-    }
     let store = KeyBindingStore::default();
     if let Some(table_name) = request.table_name.as_deref() {
         if store.table(table_name).is_none() {
@@ -169,6 +165,13 @@ fn run_default_list_keys(request: ListKeysRequest) -> Result<i32, ExitFailure> {
         }
     }
     let mut bindings = list_default_key_bindings(&store, &request, sort_order);
+    if let Some(filter_key) = filter_key {
+        if request.table_name.is_some() {
+            write_command_output(&CommandOutput::from_stdout(Vec::new()))?;
+            return Ok(0);
+        }
+        bindings.retain(|binding| key_code_lookup_bits(binding.binding().key()) == filter_key);
+    }
     if request.notes && !request.include_unnoted {
         bindings.retain(|binding| binding.binding().note().is_some());
     }

@@ -207,6 +207,15 @@ pub(super) fn assert_exact_tmux_compat(run: &TmuxCompatRun) {
     assert_eq!(run.tmux.stderr, run.rmux.stderr);
 }
 
+pub(super) fn drop_deferred_new_pane_binding(output: &[u8]) -> Vec<u8> {
+    output
+        .split_inclusive(|byte| *byte == b'\n')
+        .filter(|line| *line != b"prefix:*:0\n")
+        .flatten()
+        .copied()
+        .collect()
+}
+
 pub(super) fn collapse_repeated_horizontal_borders(line: &str) -> String {
     let mut collapsed = String::with_capacity(line.len());
     let mut previous_horizontal = false;
@@ -650,6 +659,11 @@ pub(super) fn normalize_pts_paths(line: &str) -> String {
     while let Some(ch) = chars.next() {
         normalized.push(ch);
         if normalized.ends_with("/dev/pts/") {
+            while chars.peek().is_some_and(|next| next.is_ascii_digit()) {
+                let _ = chars.next();
+            }
+            normalized.push('N');
+        } else if normalized.ends_with("/dev/ttys") {
             while chars.peek().is_some_and(|next| next.is_ascii_digit()) {
                 let _ = chars.next();
             }

@@ -128,6 +128,56 @@ fn capture_pane_format_flags_match_tmux_supported_surface() -> Result<(), Box<dy
 }
 
 #[test]
+fn capture_pane_format_flags_mark_wrapped_lines() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("capture-pane-format-wrapped")?;
+    let _cleanup = harness.auto_start_cleanup()?;
+    assert_success(&harness.run(&[
+        "new-session",
+        "-d",
+        "-x",
+        "8",
+        "-y",
+        "4",
+        "-s",
+        "alpha",
+        "printf 'abcdefghijklmnop'; sleep 3",
+    ])?);
+    let _ = wait_for_capture(&harness, "ijklmnop")?;
+
+    let line_flags = harness.run(&["capture-pane", "-pF", "-t", "alpha:0.0"])?;
+    assert_eq!(line_flags.status.code(), Some(0));
+    assert!(stderr(&line_flags).is_empty());
+    assert!(
+        stdout(&line_flags).starts_with("W abcdefgh\n- ijklmnop\n"),
+        "wrapped line flags did not match tmux: {:?}",
+        stdout(&line_flags)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn capture_pane_hyperlinks_prints_osc8_uri() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("capture-pane-hyperlinks")?;
+    let _cleanup = harness.auto_start_cleanup()?;
+    assert_success(&harness.run(&[
+        "new-session",
+        "-d",
+        "-s",
+        "alpha",
+        "printf '\\033]8;id=abc;https://example.com\\033\\\\link\\033]8;;\\033\\\\\\n'; sleep 3",
+    ])?);
+    let _ = wait_for_capture(&harness, "link")?;
+
+    let hyperlinks = harness.run(&["capture-pane", "-pH", "-t", "alpha:0.0"])?;
+    assert_eq!(hyperlinks.status.code(), Some(0));
+    assert!(stderr(&hyperlinks).is_empty());
+    assert_eq!(stdout(&hyperlinks), "https://example.com\n");
+
+    Ok(())
+}
+
+#[test]
 fn capture_pane_writes_buffer_without_printing() -> Result<(), Box<dyn Error>> {
     let harness = CliHarness::new("capture-buffer")?;
     let mut daemon = harness.start_hidden_daemon()?;

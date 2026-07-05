@@ -43,6 +43,14 @@ fn lookup_rejects_unknown_commands_with_tmux_diagnostic() {
         lookup_command("wait-pane").unwrap_err().to_string(),
         "unknown command: wait-pane"
     );
+    assert_eq!(
+        lookup_command("new-pane").unwrap_err().to_string(),
+        "unknown command: new-pane"
+    );
+    assert_eq!(
+        lookup_command("newp").unwrap_err().to_string(),
+        "unknown command: newp"
+    );
 }
 
 #[test]

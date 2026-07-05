@@ -3,13 +3,11 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rmux_client::{connect, ClientError, Connection, StartServerError};
-#[cfg(not(windows))]
 use rmux_client::{connect_or_absent, ConnectResult};
-use rmux_proto::ListSessionsRequest;
-#[cfg(not(windows))]
 use rmux_proto::RmuxError;
 #[cfg(windows)]
 use rmux_proto::CAPABILITY_DAEMON_STATUS;
+use rmux_proto::{ListSessionsRequest, RMUX_WIRE_VERSION};
 
 use super::{
     expect_command_output, resolve_session_target_or_current, run_command, run_command_resolved,
@@ -58,7 +56,12 @@ pub(super) fn run_kill_server(socket_path: &Path) -> Result<i32, ExitFailure> {
     match probe_kill_server_compatible(&mut connection) {
         Ok(()) => {}
         Err(error) if kill_server_connection_closed(&error) => return Ok(0),
-        Err(error) => return Err(ExitFailure::from_client(error)),
+        Err(error) => {
+            if let Some(wire_version) = legacy_shutdown_fallback_wire_version(&error) {
+                return run_legacy_wire_kill_server(socket_path, wire_version);
+            }
+            return Err(ExitFailure::from_client(error));
+        }
     }
     match connection.kill_server_after_write() {
         Ok(()) => Ok(0),
@@ -85,10 +88,13 @@ pub(super) fn run_kill_server(socket_path: &Path) -> Result<i32, ExitFailure> {
             wait_for_killed_server_socket_cleanup(socket_path);
             Ok(0)
         }
-        Err(error) if legacy_wire_v1_fallback_applies(&error) => {
-            run_legacy_wire_v1_kill_server(socket_path)
+        Err(error) => {
+            if let Some(wire_version) = legacy_shutdown_fallback_wire_version(&error) {
+                run_legacy_wire_kill_server(socket_path, wire_version)
+            } else {
+                Err(ExitFailure::from_client(error))
+            }
         }
-        Err(error) => Err(ExitFailure::from_client(error)),
     }
 }
 
@@ -99,8 +105,7 @@ fn probe_kill_server_compatible(connection: &mut Connection) -> Result<(), Clien
         .map(|_| ())
 }
 
-#[cfg(not(windows))]
-fn run_legacy_wire_v1_kill_server(socket_path: &Path) -> Result<i32, ExitFailure> {
+fn run_legacy_wire_kill_server(socket_path: &Path, wire_version: u32) -> Result<i32, ExitFailure> {
     let mut connection = match connect_or_absent(socket_path)
         .map_err(|error| ExitFailure::from_client_connect(socket_path, error))?
     {
@@ -111,7 +116,7 @@ fn run_legacy_wire_v1_kill_server(socket_path: &Path) -> Result<i32, ExitFailure
         }
     };
 
-    match connection.kill_server_legacy_wire_v1() {
+    match connection.kill_server_legacy_wire(wire_version) {
         Ok(()) => {
             wait_for_killed_server_socket_cleanup(socket_path);
             Ok(0)
@@ -196,10 +201,13 @@ fn kill_server_connection_closed(error: &ClientError) -> bool {
         )
 }
 
-#[cfg(not(windows))]
-fn legacy_wire_v1_fallback_applies(error: &ClientError) -> bool {
-    matches!(
-        error,
-        ClientError::Protocol(RmuxError::UnsupportedWireVersion { got, .. }) if *got <= 1
-    )
+fn legacy_shutdown_fallback_wire_version(error: &ClientError) -> Option<u32> {
+    match error {
+        ClientError::Protocol(RmuxError::UnsupportedWireVersion { got, .. })
+            if (1..RMUX_WIRE_VERSION).contains(got) =>
+        {
+            Some(*got)
+        }
+        _ => None,
+    }
 }

@@ -557,11 +557,19 @@ fn resolve_set_option_scope(
     let supports_scope = |scope: &OptionScopeSelector| option_name_supports_scope(option, scope);
 
     if global && !is_user && pane && !server && !window && option_name_supports_pane_scope(option) {
-        if let Some(Target::Pane(target)) = target.clone() {
-            let scope = OptionScopeSelector::Pane(target);
-            if supports_scope(&scope) {
-                return Ok(scope.into());
+        match target.clone() {
+            Some(Target::Pane(target)) => {
+                let scope = OptionScopeSelector::Pane(target);
+                if supports_scope(&scope) {
+                    return Ok(scope.into());
+                }
             }
+            Some(_) => {
+                return Err(RmuxError::Server(
+                    "set-option -p requires a pane target".to_owned(),
+                ));
+            }
+            None => return Ok(ResolvedSetOptionScope::NoOp),
         }
     }
 

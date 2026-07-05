@@ -23,7 +23,7 @@ use rmux_client::INTERNAL_DAEMON_FLAG;
 use rmux_core::command_parser::COMMAND_TABLE;
 use rmux_proto::{
     encode_frame, ErrorResponse, FrameDecoder, Request, Response, RmuxError, CONTROL_CONTROL_END,
-    CONTROL_CONTROL_START, RMUX_WIRE_VERSION,
+    CONTROL_CONTROL_START, RMUX_FRAME_MAGIC, RMUX_WIRE_VERSION,
 };
 use rmux_pty::TerminalSize;
 
@@ -94,12 +94,15 @@ fn spawn_incompatible_wire_server(socket_path: &Path) -> io::Result<JoinHandle<i
             decoder.push_bytes(&buffer[..bytes_read]);
         }
 
-        write_legacy_incompatible_wire_response(&mut stream)
+        write_legacy_incompatible_wire_response(&mut stream, 1)
     });
     Ok(handle)
 }
 
-fn write_legacy_incompatible_wire_response(stream: &mut impl Write) -> io::Result<()> {
+fn write_legacy_incompatible_wire_response(
+    stream: &mut impl Write,
+    wire_version: u8,
+) -> io::Result<()> {
     let response = Response::Error(ErrorResponse {
         error: RmuxError::UnsupportedWireVersion {
             got: RMUX_WIRE_VERSION,
@@ -115,8 +118,79 @@ fn write_legacy_incompatible_wire_response(stream: &mut impl Write) -> io::Resul
             "unexpected encoded RMUX wire envelope",
         ));
     }
-    frame[1] = 1;
+    frame[1] = wire_version;
     stream.write_all(&frame)
+}
+
+fn spawn_wire_v3_kill_server(socket_path: &Path) -> io::Result<JoinHandle<io::Result<()>>> {
+    if let Some(parent) = socket_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let _ = fs::remove_file(socket_path);
+    let listener = UnixListener::bind(socket_path)?;
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept()?;
+        let mut decoder = FrameDecoder::new();
+        let mut buffer = [0_u8; 1024];
+        loop {
+            match decoder.next_frame::<Request>() {
+                Ok(Some(Request::KillServer(_))) => break,
+                Ok(Some(request)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("expected kill-server request, got {request:?}"),
+                    ));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, error));
+                }
+            }
+
+            let bytes_read = stream.read(&mut buffer)?;
+            if bytes_read == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "client closed before sending first kill-server request",
+                ));
+            }
+            decoder.push_bytes(&buffer[..bytes_read]);
+        }
+        write_legacy_incompatible_wire_response(&mut stream, 3)?;
+        drop(stream);
+
+        let (mut stream, _) = listener.accept()?;
+        let bytes_read = stream.read(&mut buffer)?;
+        if bytes_read < 10 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "wire-v3 kill-server fallback frame was truncated",
+            ));
+        }
+        if buffer[0] != RMUX_FRAME_MAGIC || buffer[1] != 3 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "expected wire-v3 RMUX envelope, got magic={:?} version={:?}",
+                    buffer.first(),
+                    buffer.get(1)
+                ),
+            ));
+        }
+        let length = u32::from_le_bytes(
+            buffer[2..6]
+                .try_into()
+                .expect("wire-v3 test frame includes fixed length"),
+        );
+        if length != 4 || buffer[6..10] != 72_u32.to_le_bytes() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "wire-v3 fallback did not send a kill-server request",
+            ));
+        }
+        Ok(())
+    });
+    Ok(handle)
 }
 
 fn spawn_alias_fallback_incompatible_wire_server(
@@ -402,7 +476,10 @@ fn list_keys_uses_default_table_without_server() -> Result<(), Box<dyn Error>> {
         .contains("bind-key    -T prefix M-6     select-layout main-horizontal-mirrored"));
     assert!(stdout(&output)
         .contains("bind-key    -T prefix M-7     select-layout main-vertical-mirrored"));
-    assert!(stdout(&output).contains("bind-key    -T prefix *       new-pane"));
+    assert!(
+        !stdout(&output).contains("new-pane"),
+        "new-pane is deferred in the tmux-3.7 ledger and must not be advertised"
+    );
     assert!(stdout(&output).contains("bind-key    -T prefix \\\"      split-window"));
     assert!(stdout(&output).contains("bind-key    -T prefix \\~      show-messages"));
     assert!(stderr(&output).is_empty());
@@ -459,8 +536,15 @@ fn list_keys_matches_tmux_table_errors_notes_and_first_line_alignment() -> Resul
 }
 
 #[test]
-fn list_keys_key_filter_is_silent_for_valid_keys() -> Result<(), Box<dyn Error>> {
-    let harness = CliHarness::new("list-keys-key-filter-silent")?;
+fn list_keys_key_filter_matches_all_tables_without_explicit_table() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("list-keys-key-filter")?;
+
+    let all_tables = harness.run(&["list-keys", "C-b"])?;
+    assert_eq!(all_tables.status.code(), Some(0));
+    assert!(stdout(&all_tables).contains("-T copy-mode    C-b send-keys -X cursor-left"));
+    assert!(stdout(&all_tables).contains("-T copy-mode-vi C-b send-keys -X page-up"));
+    assert!(stdout(&all_tables).contains("-T prefix       C-b send-prefix"));
+    assert!(stderr(&all_tables).is_empty());
 
     let absent_bound = harness.run(&["list-keys", "-T", "prefix", "d"])?;
     assert_eq!(absent_bound.status.code(), Some(0));
@@ -478,6 +562,11 @@ fn list_keys_key_filter_is_silent_for_valid_keys() -> Result<(), Box<dyn Error>>
 
     let _daemon = harness.start_hidden_daemon()?;
     assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
+    let connected_all_tables = harness.run(&["list-keys", "C-b"])?;
+    assert_eq!(connected_all_tables.status.code(), Some(0));
+    assert!(stdout(&connected_all_tables).contains("-T prefix       C-b send-prefix"));
+    assert!(stderr(&connected_all_tables).is_empty());
+
     let connected = harness.run(&["list-keys", "-T", "prefix", "d"])?;
     assert_eq!(connected.status.code(), Some(0));
     assert!(stdout(&connected).is_empty());
@@ -848,6 +937,18 @@ fn kill_server_shuts_down_daemon_and_cleans_socket() -> Result<(), Box<dyn Error
     wait_for_socket_cleanup(harness.socket_path())?;
 
     let _ = daemon.child_mut().wait();
+    Ok(())
+}
+
+#[test]
+fn kill_server_falls_back_to_wire_v3_shutdown_for_0_8_daemon() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("kill-server-wire-v3-fallback")?;
+    let server = spawn_wire_v3_kill_server(harness.socket_path())?;
+
+    let output = harness.run(&["kill-server"])?;
+
+    assert_success(&output);
+    server.join().expect("fake wire-v3 server should exit")?;
     Ok(())
 }
 
@@ -1938,6 +2039,32 @@ fn show_options_default_shell_reports_resolved_shell() -> Result<(), Box<dyn Err
     assert_eq!(local.status.code(), Some(0));
     assert!(stdout(&local).is_empty());
     assert!(stderr(&local).is_empty());
+    Ok(())
+}
+
+#[test]
+fn show_options_default_shell_preserves_explicit_value() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("show-options-default-shell-explicit")?;
+    let _daemon = harness.start_hidden_daemon()?;
+    let expected_shell = "/tmp/rmux-explicit-shell";
+
+    assert_success(&harness.run(&["set-option", "-g", "default-shell", expected_shell])?);
+
+    let named = harness.run(&["show-options", "-g", "default-shell"])?;
+    assert_eq!(named.status.code(), Some(0));
+    assert_eq!(stdout(&named), format!("default-shell {expected_shell}\n"));
+    assert!(stderr(&named).is_empty());
+
+    let value = harness.run(&["show-options", "-gv", "default-shell"])?;
+    assert_eq!(value.status.code(), Some(0));
+    assert_eq!(stdout(&value), format!("{expected_shell}\n"));
+    assert!(stderr(&value).is_empty());
+
+    let all = harness.run(&["show-options", "-g"])?;
+    assert_eq!(all.status.code(), Some(0));
+    assert!(stdout(&all).contains(&format!("default-shell {expected_shell}\n")));
+    assert!(stderr(&all).is_empty());
+
     Ok(())
 }
 

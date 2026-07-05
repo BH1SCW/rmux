@@ -737,6 +737,8 @@ fn collect_list_pane_output_with_selection(
                     pane_index: pane.index(),
                     size: pane.geometry(),
                     title: render_runtime_template("#{pane_title}", &runtime, false),
+                    created_at: pane.created_at(),
+                    activity_at: pane.activity_at(),
                     rendered: render_list_panes_line(&runtime, format),
                 });
                 continue;
@@ -798,6 +800,8 @@ struct PaneListLine {
     pane_index: u32,
     size: rmux_core::PaneGeometry,
     title: String,
+    created_at: i64,
+    activity_at: i64,
     rendered: String,
 }
 
@@ -811,9 +815,8 @@ fn sort_pane_list_lines(rows: &mut [PaneListLine], sort_order: PaneListSortOrder
             PaneListSortOrder::Size => {
                 (left.size.cols(), left.size.rows()).cmp(&(right.size.cols(), right.size.rows()))
             }
-            PaneListSortOrder::Activity | PaneListSortOrder::Creation => {
-                (left.window_index, left.pane_index).cmp(&(right.window_index, right.pane_index))
-            }
+            PaneListSortOrder::Activity => left.activity_at.cmp(&right.activity_at),
+            PaneListSortOrder::Creation => left.created_at.cmp(&right.created_at),
         };
         let primary = if reversed { primary.reverse() } else { primary };
         primary.then_with(|| {

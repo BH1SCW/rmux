@@ -145,13 +145,16 @@ impl RequestHandler {
             },
             None => None,
         };
-        if filter_key.is_some() {
-            return Response::ListKeys(ListKeysResponse {
-                match_count: 0,
-                output: command_output_from_lines(&[]),
-            });
-        }
         let mut bindings = list_key_bindings(&state, &request, sort_order);
+        if let Some(filter_key) = filter_key {
+            if request.table_name.is_some() {
+                return Response::ListKeys(ListKeysResponse {
+                    match_count: 0,
+                    output: command_output_from_lines(&[]),
+                });
+            }
+            bindings.retain(|binding| key_code_lookup_bits(binding.binding().key()) == filter_key);
+        }
         if request.notes && !request.include_unnoted {
             bindings.retain(|binding| binding.binding().note().is_some());
         }

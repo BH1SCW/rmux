@@ -422,9 +422,10 @@ fn repeat_modifier_matches_tmux_3_7() {
         10_000
     );
     assert_eq!(
-        render_template("#{R:0123456789,1001}", &StaticWindowValues),
-        ""
+        render_template("#{R:0123456789,1001}", &StaticWindowValues).len(),
+        10_010
     );
+    assert_eq!(render_template("#{R:x,10001}", &StaticWindowValues), "");
 }
 
 #[test]

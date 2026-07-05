@@ -258,14 +258,22 @@ impl RequestHandler {
         .to_string_lossy()
         .into_owned();
         if request.value_only && matches!(request.name.as_deref(), Some("default-shell")) {
-            vec![shell]
+            if lines.as_slice() == [""] {
+                vec![shell]
+            } else {
+                lines
+            }
         } else if matches!(request.name.as_deref(), Some("default-shell")) {
-            vec![format!("default-shell {shell}")]
+            if lines.as_slice() == ["default-shell ''"] {
+                vec![format!("default-shell {shell}")]
+            } else {
+                lines
+            }
         } else {
             lines
                 .into_iter()
                 .map(|line| {
-                    if line == "default-shell ''" || line.starts_with("default-shell ") {
+                    if line == "default-shell ''" {
                         format!("default-shell {shell}")
                     } else {
                         line

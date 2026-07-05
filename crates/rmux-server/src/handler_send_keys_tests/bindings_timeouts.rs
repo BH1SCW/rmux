@@ -160,7 +160,7 @@ async fn list_keys_notes_render_effective_prefix_column() {
 }
 
 #[tokio::test]
-async fn list_keys_single_key_filter_is_silent_for_valid_bound_key() {
+async fn list_keys_single_key_filter_is_silent_for_explicit_table() {
     let handler = RequestHandler::new();
 
     let listed = handler
@@ -186,7 +186,7 @@ async fn list_keys_single_key_filter_is_silent_for_valid_bound_key() {
 }
 
 #[tokio::test]
-async fn list_keys_single_key_filter_is_silent_for_valid_key_across_tables() {
+async fn list_keys_single_key_filter_matches_valid_key_across_tables() {
     let handler = RequestHandler::new();
 
     let listed = handler
@@ -207,8 +207,19 @@ async fn list_keys_single_key_filter_is_silent_for_valid_key_across_tables() {
     };
 
     let stdout = String::from_utf8(response.command_output().stdout().to_vec()).unwrap();
-    assert_eq!(stdout, "");
-    assert_eq!(response.match_count, 0);
+    assert!(
+        stdout.contains("-T copy-mode    C-b send-keys -X cursor-left"),
+        "{stdout:?}"
+    );
+    assert!(
+        stdout.contains("-T copy-mode-vi C-b send-keys -X page-up"),
+        "{stdout:?}"
+    );
+    assert!(
+        stdout.contains("-T prefix       C-b send-prefix"),
+        "{stdout:?}"
+    );
+    assert_eq!(response.match_count, 3);
 }
 
 #[tokio::test]
