@@ -6,7 +6,7 @@
 
 - Matches tmux 3.7b format expansion, target resolution, and command parser
   precedence for the 0.9.0 compatibility surface, backed by
-  [format oracle tests](tests/formats_tmux37_oracle.rs),
+  [format oracle tests](tests/formats.rs),
   [target/format matrix tests](tests/acceptance_target_format_matrix.rs), and
   [CLI matrix tests](tests/acceptance_cli_matrix.rs).
 - Matches tmux 3.7b source-file and startup config edge cases including CRLF,
@@ -17,7 +17,7 @@
 - Matches tmux 3.7b hook lifecycle, status rendering, root mouse bindings,
   copy-mode defaults, attach passthrough, and control-mode framing where RMUX
   advertises support, backed by
-  [hook lifecycle tests](tests/hooks_tmux37_oracle.rs),
+  [hook lifecycle tests](tests/scripting.rs),
   [attach flow tests](tests/cli_attach_flow.rs), and
   [control-mode oracle rows](tests/tmux_compat_surface_matrix/client_control.rs).
 - Updated the command inventory so `list-commands`, help text, parser

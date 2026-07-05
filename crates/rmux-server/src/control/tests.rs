@@ -257,6 +257,75 @@ async fn eof_after_command_block_appends_exit() {
 }
 
 #[tokio::test]
+async fn eof_while_finite_control_command_is_pending_waits_for_completion() {
+    let handler = Arc::new(RequestHandler::new());
+    let (server_stream, mut client_stream) = UnixStream::pair().expect("unix stream pair");
+    let (_shutdown_tx, shutdown_rx) = watch::channel(());
+    let (_server_event_tx, server_event_rx) = mpsc::unbounded_channel();
+    let closing = Arc::new(AtomicBool::new(false));
+    let (shutdown_handle, _shutdown_request_rx) = ShutdownHandle::new();
+    let _requester_access_guard = handler.begin_detached_requester_access(4242, true);
+
+    let control_task = tokio::spawn(forward_control(
+        server_stream,
+        Arc::clone(&handler),
+        4242,
+        b"if-shell 'sleep 0.2; true' 'display-message -p ok'\n".to_vec(),
+        shutdown_rx,
+        server_event_rx,
+        ControlLifecycle {
+            closing: Arc::clone(&closing),
+            shutdown_handle,
+        },
+    ));
+
+    let mut begin_prefix = vec![0_u8; 256];
+    let bytes_read = client_stream
+        .read(&mut begin_prefix)
+        .await
+        .expect("control output begins");
+    let begin_prefix =
+        String::from_utf8(begin_prefix[..bytes_read].to_vec()).expect("control output is utf-8");
+    assert!(
+        begin_prefix.contains("%begin "),
+        "expected begin guard in initial output: {begin_prefix:?}"
+    );
+
+    client_stream
+        .shutdown()
+        .await
+        .expect("client write half closes");
+
+    let mut remaining = Vec::new();
+    read_control_to_end(&mut client_stream, &mut remaining).await;
+    control_task
+        .await
+        .expect("forward control task joins")
+        .expect("forward control succeeds");
+
+    let rendered = format!(
+        "{begin_prefix}{}",
+        String::from_utf8(remaining).expect("utf-8 control stream")
+    );
+    assert!(
+        rendered.contains("ok\n"),
+        "finite pending command should still emit stdout after EOF: {rendered:?}"
+    );
+    assert!(
+        rendered.contains("%end "),
+        "finite pending command should close with %end after EOF: {rendered:?}"
+    );
+    assert!(
+        !rendered.contains("%error "),
+        "finite pending command must not be converted to %error after EOF: {rendered:?}"
+    );
+    assert!(
+        rendered.ends_with("%exit\n"),
+        "finite pending command should append bare exit after completion: {rendered:?}"
+    );
+}
+
+#[tokio::test]
 async fn stdin_command_after_upgrade_uses_flags_one_after_initial_ack() {
     let handler = Arc::new(RequestHandler::new());
     let (server_stream, mut client_stream) = UnixStream::pair().expect("unix stream pair");
@@ -599,6 +668,7 @@ async fn dropping_active_control_command_aborts_inflight_task() {
         timestamp: 0,
         command_number: 1,
         guard_flag: 0,
+        abort_on_eof: true,
         task,
     });
 

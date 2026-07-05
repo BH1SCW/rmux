@@ -137,6 +137,18 @@ run_step "source-file tmux oracle filter selects tests" \
   scripts/assert-cargo-filter-nonempty.sh 2 -- test --locked --test unix_source_file_tmux_oracle
 run_step "source-file tmux oracle" \
   cargo test --locked --test unix_source_file_tmux_oracle -- --test-threads=1
+run_step "tmux surface matrix oracle filter selects tests" \
+  scripts/assert-cargo-filter-nonempty.sh 45 -- test --locked --test tmux_compat_surface_matrix
+run_step "tmux surface matrix oracle" \
+  cargo test --locked --test tmux_compat_surface_matrix -- --test-threads=1
+run_step "format tmux oracle filter selects tests" \
+  scripts/assert-cargo-filter-nonempty.sh 18 -- test --locked --test formats
+run_step "format tmux oracle" \
+  cargo test --locked --test formats -- --test-threads=1
+run_step "capture tmux oracle filter selects tests" \
+  scripts/assert-cargo-filter-nonempty.sh 13 -- test --locked --test capture
+run_step "capture tmux oracle" \
+  cargo test --locked --test capture -- --test-threads=1
 run_step "startup config acceptance filter selects tests" \
   scripts/assert-cargo-filter-nonempty.sh 1 -- test --locked --test unix_startup_config_acceptance
 run_step "startup config acceptance" \

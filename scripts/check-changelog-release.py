@@ -9,7 +9,7 @@ from pathlib import Path
 
 
 TMUX_CLAIM = re.compile(r"matches\s+tmux\s+3\.7", re.IGNORECASE)
-FIXTURE_LINK = re.compile(r"\[[^\]]+\]\((tests/|crates/|scripts/|docs/)[^)]+\)")
+FIXTURE_LINK = re.compile(r"\[[^\]]+\]\(((?:tests/|crates/|scripts/|docs/)[^)]+)\)")
 
 
 def fail(message: str) -> int:
@@ -52,6 +52,12 @@ def main(argv: list[str]) -> int:
             return fail(
                 f"{path}:{line_number}: tmux 3.7 compatibility claim lacks a fixture/test link"
             )
+
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        for match in FIXTURE_LINK.finditer(line):
+            target = match.group(1).split("#", 1)[0]
+            if not Path(target).exists():
+                return fail(f"{path}:{line_number}: changelog link target does not exist: {target}")
 
     print(f"changelog={path} tmux-claims=linked")
     return 0

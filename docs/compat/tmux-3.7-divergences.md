@@ -130,3 +130,31 @@ Inventory impact: RMUX may list these options as accepted options for config
 compatibility, but user-facing docs and help must not claim line-number gutter
 rendering until the copy-mode renderer accepts window options and has
 oracle-backed render tests.
+
+### C-D35: invalid capture-pane bounds stay strict
+
+tmux 3.7b accepts some non-numeric or malformed `capture-pane` bounds by
+falling back to permissive parsing. RMUX keeps these as user-visible errors so
+scripts do not silently capture a different range than requested.
+
+Test/fixture: `tests/capture.rs::capture_pane_non_numeric_bounds_are_rejected`
+and `tests/cli_surface.rs::capture_pane_invalid_bounds_are_rejected` lock the
+direct CLI behavior.
+
+Inventory impact: RMUX may document that invalid `capture-pane` bounds are
+rejected, but command inventory and help must not claim byte-for-byte tmux
+fallback parsing for malformed bounds unless the strict behavior is removed.
+
+### C-D36: trailing bare format marker stays literal
+
+tmux 3.7b drops a trailing bare `#` in format strings. RMUX preserves it as
+literal text because the marker does not start a complete format expansion and
+dropping user text is surprising in product output.
+
+Test/fixture:
+`crates/rmux-core/src/formats/tests/transformations.rs::trailing_bare_hash_is_literal_product_divergence`
+locks the formatter behavior.
+
+Inventory impact: RMUX docs may mention the literal trailing `#` behavior, but
+format-token inventory must continue to describe only supported complete
+format expansions.

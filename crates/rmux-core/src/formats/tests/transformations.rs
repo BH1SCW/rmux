@@ -40,6 +40,9 @@ fn substitution_basic() {
         render_template("#{s/alpha/beta/:session_name}", &StaticWindowValues),
         "beta"
     );
+
+    let context = FormatContext::new().with_named_value("text", "foofoo");
+    assert_eq!(render_template("#{s/^foo/bar/:text}", &context), "barfoo");
 }
 
 #[test]
@@ -126,6 +129,11 @@ fn substitution_uses_regex_and_case_insensitive_flag() {
         render_template("#{s/AL.HA/beta/i:session_name}", &StaticWindowValues),
         "beta"
     );
+}
+
+#[test]
+fn trailing_bare_hash_is_literal_product_divergence() {
+    assert_eq!(render_template("prefix#", &StaticWindowValues), "prefix#");
 }
 
 // -----------------------------------------------------------------------

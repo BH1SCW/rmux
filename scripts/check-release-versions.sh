@@ -10,6 +10,7 @@ Verify that release-facing versions agree:
   - every RMUX workspace crate version from cargo metadata
   - snap/snapcraft.yaml, when present
   - rmux.1 release-facing version
+  - Windows application manifest assembly version
   - SECURITY.md signed-checksum verification regex
   - optional rmux -V output
 USAGE
@@ -152,6 +153,23 @@ if re.fullmatch(identity_re, identity) is None:
     )
     sys.exit(1)
 print(f"security-regex v{version}")
+
+manifest_path = Path("resources/windows/rmux.exe.manifest")
+if manifest_path.exists():
+    manifest = manifest_path.read_text(encoding="utf-8")
+    expected_manifest_version = f'{version}.0'
+    match = re.search(r'<assemblyIdentity\b[^>]*\bversion="([^"]+)"', manifest, re.S)
+    if match is None:
+        print("Windows manifest is missing assemblyIdentity version", file=sys.stderr)
+        sys.exit(1)
+    if match.group(1) != expected_manifest_version:
+        print(
+            "Windows manifest version does not match workspace "
+            f"{version}: {match.group(1)}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    print(f"windows-manifest {expected_manifest_version}")
 PY
 
 if [ -n "$binary" ]; then

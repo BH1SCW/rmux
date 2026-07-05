@@ -5,6 +5,8 @@ use crate::daemon::ShutdownHandle;
 #[cfg(any(unix, windows))]
 use crate::handler::RequestHandler;
 #[cfg(any(unix, windows))]
+use rmux_core::command_parser::{ParsedCommand, ParsedCommands};
+#[cfg(any(unix, windows))]
 use rmux_ipc::LocalStream;
 use rmux_proto::SessionName;
 #[cfg(windows)]
@@ -238,11 +240,13 @@ pub(crate) async fn forward_control(
                 .and_then(validate_control_command_arguments)
             {
                 Ok(commands) => {
+                    let abort_on_eof = control_commands_abort_on_eof(&commands);
                     let handler = Arc::clone(&handler);
                     current_command = Some(ActiveControlCommand {
                         timestamp,
                         command_number: command_frame.number,
                         guard_flag: command_frame.guard_flag,
+                        abort_on_eof,
                         task: tokio::spawn(async move {
                             handler
                                 .execute_control_commands(requester_pid, commands)
@@ -384,7 +388,12 @@ pub(crate) async fn forward_control(
                     lifecycle.shutdown_handle.request_shutdown();
                 }
             }
-            _ = tokio::task::yield_now(), if input_closed && current_command.is_some() => {
+            _ = tokio::task::yield_now(),
+                if input_closed
+                    && current_command
+                        .as_ref()
+                        .is_some_and(|command| command.abort_on_eof) =>
+            {
                 close_active_control_command_on_eof(
                     &mut current_command,
                     &mut output_queue,
@@ -582,6 +591,7 @@ struct ActiveControlCommand {
     timestamp: i64,
     command_number: u64,
     guard_flag: u8,
+    abort_on_eof: bool,
     task: JoinHandle<ControlCommandResult>,
 }
 
@@ -592,6 +602,41 @@ impl Drop for ActiveControlCommand {
             self.task.abort();
         }
     }
+}
+
+#[cfg(any(unix, windows))]
+fn control_commands_abort_on_eof(commands: &ParsedCommands) -> bool {
+    let [command] = commands.commands() else {
+        return false;
+    };
+    wait_for_command_aborts_on_eof(command)
+}
+
+#[cfg(any(unix, windows))]
+fn wait_for_command_aborts_on_eof(command: &ParsedCommand) -> bool {
+    if command.name() != "wait-for" {
+        return false;
+    }
+
+    for argument in command.arguments().iter().filter_map(|arg| arg.as_string()) {
+        if argument == "--" {
+            break;
+        }
+        let Some(flags) = argument.strip_prefix('-') else {
+            continue;
+        };
+        if flags.is_empty() {
+            continue;
+        }
+        if flags.contains('S') || flags.contains('U') {
+            return false;
+        }
+        if flags.contains('L') {
+            return true;
+        }
+    }
+
+    true
 }
 
 #[cfg(any(unix, windows))]

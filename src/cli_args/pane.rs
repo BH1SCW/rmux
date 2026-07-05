@@ -797,12 +797,6 @@ pub(crate) struct ListPanesArgs {
 
 impl SplitWindowArgs {
     fn validate(self) -> Result<Self, clap::Error> {
-        if self.percentage.is_some() && self.size.is_none() {
-            return Err(clap::Error::raw(
-                clap::error::ErrorKind::ValueValidation,
-                "size missing",
-            ));
-        }
         Ok(self)
     }
 
@@ -815,7 +809,9 @@ impl SplitWindowArgs {
     }
 
     pub(crate) fn size_spec(&self) -> Option<String> {
-        self.size.clone()
+        self.size
+            .clone()
+            .or_else(|| self.percentage.as_ref().map(|value| format!("{value}%")))
     }
 }
 
@@ -826,13 +822,7 @@ impl SwapPaneArgs {
 }
 
 impl JoinPaneArgs {
-    fn validate(self, command_name: &'static str) -> Result<Self, clap::Error> {
-        if self.percentage.is_some() && self.size.is_none() {
-            return Err(clap::Error::raw(
-                clap::error::ErrorKind::ValueValidation,
-                format!("command {command_name}: size missing"),
-            ));
-        }
+    fn validate(self, _command_name: &'static str) -> Result<Self, clap::Error> {
         Ok(self)
     }
 
@@ -845,7 +835,9 @@ impl JoinPaneArgs {
     }
 
     pub(crate) fn size_spec(&self) -> Option<String> {
-        self.size.clone()
+        self.size
+            .clone()
+            .or_else(|| self.percentage.as_ref().map(|value| format!("{value}%")))
     }
 }
 

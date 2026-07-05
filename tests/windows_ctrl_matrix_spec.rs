@@ -1,6 +1,12 @@
 #[test]
 fn windows_ctrl_matrix_script_keeps_direct_attach_send_keys_axes() {
     let script = include_str!("../scripts/windows_ctrl_matrix.ps1");
+    let implementation = windows_ctrl_matrix_implementation(script);
+    assert!(
+        !implementation.contains("$requiredSnippets = @("),
+        "Windows Ctrl matrix spec must not validate against its own snippet list"
+    );
+
     for required in [
         "function Invoke-DirectCase",
         "function Invoke-AttachCase",
@@ -39,24 +45,38 @@ fn windows_ctrl_matrix_script_keeps_direct_attach_send_keys_axes() {
         "fzf",
     ] {
         assert!(
-            script.contains(required),
+            implementation.contains(required),
             "Windows Ctrl matrix script lost required axis/snippet {required:?}"
         );
     }
 
     assert!(
-        script.contains(
+        implementation.contains(
             "$Direct.Returned -eq $Attach.Returned -and $Direct.Returned -eq $Send.Returned"
         ),
         "Windows Ctrl matrix must continue comparing native, attach, and send-keys outcomes"
     );
 
     assert!(
-        script.contains("$Results.Count -eq 0")
-            && script.contains("Where-Object { $_.Verdict -eq \"NO GO\" }")
-            && script.contains("Windows Ctrl matrix found"),
+        implementation.contains("$Results.Count -eq 0")
+            && implementation.contains("Where-Object { $_.Verdict -eq \"NO GO\" }")
+            && implementation.contains("Windows Ctrl matrix found"),
         "Windows Ctrl matrix must fail closed on empty or NO GO results"
     );
+}
+
+fn windows_ctrl_matrix_implementation(script: &str) -> String {
+    let start = script
+        .find("if ($StaticMatrixSpec) {")
+        .expect("StaticMatrixSpec block start");
+    let end = script[start..]
+        .find("\nif ($PortableSmokeOnly")
+        .map(|offset| start + offset)
+        .expect("StaticMatrixSpec block end");
+    let mut implementation = String::with_capacity(script.len() - (end - start));
+    implementation.push_str(&script[..start]);
+    implementation.push_str(&script[end..]);
+    implementation
 }
 
 #[test]

@@ -341,10 +341,10 @@ fn numeric_and_flag_values_are_canonicalized_before_storage() {
 }
 
 #[test]
-fn input_buffer_size_can_be_lowered_below_default() {
+fn input_buffer_size_rejects_values_below_tmux_minimum() {
     let mut store = OptionStore::new();
 
-    store
+    let error = store
         .set_by_name(
             OptionScopeSelector::ServerGlobal,
             "input-buffer-size",
@@ -354,9 +354,28 @@ fn input_buffer_size_can_be_lowered_below_default() {
             false,
             false,
         )
-        .expect("input-buffer-size accepts tmux-compatible zero minimum");
+        .expect_err("input-buffer-size rejects values below tmux minimum");
+    assert_eq!(
+        error.to_string(),
+        "invalid set-option request: value is too small: 0"
+    );
 
-    assert_eq!(store.global_value(OptionName::InputBufferSize), Some("0"));
+    store
+        .set_by_name(
+            OptionScopeSelector::ServerGlobal,
+            "input-buffer-size",
+            Some("1048576".to_owned()),
+            SetOptionMode::Replace,
+            false,
+            false,
+            false,
+        )
+        .expect("input-buffer-size accepts tmux minimum");
+
+    assert_eq!(
+        store.global_value(OptionName::InputBufferSize),
+        Some("1048576")
+    );
 }
 
 #[test]

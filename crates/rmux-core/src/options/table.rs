@@ -301,7 +301,7 @@ pub(super) const OPTIONS: &[OptionMetadata] = &[
         0,
         SCOPE_SERVER,
         GlobalRoot::Server,
-        OptionValueType::Number { minimum: 0 },
+        OptionValueType::Number { minimum: 1048576 },
         DefaultValue::Scalar("1048576"),
         "",
         false,
