@@ -1114,7 +1114,7 @@ finally:
 }
 
 #[cfg(all(test, windows))]
-mod tests {
+mod windows_tests {
     use std::error::Error;
     use std::sync::{mpsc, Arc};
     use std::time::{Duration, Instant};

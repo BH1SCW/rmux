@@ -131,6 +131,8 @@ mod unix_socket;
 mod wait_for;
 #[cfg(all(any(unix, windows), feature = "web"))]
 mod web;
+#[cfg(windows)]
+mod windows_console_input;
 
 /// Fuzzing entry points for protocol parsers.
 #[cfg(all(any(unix, windows), feature = "web", feature = "fuzzing"))]

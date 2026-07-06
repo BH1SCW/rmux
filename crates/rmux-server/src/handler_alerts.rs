@@ -257,7 +257,7 @@ impl RequestHandler {
         event: PaneAlertEvent,
     ) -> Vec<SessionName> {
         let (target, pane_target, inactive_output_refresh, clipboard_hook_enabled) = {
-            let state = self.state.lock().await;
+            let mut state = self.state.lock().await;
             let Some(runtime_session_name) = state.resolve_pane_event_runtime_session(
                 &event.session_name,
                 event.pane_id,
@@ -271,6 +271,15 @@ impl RequestHandler {
                 return Vec::new();
             };
             let window_index = pane_target.window_index();
+            {
+                let Some(session) = state.sessions.session_mut(pane_target.session_name()) else {
+                    return Vec::new();
+                };
+                let Some(window) = session.window_at_mut(window_index) else {
+                    return Vec::new();
+                };
+                let _ = window.touch_activity_for_pane(pane_target.pane_index());
+            }
             let refresh_for_inactive_pane_output = state
                 .sessions
                 .session(pane_target.session_name())

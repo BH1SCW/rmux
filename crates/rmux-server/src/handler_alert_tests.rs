@@ -7,7 +7,7 @@ use crate::format_runtime::render_runtime_template;
 use crate::outer_terminal::OuterTerminalContext;
 use crate::pane_io::AttachControl;
 use crate::server_access::current_owner_uid;
-use rmux_core::{WINLINK_ACTIVITY, WINLINK_BELL, WINLINK_SILENCE};
+use rmux_core::{PaneId, WINLINK_ACTIVITY, WINLINK_BELL, WINLINK_SILENCE};
 #[cfg(unix)]
 use rmux_proto::SendKeysRequest;
 use rmux_proto::{
@@ -27,6 +27,8 @@ use tokio::time::{timeout, Duration};
 const ALERT_TEST_EVENT_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(not(windows))]
 const ALERT_TEST_EVENT_TIMEOUT: Duration = Duration::from_millis(500);
+const ACTIVITY_BASELINE_SETTLE: Duration = Duration::from_millis(1200);
+const ACTIVITY_BASELINE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn session_name(value: &str) -> SessionName {
     SessionName::new(value).expect("valid session name")
@@ -121,6 +123,9 @@ async fn create_quiet_session(handler: &RequestHandler, name: &str) -> SessionNa
         })))
         .await;
     assert!(matches!(response, Response::NewSession(_)));
+    handler
+        .wait_for_pane_startup_to_finish_for_test(&PaneTarget::new(session.clone(), 0))
+        .await;
     session
 }
 
@@ -162,7 +167,67 @@ async fn split_quiet_window(handler: &RequestHandler, session: &SessionName) {
             stdin_payload: None,
         })))
         .await;
-    assert!(matches!(response, Response::SplitWindow(_)));
+    let Response::SplitWindow(response) = response else {
+        panic!("expected split-window response");
+    };
+    handler
+        .wait_for_pane_startup_to_finish_for_test(&response.pane)
+        .await;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ActivitySnapshot {
+    origin_pane_id: PaneId,
+    window: i64,
+    origin: i64,
+    other: i64,
+}
+
+async fn two_pane_activity_snapshot(
+    handler: &RequestHandler,
+    session_name: &SessionName,
+) -> ActivitySnapshot {
+    let state = handler.state.lock().await;
+    let session = state
+        .sessions
+        .session(session_name)
+        .expect("session exists");
+    let window = session.window_at(0).expect("window exists");
+    let origin = window.pane(0).expect("origin pane exists");
+    let other = window.pane(1).expect("other pane exists");
+    ActivitySnapshot {
+        origin_pane_id: origin.id(),
+        window: window.activity_at(),
+        origin: origin.activity_at(),
+        other: other.activity_at(),
+    }
+}
+
+async fn wait_for_two_pane_activity_to_settle(
+    handler: &RequestHandler,
+    session_name: &SessionName,
+) -> ActivitySnapshot {
+    let deadline = tokio::time::Instant::now() + ACTIVITY_BASELINE_TIMEOUT;
+    let mut previous = two_pane_activity_snapshot(handler, session_name).await;
+    let mut stable_since = tokio::time::Instant::now();
+
+    loop {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let current = two_pane_activity_snapshot(handler, session_name).await;
+        let now = tokio::time::Instant::now();
+        if current == previous {
+            if now.duration_since(stable_since) >= ACTIVITY_BASELINE_SETTLE {
+                return current;
+            }
+        } else {
+            previous = current;
+            stable_since = now;
+        }
+        assert!(
+            now < deadline,
+            "activity baseline did not settle; last snapshot: {previous:?}"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -654,6 +719,36 @@ async fn pane_title_change_output_emits_lifecycle_hook_event() {
 
     let event = recv_lifecycle(&mut lifecycle).await;
     assert_eq!(event.hook_name, HookName::PaneTitleChanged);
+}
+
+#[tokio::test]
+async fn pane_output_updates_activity_for_originating_pane_only() {
+    let handler = RequestHandler::new();
+    let session = create_quiet_session(&handler, "pane-output-activity").await;
+    split_quiet_window(&handler, &session).await;
+    let before = wait_for_two_pane_activity_to_settle(&handler, &session).await;
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    handler
+        .handle_pane_alert_event(crate::pane_io::PaneAlertEvent {
+            session_name: session.clone(),
+            pane_id: before.origin_pane_id,
+            bell_count: 0,
+            title_changed: false,
+            clipboard_set: false,
+            queue_activity_alert: false,
+            generation: None,
+        })
+        .await;
+
+    let state = handler.state.lock().await;
+    let session = state.sessions.session(&session).expect("session exists");
+    let window = session.window_at(0).expect("window exists");
+    let origin = window.pane(0).expect("origin pane exists");
+    let other = window.pane(1).expect("other pane exists");
+    assert!(window.activity_at() > before.window);
+    assert!(origin.activity_at() > before.origin);
+    assert_eq!(other.activity_at(), before.other);
 }
 
 #[tokio::test]

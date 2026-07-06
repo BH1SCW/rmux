@@ -67,6 +67,9 @@ mod subscription_support;
 mod target_action_support;
 #[path = "handler_targets.rs"]
 mod target_support;
+#[cfg(test)]
+#[path = "handler_test_support.rs"]
+mod test_support;
 #[path = "handler_waits.rs"]
 mod wait_support;
 pub(crate) use wait_support::PreparedSdkWait;
