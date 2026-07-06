@@ -30,6 +30,11 @@
 
 - Hardened Unix socket startup and cleanup, including bare relative `-S` paths,
   daemon churn, exit-empty behavior, and worktree socket hygiene.
+- Added RMUX-native SDK pane option APIs, pane-state event streams, and
+  best-effort pane foreground state behind explicit detached RPC capabilities.
+  The state stream uses an initial snapshot plus monotone long-poll revisions
+  for pane titles, pane-local options, foreground changes, and close events
+  without claiming tmux compatibility for these RMUX extensions.
 - Kept native Windows daemon upgrade, shell launch, queued quoting, input, Ctrl,
   mouse, and package smokes in the release gate so Windows regressions remain
   review-blocking.

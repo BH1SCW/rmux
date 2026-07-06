@@ -29,6 +29,8 @@ mod daemon;
 #[cfg(any(unix, windows))]
 mod diagnostic_log;
 #[cfg(any(unix, windows))]
+mod foreground_probe;
+#[cfg(any(unix, windows))]
 #[cfg_attr(windows, allow(dead_code))]
 mod format_runtime;
 #[cfg(any(unix, windows))]
@@ -83,6 +85,8 @@ mod pane_reader_runtime;
 #[cfg(any(unix, windows))]
 #[cfg_attr(windows, allow(dead_code))]
 mod pane_screen_state;
+#[cfg(any(unix, windows))]
+mod pane_state_journal;
 #[cfg(any(unix, windows))]
 #[cfg_attr(windows, allow(dead_code))]
 mod pane_terminal_lookup;

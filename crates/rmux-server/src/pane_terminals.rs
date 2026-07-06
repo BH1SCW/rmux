@@ -36,6 +36,8 @@ mod marked_pane;
 mod pane_access;
 #[path = "pane_terminals/pane_lifecycle.rs"]
 mod pane_lifecycle;
+#[path = "pane_terminals/pane_option_rekey.rs"]
+mod pane_option_rekey;
 #[path = "pane_terminals/pane_outputs.rs"]
 mod pane_outputs;
 #[path = "pane_pipe.rs"]
