@@ -312,12 +312,22 @@ fn queue_target_spec_for_flag(
     } else if command_name == "new-window" && flag == 't' && new_window_target_is_session(value) {
         spec.find_type = TargetFindType::Session;
         spec.flags = TargetFindFlags::NONE;
+    } else if command_name == "switch-client" && flag == 't' {
+        spec.find_type = switch_client_target_find_type(value);
     } else if command_name == "set-option" && flag == 't' {
         spec.find_type = set_option_target_find_type(arguments);
     } else if matches!(command_name, "set-hook" | "show-hooks") && flag == 't' {
         spec.find_type = hook_target_find_type(value, arguments);
     }
     Some(spec)
+}
+
+fn switch_client_target_find_type(value: &str) -> TargetFindType {
+    if value.contains(':') || value.contains('.') || value.contains('%') || value.contains('=') {
+        TargetFindType::Pane
+    } else {
+        TargetFindType::Session
+    }
 }
 
 fn set_option_target_find_type(arguments: &[String]) -> TargetFindType {
@@ -1009,7 +1019,7 @@ mod tests {
     }
 
     #[test]
-    fn queue_resolves_status_mouse_switch_client_target_as_window() {
+    fn queue_resolves_status_mouse_switch_client_target_as_pane() {
         let mut sessions = session_store_with_alpha_beta();
         let (window_index, _) = sessions
             .session_mut(&session_name("alpha"))
@@ -1030,7 +1040,60 @@ mod tests {
         )
         .expect("switch-client mouse target resolves");
 
-        assert_eq!(resolved, ["-t", "alpha:1"]);
+        assert_eq!(resolved, ["-t", "alpha:1.0"]);
+    }
+
+    #[test]
+    fn queue_resolves_switch_client_bare_target_as_session() {
+        let mut sessions = session_store_with_alpha_beta();
+        sessions
+            .create_session(
+                session_name("2"),
+                rmux_proto::TerminalSize { cols: 80, rows: 24 },
+            )
+            .expect("numeric session create succeeds");
+        let alpha = sessions
+            .session_mut(&session_name("alpha"))
+            .expect("alpha session exists");
+        alpha
+            .create_window(rmux_proto::TerminalSize { cols: 80, rows: 24 })
+            .expect("second alpha window can be created");
+        alpha
+            .create_window(rmux_proto::TerminalSize { cols: 80, rows: 24 })
+            .expect("third alpha window can be created");
+
+        let resolved = resolve_queue_target_arguments(
+            "switch-client",
+            vec!["-t".to_owned(), "2".to_owned()],
+            &sessions,
+            &TargetFindContext::new(Some(Target::Pane(PaneTarget::with_window(
+                session_name("alpha"),
+                0,
+                0,
+            )))),
+        )
+        .expect("switch-client bare target resolves");
+
+        assert_eq!(resolved, ["-t", "2"]);
+    }
+
+    #[test]
+    fn queue_preserves_switch_client_pane_qualified_target() {
+        let sessions = session_store_with_alpha_beta();
+
+        let resolved = resolve_queue_target_arguments(
+            "switch-client",
+            vec!["-t".to_owned(), "beta:0.0".to_owned()],
+            &sessions,
+            &TargetFindContext::new(Some(Target::Pane(PaneTarget::with_window(
+                session_name("alpha"),
+                0,
+                0,
+            )))),
+        )
+        .expect("switch-client pane target resolves");
+
+        assert_eq!(resolved, ["-t", "beta:0.0"]);
     }
 
     #[test]

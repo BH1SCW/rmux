@@ -801,6 +801,7 @@ async fn pane_state_title_alert_ignores_stale_generation() {
                             | PaneStateEventDto::Closed { revision, .. } => {
                                 after_revision = after_revision.max(revision);
                             }
+                            _ => {}
                         }
                     }
                 }

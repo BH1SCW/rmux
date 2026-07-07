@@ -322,6 +322,7 @@ fn output_revision(events: &[PaneStateEventDto]) -> Option<u64> {
         | PaneStateEventDto::OptionUnset { revision, .. }
         | PaneStateEventDto::ForegroundChanged { revision, .. }
         | PaneStateEventDto::Closed { revision, .. } => *revision,
+        _ => unreachable!("unknown pane-state event variant from this rmux-proto version"),
     })
 }
 

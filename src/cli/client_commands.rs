@@ -1,4 +1,5 @@
 use std::ffi::OsStr;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
@@ -99,6 +100,9 @@ pub(super) fn run_attach_session_queued(
     if prepared.nested_context {
         return run_nested_attach_session_as_switch_client(prepared)
             .map(QueuedAttachSessionResult::Completed);
+    }
+    if !stdio_can_attach_terminal() {
+        return Err(ExitFailure::new(1, "open terminal failed: not a terminal"));
     }
 
     let PreparedAttachSession {
@@ -511,6 +515,10 @@ fn attach_terminal_exit_failure(error: ClientError) -> ExitFailure {
     } else {
         ExitFailure::from_client(error)
     }
+}
+
+fn stdio_can_attach_terminal() -> bool {
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
 #[cfg(unix)]

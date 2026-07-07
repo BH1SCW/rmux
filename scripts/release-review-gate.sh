@@ -88,7 +88,7 @@ esac
 export CARGO_TARGET_DIR="$target_dir"
 export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
-export RMUX_REQUIRE_TMUX="${RMUX_REQUIRE_TMUX:-1}"
+export RMUX_REQUIRE_TMUX=1
 
 run_step "release versions" scripts/check-release-versions.sh
 run_step "changelog release audit" python3 scripts/check-changelog-release.py CHANGELOG.md

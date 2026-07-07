@@ -52,15 +52,92 @@ fn list_pane_widths(harness: &CliHarness, target: &str) -> TestResult<Vec<PaneWi
 }
 
 #[test]
-fn queued_attach_session_detach_client_completes_without_terminal_attach() -> TestResult<()> {
-    let harness = CliHarness::new("queued-attach-detach")?;
+fn queued_attach_session_detach_client_requires_terminal_when_detached() -> TestResult<()> {
+    let harness = CliHarness::new("queued-attach-detach-notty")?;
     assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
 
     let output = harness.run(&["attach-session", "-t", "alpha", ";", "detach-client"])?;
 
-    assert_success(&output);
+    assert_eq!(output.status.code(), Some(1));
     assert_eq!(common::stdout(&output), "");
-    assert_eq!(common::stderr(&output), "");
+    assert_eq!(
+        common::stderr(&output),
+        "open terminal failed: not a terminal\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn queued_attach_session_detach_client_completes_in_terminal() -> TestResult<()> {
+    let harness = CliHarness::new("queued-attach-detach-pty")?;
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
+
+    let mut attach = AttachedSession::spawn_command(
+        &harness,
+        &["attach-session", "-t", "alpha", ";", "detach-client"],
+        TerminalSize::new(80, 24),
+    )?;
+
+    let (status, output) = attach.wait_for_exit_with_output(IO_TIMEOUT)?;
+    assert!(status.success(), "attach ; detach-client failed: {status}");
+    assert!(
+        output.is_empty(),
+        "queued attach/detach should not draw an attach frame, got {}",
+        String::from_utf8_lossy(&output)
+    );
+    Ok(())
+}
+
+#[test]
+fn queued_attach_session_without_detach_enters_terminal_attach() -> TestResult<()> {
+    let harness = CliHarness::new("queued-attach-final")?;
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
+
+    let mut attach = AttachedSession::spawn_command(
+        &harness,
+        &[
+            "new-window",
+            "-t",
+            "alpha",
+            ";",
+            "attach-session",
+            "-t",
+            "alpha",
+        ],
+        TerminalSize::new(80, 24),
+    )?;
+
+    attach.wait_for_raw_mode(IO_TIMEOUT)?;
+    let _ = read_until_contains(attach.master_mut(), "[alpha]", IO_TIMEOUT)?;
+    assert!(
+        attach.child_mut().try_wait()?.is_none(),
+        "attach command exited instead of staying attached"
+    );
+    attach.send_bytes(b"\x02d")?;
+    let status = attach.wait_for_exit(IO_TIMEOUT)?;
+    assert!(
+        status.success(),
+        "detach from queued attach failed: {status}"
+    );
+    Ok(())
+}
+
+#[test]
+fn queued_attach_session_before_non_detach_stops_queue_when_terminal_is_missing() -> TestResult<()>
+{
+    let harness = CliHarness::new("queued-attach-before-tail")?;
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
+
+    let output = harness.run(&["attach-session", "-t", "alpha", ";", "kill-server"])?;
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        common::stderr(&output),
+        "open terminal failed: not a terminal\n"
+    );
+    let sessions = harness.run(&["list-sessions"])?;
+    assert_eq!(sessions.status.code(), Some(0));
+    assert!(common::stdout(&sessions).contains("alpha:"));
     Ok(())
 }
 

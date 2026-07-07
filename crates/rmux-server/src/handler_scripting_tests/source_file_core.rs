@@ -1247,6 +1247,71 @@ async fn source_file_sets_server_option_without_explicit_scope_or_target() {
 }
 
 #[tokio::test]
+async fn source_file_sets_bare_server_option_with_current_runtime_target() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("alpha");
+    assert!(matches!(
+        handler
+            .handle(Request::NewSession(NewSessionRequest {
+                session_name: alpha.clone(),
+                detached: true,
+                size: Some(TerminalSize { cols: 80, rows: 24 }),
+                environment: None,
+            }))
+            .await,
+        Response::NewSession(_)
+    ));
+    let root = temp_root("server-option-current-target");
+    write_config(
+        &root.join("server.conf"),
+        "set escape-time 77\nset -q escape-time 78\nset -g @after_runtime_escape yes\n",
+    );
+    let mut request = match source_file_request(vec!["server.conf".to_owned()], Some(root)) {
+        Request::SourceFile(request) => request,
+        _ => unreachable!("source file request"),
+    };
+    request.target = Some(PaneTarget::with_window(alpha, 0, 0));
+
+    let response = handler.handle(Request::SourceFile(request)).await;
+
+    let Response::SourceFile(response) = response else {
+        panic!("source-file should accept server option with current target, got {response:?}");
+    };
+    assert_eq!(response.exit_status(), None);
+    assert!(response.stderr().is_empty());
+    assert_eq!(
+        handler
+            .handle(Request::ShowOptions(rmux_proto::ShowOptionsRequest {
+                scope: OptionScopeSelector::ServerGlobal,
+                name: Some("escape-time".to_owned()),
+                value_only: true,
+                include_inherited: false,
+                quiet: false,
+            }))
+            .await
+            .command_output()
+            .expect("show-options output")
+            .stdout(),
+        b"78\n"
+    );
+    assert_eq!(
+        handler
+            .handle(Request::ShowOptions(rmux_proto::ShowOptionsRequest {
+                scope: OptionScopeSelector::SessionGlobal,
+                name: Some("@after_runtime_escape".to_owned()),
+                value_only: true,
+                include_inherited: false,
+                quiet: false,
+            }))
+            .await
+            .command_output()
+            .expect("show-options output")
+            .stdout(),
+        b"yes\n"
+    );
+}
+
+#[tokio::test]
 async fn source_file_continues_after_non_quiet_legacy_option_lookup_errors() {
     let handler = RequestHandler::new();
     let root = temp_root("non-quiet-legacy-options");

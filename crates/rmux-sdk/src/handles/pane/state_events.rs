@@ -324,6 +324,7 @@ impl From<PaneStateEventDto> for PaneStateEvent {
                 pane_id,
                 reason,
             },
+            _ => unreachable!("unknown pane-state event variant from this rmux-proto version"),
         }
     }
 }

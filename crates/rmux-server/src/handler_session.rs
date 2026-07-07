@@ -796,6 +796,13 @@ impl RequestHandler {
                     Ok(removed_session) => {
                         removed_pane_ids.extend(session_pane_ids(&removed_session));
                         removed_sessions.push((session_name.clone(), removed_session.id()));
+                        queued_events.push(prepare_lifecycle_event(
+                            &mut state,
+                            &LifecycleEvent::SessionClosed {
+                                session_name: session_name.clone(),
+                                session_id: Some(removed_session.id().as_u32()),
+                            },
+                        ));
                         for (window_index, window) in removed_session.windows() {
                             queued_events.push(prepare_lifecycle_event(
                                 &mut state,
@@ -810,13 +817,6 @@ impl RequestHandler {
                                 },
                             ));
                         }
-                        queued_events.push(prepare_lifecycle_event(
-                            &mut state,
-                            &LifecycleEvent::SessionClosed {
-                                session_name: session_name.clone(),
-                                session_id: Some(removed_session.id().as_u32()),
-                            },
-                        ));
                         let _ = state.options.remove_session(session_name);
                         let _ = state.environment.remove_session(session_name);
                         let _ = state.hooks.remove_session(session_name);

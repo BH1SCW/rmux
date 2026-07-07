@@ -415,8 +415,8 @@ async fn sessions_changed_notifications_reach_control_clients_with_and_without_s
     assert_eq!(
         drain_control_notifications(&mut attached_rx),
         vec![
-            format!("%unlinked-window-close @{beta_window_id}"),
-            "%sessions-changed".to_owned()
+            "%sessions-changed".to_owned(),
+            format!("%unlinked-window-close @{beta_window_id}")
         ]
     );
     assert_eq!(

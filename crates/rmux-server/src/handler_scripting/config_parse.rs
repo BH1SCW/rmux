@@ -128,7 +128,8 @@ pub(super) fn parse_set_option_invocation(
         return Err(error.into_rmux_error());
     }
 
-    let effective_target = target.clone().or(default_target.clone());
+    let format_target = target.clone().or(default_target.clone());
+    let scope_target = set_option_scope_target(&option, &flags, target, default_target)?;
     let scope = resolve_set_option_scope(
         &option,
         flags.global,
@@ -136,7 +137,7 @@ pub(super) fn parse_set_option_invocation(
         flags.window,
         flags.pane,
         flags.append,
-        effective_target.clone(),
+        scope_target,
     )?;
     let Some(scope) = scope.into_scope() else {
         return Ok(ParsedSetOptionCommand::NoOp);
@@ -166,9 +167,45 @@ pub(super) fn parse_set_option_invocation(
             unset: flags.unset,
             unset_pane_overrides: flags.unset_pane_overrides,
             format: flags.format,
-            format_target: flags.format.then_some(effective_target).flatten(),
+            format_target: flags.format.then_some(format_target).flatten(),
         })),
     )))
+}
+
+fn set_option_scope_target(
+    option: &str,
+    flags: &SetOptionFlags,
+    explicit_target: Option<Target>,
+    default_target: Option<Target>,
+) -> Result<Option<Target>, RmuxError> {
+    if explicit_target.is_some() {
+        return Ok(explicit_target);
+    }
+    if flags.pane || flags.window {
+        return Ok(default_target);
+    }
+    if flags.global {
+        return Ok(None);
+    }
+    if flags.server {
+        if !is_user_option_name(option)
+            && matches!(
+                rmux_core::default_global_scope_for_option_name(option)?,
+                OptionScopeSelector::ServerGlobal
+            )
+        {
+            return Ok(None);
+        }
+        return Ok(default_target);
+    }
+    if is_user_option_name(option) {
+        return Ok(default_target);
+    }
+    let default_scope = rmux_core::default_global_scope_for_option_name(option)?;
+    if matches!(default_scope, OptionScopeSelector::ServerGlobal) {
+        return Ok(None);
+    }
+    Ok(default_target)
 }
 
 fn should_defer_set_option_value_validation(option: &str, value: Option<&str>) -> bool {
@@ -550,10 +587,7 @@ fn resolve_set_option_scope(
     target: Option<Target>,
 ) -> Result<ResolvedSetOptionScope, RmuxError> {
     rmux_core::resolve_option_name(option)?;
-    let is_user = option
-        .split('[')
-        .next()
-        .is_some_and(|base| base.starts_with('@'));
+    let is_user = is_user_option_name(option);
     let supports_scope = |scope: &OptionScopeSelector| option_name_supports_scope(option, scope);
 
     if global && !is_user && pane && !server && !window && option_name_supports_pane_scope(option) {
@@ -709,6 +743,13 @@ fn resolve_set_option_scope(
     }
 
     Ok(scope.into())
+}
+
+fn is_user_option_name(option: &str) -> bool {
+    option
+        .split('[')
+        .next()
+        .is_some_and(|base| base.starts_with('@'))
 }
 
 fn natural_known_set_option_scope(

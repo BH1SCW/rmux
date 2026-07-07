@@ -109,14 +109,20 @@ fn dispatch_commands(
     let mut exit_code = 0;
     let queued_commands = commands.len() > 1;
     let mut queued_attach_session = None::<QueuedAttachSession>;
-    for command in commands {
-        let command_is_detach_client = matches!(command, Command::DetachClient(_));
+    let mut commands = commands.into_iter().peekable();
+    while let Some(command) = commands.next() {
+        let command_is_detach_client = matches!(&command, Command::DetachClient(_));
+        let queue_attach_detach = queued_commands
+            && matches!(&command, Command::AttachSession(_))
+            && commands
+                .peek()
+                .is_some_and(|next| matches!(next, Command::DetachClient(_)));
         exit_code = dispatch(
             command,
             socket_path,
             startup.clone(),
             client_terminal.clone(),
-            queued_commands,
+            queue_attach_detach,
             &mut queued_attach_session,
         )?;
         if command_is_detach_client {
@@ -240,7 +246,7 @@ fn dispatch(
     socket_path: &Path,
     startup: StartupOptions,
     client_terminal: ClientTerminalContext,
-    queued_commands: bool,
+    queue_attach_detach: bool,
     queued_attach_session: &mut Option<QueuedAttachSession>,
 ) -> Result<i32, ExitFailure> {
     let command_startup = startup.for_command(
@@ -514,7 +520,7 @@ fn dispatch(
             run_queued_server_command(socket_path, "customize-mode", args.queue_command)
         }
         Command::AttachSession(args) => {
-            if queued_commands {
+            if queue_attach_detach {
                 match run_attach_session_queued(
                     args,
                     socket_path,
