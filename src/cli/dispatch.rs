@@ -535,7 +535,7 @@ fn dispatch(
                     client_terminal,
                 )? {
                     QueuedAttachSessionResult::Detached(guard) => {
-                        *queued_attach_session = Some(guard);
+                        *queued_attach_session = Some(*guard);
                         Ok(0)
                     }
                     QueuedAttachSessionResult::Completed(exit_code) => Ok(exit_code),

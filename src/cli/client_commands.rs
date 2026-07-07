@@ -67,7 +67,7 @@ pub(super) struct QueuedAttachSession {
 }
 
 pub(super) enum QueuedAttachSessionResult {
-    Detached(QueuedAttachSession),
+    Detached(Box<QueuedAttachSession>),
     Completed(i32),
 }
 
@@ -114,9 +114,11 @@ pub(super) fn run_attach_session_queued(
         .attach_session_with_target_spec_detached(request)
         .map_err(ExitFailure::from_client)?;
     expect_command_success(response, "attach-session")?;
-    Ok(QueuedAttachSessionResult::Detached(QueuedAttachSession {
-        _connection: connection,
-    }))
+    Ok(QueuedAttachSessionResult::Detached(Box::new(
+        QueuedAttachSession {
+            _connection: connection,
+        },
+    )))
 }
 
 fn prepare_attach_session(

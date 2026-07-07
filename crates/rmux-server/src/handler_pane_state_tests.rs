@@ -246,7 +246,12 @@ async fn pane_state_wait_cursor_advances_past_filtered_events_on_timeout() {
     let handler = RequestHandler::new();
     let (_session, target, pane_id) =
         create_session_with_pane(&handler, "pane-state-filtered-wait").await;
-    let subscription_id = subscribe(&handler, 94, target, true, false).await;
+    let subscription_id = subscribe(&handler, 94, target, false, false).await;
+    let after_revision = handler
+        .pane_state_journal
+        .lock()
+        .expect("pane-state journal lock should not be poisoned")
+        .current_revision();
 
     handler.record_pane_state_change(
         pane_id,
@@ -257,11 +262,21 @@ async fn pane_state_wait_cursor_advances_past_filtered_events_on_timeout() {
             new: "assistant".to_owned(),
         },
     );
+    let expected_revision = handler
+        .pane_state_journal
+        .lock()
+        .expect("pane-state journal lock should not be poisoned")
+        .current_revision();
+    assert_eq!(expected_revision, after_revision.saturating_add(1));
 
-    match read_cursor_waiting(&handler, 94, subscription_id, 0).await {
+    match read_cursor_waiting(&handler, 94, subscription_id, after_revision).await {
         Response::PaneStateCursor(response) => {
-            assert!(response.events.is_empty());
-            assert_eq!(response.next_revision, 1);
+            assert!(
+                response.events.is_empty(),
+                "filtered wait must stay empty, got {:?}",
+                response.events
+            );
+            assert_eq!(response.next_revision, expected_revision);
         }
         response => panic!("pane-state wait cursor failed: {response:?}"),
     }
