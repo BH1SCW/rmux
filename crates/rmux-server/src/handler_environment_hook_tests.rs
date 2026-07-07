@@ -473,6 +473,74 @@ async fn window_unlinked_hooks_keep_removed_window_name_and_id() {
 }
 
 #[tokio::test]
+async fn kill_session_emits_window_unlinked_for_removed_windows() {
+    let handler = RequestHandler::new();
+    create_session(&handler, "alpha").await;
+
+    let response = handler
+        .handle(Request::NewWindow(Box::new(NewWindowRequest {
+            target: session_name("alpha"),
+            name: Some("logs".to_owned()),
+            detached: true,
+            start_directory: None,
+            environment: None,
+            command: None,
+            process_command: None,
+            target_window_index: None,
+            insert_at_target: false,
+        })))
+        .await;
+    let Response::NewWindow(success) = response else {
+        panic!("new-window should succeed");
+    };
+    let window_id = {
+        let state = handler.state.lock().await;
+        let session = state
+            .sessions
+            .session(&session_name("alpha"))
+            .expect("alpha session exists");
+        session
+            .window_at(success.target.window_index())
+            .expect("logs window exists")
+            .id()
+            .as_u32()
+    };
+
+    assert!(matches!(
+        handler
+            .handle(Request::SetHook(SetHookRequest {
+                scope: ScopeSelector::Global,
+                hook: HookName::WindowUnlinked,
+                command: format!(
+                    "if-shell -F '#{{==:#{{hook_window_name}} #{{hook_window}},logs @{window_id}}}' 'set-buffer -b kill-session-unlinked ok' 'set-buffer -b kill-session-unlinked bad'"
+                ),
+                lifecycle: HookLifecycle::Persistent,
+            }))
+            .await,
+        Response::SetHook(_)
+    ));
+
+    assert!(matches!(
+        handler
+            .handle(Request::KillSession(rmux_proto::KillSessionRequest {
+                target: session_name("alpha"),
+                kill_all_except_target: false,
+                clear_alerts: false,
+                kill_group: false,
+            }))
+            .await,
+        Response::KillSession(_)
+    ));
+
+    let state = handler.state.lock().await;
+    let (_, content) = state
+        .buffers
+        .show(Some("kill-session-unlinked"))
+        .expect("unlinked buffer exists");
+    assert_eq!(String::from_utf8_lossy(content), "ok");
+}
+
+#[tokio::test]
 async fn self_unsetting_hook_payloads_are_normalized_to_one_shot_shell_commands() {
     let handler = RequestHandler::new();
     create_session(&handler, "alpha").await;

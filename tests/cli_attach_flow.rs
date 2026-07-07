@@ -51,6 +51,19 @@ fn list_pane_widths(harness: &CliHarness, target: &str) -> TestResult<Vec<PaneWi
         .collect()
 }
 
+#[test]
+fn queued_attach_session_detach_client_completes_without_terminal_attach() -> TestResult<()> {
+    let harness = CliHarness::new("queued-attach-detach")?;
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
+
+    let output = harness.run(&["attach-session", "-t", "alpha", ";", "detach-client"])?;
+
+    assert_success(&output);
+    assert_eq!(common::stdout(&output), "");
+    assert_eq!(common::stderr(&output), "");
+    Ok(())
+}
+
 fn list_pane_geometry(harness: &CliHarness, target: &str) -> Result<Vec<String>, Box<dyn Error>> {
     let output = harness.run(&[
         "list-panes",

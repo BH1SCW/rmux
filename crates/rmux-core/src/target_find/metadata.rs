@@ -53,7 +53,7 @@ pub fn command_target_metadata(command_name: &str) -> Option<CommandTargetMetada
         )),
         "switch-client" => Some(metadata(
             None,
-            Some(spec('t', Type::Session, Flags::PREFER_UNATTACHED)),
+            Some(spec('t', Type::Window, Flags::PREFER_UNATTACHED)),
         )),
         "set-option" => Some(metadata(
             None,

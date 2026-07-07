@@ -765,7 +765,7 @@ impl RequestHandler {
             self.cancel_session_silence_timers(session_name).await;
         }
 
-        let (response, queued_session_closed, removed_pane_ids, removed_sessions) = {
+        let (response, queued_lifecycle_events, removed_pane_ids, removed_sessions) = {
             let mut state = self.state.lock().await;
             let mut queued_events = Vec::new();
             let mut removed_pane_ids = Vec::new();
@@ -796,6 +796,20 @@ impl RequestHandler {
                     Ok(removed_session) => {
                         removed_pane_ids.extend(session_pane_ids(&removed_session));
                         removed_sessions.push((session_name.clone(), removed_session.id()));
+                        for (window_index, window) in removed_session.windows() {
+                            queued_events.push(prepare_lifecycle_event(
+                                &mut state,
+                                &LifecycleEvent::WindowUnlinked {
+                                    session_name: session_name.clone(),
+                                    target: Some(WindowTarget::with_window(
+                                        session_name.clone(),
+                                        *window_index,
+                                    )),
+                                    window_id: Some(window.id().as_u32()),
+                                    window_name: Some(window.name().unwrap_or_default().to_owned()),
+                                },
+                            ));
+                        }
                         queued_events.push(prepare_lifecycle_event(
                             &mut state,
                             &LifecycleEvent::SessionClosed {
@@ -837,7 +851,7 @@ impl RequestHandler {
         if !removed_pane_ids.is_empty() {
             self.forget_pane_snapshot_coalescers(&removed_pane_ids);
         }
-        for event in queued_session_closed {
+        for event in queued_lifecycle_events {
             self.emit_prepared(event);
         }
         self.remove_session_leases(&sessions_to_remove);

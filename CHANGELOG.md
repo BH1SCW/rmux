@@ -44,6 +44,8 @@
   backpressure.
 - Documented the detached RPC 0.9.0 wire policy as exact-versioned and added
   fuzz coverage for the detached frame decoder.
+- Bumped the detached RPC frame envelope from wire version 3 to 4 for the
+  0.9.0 SDK pane-state and pane-option extension boundary.
 - Locked SDK armed waits behind capabilities, including the Windows 250ms
   post-ACK settle and the documented best-effort cancellation transport.
 

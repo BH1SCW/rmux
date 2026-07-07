@@ -166,7 +166,7 @@ fn expression_arithmetic_defaults_to_integer_output() {
     assert_eq!(render_template("#{e|-|:2,3}", &StaticWindowValues), "-1");
     assert_eq!(render_template("#{e|*|:2,3}", &StaticWindowValues), "6");
     assert_eq!(render_template("#{e|/|:5,2}", &StaticWindowValues), "2");
-    assert_eq!(render_template("#{e|%|:5,2}", &StaticWindowValues), "");
+    assert_eq!(render_template("#{e|%|:5,2}", &StaticWindowValues), "1");
     assert_eq!(render_template("#{e|+|:2.9,3.9}", &StaticWindowValues), "5");
     assert_eq!(render_template("#{e|*|:2.9,3.9}", &StaticWindowValues), "6");
     assert_eq!(render_template("#{e|m|:7,2}", &StaticWindowValues), "1");
@@ -176,15 +176,15 @@ fn expression_arithmetic_defaults_to_integer_output() {
 fn expression_integer_overflow_matches_tmux() {
     assert_eq!(
         render_template("#{e|+|:999999999999999999999,1}", &StaticWindowValues),
-        "9223372036854775808"
+        i64::MIN.to_string()
     );
     assert_eq!(
         render_template("#{e|+|:9223372036854775807,1}", &StaticWindowValues),
-        "9223372036854775808"
+        i64::MIN.to_string()
     );
     assert_eq!(
         render_template("#{e|+|:9223372036854775807,2}", &StaticWindowValues),
-        "9223372036854775808"
+        i64::MIN.to_string()
     );
     assert_eq!(
         render_template("#{e|-|:-9223372036854775808,1}", &StaticWindowValues),
@@ -196,11 +196,11 @@ fn expression_integer_overflow_matches_tmux() {
     );
     assert_eq!(
         render_template("#{e|*|:4611686018427387904,2}", &StaticWindowValues),
-        "9223372036854775808"
+        i64::MIN.to_string()
     );
     assert_eq!(
         render_template("#{e|*|:3037000500,3037000500}", &StaticWindowValues),
-        "9223372036854775808"
+        i64::MIN.to_string()
     );
     assert_eq!(
         render_template("#{e|*|:3037000499,3037000499}", &StaticWindowValues),
@@ -212,7 +212,7 @@ fn expression_integer_overflow_matches_tmux() {
 fn expression_integer_minimum_division_overflow_does_not_panic() {
     assert_eq!(
         render_template("#{e|/|:-9223372036854775808,-1}", &StaticWindowValues),
-        "9223372036854775808"
+        i64::MIN.to_string()
     );
     assert_eq!(
         render_template("#{e|m|:-9223372036854775808,-1}", &StaticWindowValues),
@@ -220,7 +220,7 @@ fn expression_integer_minimum_division_overflow_does_not_panic() {
     );
     assert_eq!(
         render_template("#{e|%|:-9223372036854775808,-1}", &StaticWindowValues),
-        ""
+        "0"
     );
 }
 
@@ -228,13 +228,21 @@ fn expression_integer_minimum_division_overflow_does_not_panic() {
 fn expression_division_by_zero_matches_tmux_sentinel() {
     assert_eq!(
         render_template("#{e|/|:5,0}", &StaticWindowValues),
-        "9223372036854775808"
+        i64::MIN.to_string()
     );
-    assert_eq!(render_template("#{e|%|:5,2}", &StaticWindowValues), "");
-    assert_eq!(render_template("#{e|%|:5,0}", &StaticWindowValues), "");
-    assert_eq!(render_template("#{e|m|:5,0}", &StaticWindowValues), "0");
+    assert_eq!(render_template("#{e|%|:5,2}", &StaticWindowValues), "1");
+    assert_eq!(
+        render_template("#{e|%|:5,0}", &StaticWindowValues),
+        i64::MIN.to_string()
+    );
+    assert_eq!(
+        render_template("#{e|m|:5,0}", &StaticWindowValues),
+        i64::MIN.to_string()
+    );
     assert_eq!(render_template("#{e|/|f:5,0}", &StaticWindowValues), "inf");
-    assert_eq!(render_template("#{e|m|f:5,0}", &StaticWindowValues), "nan");
+    assert_eq!(render_template("#{e|m|f:5,0}", &StaticWindowValues), "-nan");
+    assert_eq!(render_template("#{e|%|f:5,2}", &StaticWindowValues), "1.00");
+    assert_eq!(render_template("#{e|%|f:5,0}", &StaticWindowValues), "-nan");
 }
 
 #[test]
@@ -247,7 +255,7 @@ fn expression_empty_and_prefixed_integer_operands_match_tmux() {
     );
     assert_eq!(
         render_template("#{e|+|:inf,1}", &StaticWindowValues),
-        "9223372036854775808"
+        i64::MIN.to_string()
     );
     assert_eq!(render_template("#{e|q|:inf,1}", &StaticWindowValues), "");
 }
@@ -279,8 +287,8 @@ fn expression_numeric_comparisons() {
 
 #[test]
 fn expression_non_finite_comparisons_match_tmux_sentinel() {
-    assert_eq!(render_template("#{e|>|:inf,1}", &StaticWindowValues), "1");
-    assert_eq!(render_template("#{e|<|:inf,1}", &StaticWindowValues), "0");
+    assert_eq!(render_template("#{e|>|:inf,1}", &StaticWindowValues), "0");
+    assert_eq!(render_template("#{e|<|:inf,1}", &StaticWindowValues), "1");
     assert_eq!(
         render_template("#{e|==|:inf,inf}", &StaticWindowValues),
         "1"
@@ -297,8 +305,19 @@ fn expression_non_finite_comparisons_match_tmux_sentinel() {
         render_template("#{e|!=|:nan,nan}", &StaticWindowValues),
         "0"
     );
+    assert_eq!(render_template("#{e|==|:nan,0}", &StaticWindowValues), "0");
+    assert_eq!(render_template("#{e|!=|:nan,0}", &StaticWindowValues), "1");
+    assert_eq!(render_template("#{e|<|:nan,1}", &StaticWindowValues), "1");
     assert_eq!(render_template("#{e|>|:nan,1}", &StaticWindowValues), "0");
     assert_eq!(render_template("#{e|<=|:nan,1}", &StaticWindowValues), "1");
+    assert_eq!(
+        render_template("#{e|==|:inf,-inf}", &StaticWindowValues),
+        "1"
+    );
+    assert_eq!(
+        render_template("#{e|>|:inf,-inf}", &StaticWindowValues),
+        "0"
+    );
 }
 
 #[test]

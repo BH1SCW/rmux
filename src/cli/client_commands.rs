@@ -52,12 +52,75 @@ pub(super) fn client_terminal_context_from_cli(cli: &Cli) -> ClientTerminalConte
     client_terminal_context_from_parts(terminal_features, cli.utf8)
 }
 
+struct PreparedAttachSession {
+    connection: Connection,
+    request: AttachSessionExt2Request,
+    nested_context: bool,
+    nested_target: Option<String>,
+    nested_skip_environment_update: bool,
+    nested_toggle_read_only: bool,
+}
+
+pub(super) struct QueuedAttachSession {
+    _connection: Connection,
+}
+
+pub(super) enum QueuedAttachSessionResult {
+    Detached(QueuedAttachSession),
+    Completed(i32),
+}
+
 pub(super) fn run_attach_session(
     args: AttachSessionArgs,
     socket_path: &Path,
     startup: StartupOptions,
     client_terminal: ClientTerminalContext,
 ) -> Result<i32, ExitFailure> {
+    let prepared = prepare_attach_session(args, socket_path, startup, client_terminal)?;
+    if prepared.nested_context {
+        return run_nested_attach_session_as_switch_client(prepared);
+    }
+
+    let PreparedAttachSession {
+        connection,
+        request,
+        ..
+    } = prepared;
+    attach_with_connection(connection, request)
+}
+
+pub(super) fn run_attach_session_queued(
+    args: AttachSessionArgs,
+    socket_path: &Path,
+    startup: StartupOptions,
+    client_terminal: ClientTerminalContext,
+) -> Result<QueuedAttachSessionResult, ExitFailure> {
+    let prepared = prepare_attach_session(args, socket_path, startup, client_terminal)?;
+    if prepared.nested_context {
+        return run_nested_attach_session_as_switch_client(prepared)
+            .map(QueuedAttachSessionResult::Completed);
+    }
+
+    let PreparedAttachSession {
+        mut connection,
+        request,
+        ..
+    } = prepared;
+    let response = connection
+        .attach_session_with_target_spec_detached(request)
+        .map_err(ExitFailure::from_client)?;
+    expect_command_success(response, "attach-session")?;
+    Ok(QueuedAttachSessionResult::Detached(QueuedAttachSession {
+        _connection: connection,
+    }))
+}
+
+fn prepare_attach_session(
+    args: AttachSessionArgs,
+    socket_path: &Path,
+    startup: StartupOptions,
+    client_terminal: ClientTerminalContext,
+) -> Result<PreparedAttachSession, ExitFailure> {
     let nested_context =
         detect_context() == ClientContext::Nested && inherited_rmux_socket_matches(socket_path);
     if nested_context {
@@ -90,25 +153,41 @@ pub(super) fn run_attach_session(
         client_size: current_terminal_size(),
     };
 
-    if nested_context {
-        return run_switch_client_on_connection(
-            &mut connection,
-            SwitchClientExt3Request {
-                target_client: None,
-                target: nested_target,
-                key_table: None,
-                last_session: false,
-                next_session: false,
-                previous_session: false,
-                toggle_read_only: nested_toggle_read_only,
-                sort_order: None,
-                skip_environment_update: nested_skip_environment_update,
-                zoom: false,
-            },
-        );
-    }
+    Ok(PreparedAttachSession {
+        connection,
+        request,
+        nested_context,
+        nested_target,
+        nested_skip_environment_update,
+        nested_toggle_read_only,
+    })
+}
 
-    attach_with_connection(connection, request)
+fn run_nested_attach_session_as_switch_client(
+    prepared: PreparedAttachSession,
+) -> Result<i32, ExitFailure> {
+    let PreparedAttachSession {
+        mut connection,
+        nested_target,
+        nested_skip_environment_update,
+        nested_toggle_read_only,
+        ..
+    } = prepared;
+    run_switch_client_on_connection(
+        &mut connection,
+        SwitchClientExt3Request {
+            target_client: None,
+            target: nested_target,
+            key_table: None,
+            last_session: false,
+            next_session: false,
+            previous_session: false,
+            toggle_read_only: nested_toggle_read_only,
+            sort_order: None,
+            skip_environment_update: nested_skip_environment_update,
+            zoom: false,
+        },
+    )
 }
 
 fn inherited_rmux_socket_matches(socket_path: &Path) -> bool {

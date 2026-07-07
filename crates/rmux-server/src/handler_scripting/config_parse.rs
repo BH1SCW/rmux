@@ -650,18 +650,26 @@ fn resolve_set_option_scope(
     }
 
     let Some(target) = target else {
+        let default_scope = rmux_core::default_global_scope_for_option_name(option)?;
+        if matches!(default_scope, OptionScopeSelector::ServerGlobal) {
+            if !is_user && !supports_scope(&default_scope) {
+                return Err(RmuxError::Server(
+                    "global scope is not supported for this option".to_owned(),
+                ));
+            }
+            return Ok(default_scope.into());
+        }
         if !(server && append) {
             return Err(RmuxError::Server(
                 "set-option requires a target or one of -g, -s, -w, or -p".to_owned(),
             ));
         }
-        let scope = rmux_core::default_global_scope_for_option_name(option)?;
-        if !is_user && !supports_scope(&scope) {
+        if !is_user && !supports_scope(&default_scope) {
             return Err(RmuxError::Server(
                 "global scope is not supported for this option".to_owned(),
             ));
         }
-        return Ok(scope.into());
+        return Ok(default_scope.into());
     };
 
     let scope = match target {

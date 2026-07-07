@@ -11,7 +11,9 @@ use super::automation::{
 };
 use super::buffer_commands::{run_load_buffer, run_save_buffer};
 use super::capture_pane::{capture_pane_request, send_capture_pane_request};
-use super::client_commands::run_attach_session;
+use super::client_commands::{
+    run_attach_session, run_attach_session_queued, QueuedAttachSession, QueuedAttachSessionResult,
+};
 use super::command_inventory::run_list_commands;
 use super::command_runner::{
     finish_command_success, inherited_pane_target, run_command, run_command_resolved,
@@ -105,13 +107,21 @@ fn dispatch_commands(
     client_terminal: ClientTerminalContext,
 ) -> Result<i32, ExitFailure> {
     let mut exit_code = 0;
+    let queued_commands = commands.len() > 1;
+    let mut queued_attach_session = None::<QueuedAttachSession>;
     for command in commands {
+        let command_is_detach_client = matches!(command, Command::DetachClient(_));
         exit_code = dispatch(
             command,
             socket_path,
             startup.clone(),
             client_terminal.clone(),
+            queued_commands,
+            &mut queued_attach_session,
         )?;
+        if command_is_detach_client {
+            queued_attach_session = None;
+        }
     }
     Ok(exit_code)
 }
@@ -230,6 +240,8 @@ fn dispatch(
     socket_path: &Path,
     startup: StartupOptions,
     client_terminal: ClientTerminalContext,
+    queued_commands: bool,
+    queued_attach_session: &mut Option<QueuedAttachSession>,
 ) -> Result<i32, ExitFailure> {
     let command_startup = startup.for_command(
         command_has_start_server_flag(&command),
@@ -502,7 +514,22 @@ fn dispatch(
             run_queued_server_command(socket_path, "customize-mode", args.queue_command)
         }
         Command::AttachSession(args) => {
-            run_attach_session(args, socket_path, command_startup, client_terminal)
+            if queued_commands {
+                match run_attach_session_queued(
+                    args,
+                    socket_path,
+                    command_startup,
+                    client_terminal,
+                )? {
+                    QueuedAttachSessionResult::Detached(guard) => {
+                        *queued_attach_session = Some(guard);
+                        Ok(0)
+                    }
+                    QueuedAttachSessionResult::Completed(exit_code) => Ok(exit_code),
+                }
+            } else {
+                run_attach_session(args, socket_path, command_startup, client_terminal)
+            }
         }
         Command::RefreshClient(args) => super::run_refresh_client(args, socket_path),
         Command::ListClients(args) => super::run_list_clients(args, socket_path),

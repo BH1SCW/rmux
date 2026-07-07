@@ -614,9 +614,9 @@ fn command_metadata_captures_find_type_and_flags() {
         .contains(TargetFindFlags::CANFAIL));
 
     let switch_client = command_target_metadata("switch-client").expect("metadata exists");
-    assert!(switch_client
-        .target
-        .expect("target spec")
+    let switch_client_target = switch_client.target.expect("target spec");
+    assert_eq!(switch_client_target.find_type, TargetFindType::Window);
+    assert!(switch_client_target
         .flags
         .contains(TargetFindFlags::PREFER_UNATTACHED));
 

@@ -79,6 +79,7 @@ done
 
 cd "$repo_root"
 perf_baseline="benches/perf/baselines/release-0.9.0.json"
+perf_current="${RMUX_PERF_CURRENT_JSON:-}"
 
 case "$target_dir" in
   /*) ;;
@@ -98,11 +99,15 @@ run_step "formatting" cargo fmt --all -- --check
 run_step "perf baseline JSON" \
   bash -c 'test -s "$1" && python3 -m json.tool "$1" >/dev/null' _ "$perf_baseline"
 run_step "perf baseline Lot 9 coverage" python3 scripts/check-perf-baseline.py "$perf_baseline"
-run_step "perf comparator" \
-  python3 scripts/perf-diff.py "$perf_baseline" "$perf_baseline" \
-    --fail-on-regression \
-    --json-out "$target_dir/perf-baseline-self-diff.json"
 run_step "perf comparator self-test" python3 scripts/perf-diff.py --self-test
+if [ -n "$perf_current" ]; then
+  run_step "perf comparator" \
+    python3 scripts/perf-diff.py "$perf_baseline" "$perf_current" \
+      --fail-on-regression \
+      --json-out "$target_dir/perf-current-diff.json"
+else
+  printf '\n[release-review] perf comparator skipped: set RMUX_PERF_CURRENT_JSON to compare a current run\n'
+fi
 run_step "worktree hygiene" scripts/check-worktree-hygiene.sh
 run_step "platform neutrality" scripts/check-platform-neutrality.sh
 run_step "workspace clippy" \

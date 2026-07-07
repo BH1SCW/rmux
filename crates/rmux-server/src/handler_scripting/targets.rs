@@ -1009,6 +1009,31 @@ mod tests {
     }
 
     #[test]
+    fn queue_resolves_status_mouse_switch_client_target_as_window() {
+        let mut sessions = session_store_with_alpha_beta();
+        let (window_index, _) = sessions
+            .session_mut(&session_name("alpha"))
+            .expect("alpha session exists")
+            .create_window(rmux_proto::TerminalSize { cols: 80, rows: 24 })
+            .expect("second alpha window can be created");
+        let mouse_target = Target::Window(WindowTarget::with_window(
+            session_name("alpha"),
+            window_index,
+        ));
+        let context = TargetFindContext::new(None).with_mouse_target(Some(mouse_target));
+
+        let resolved = resolve_queue_target_arguments(
+            "switch-client",
+            vec!["-t=".to_owned()],
+            &sessions,
+            &context,
+        )
+        .expect("switch-client mouse target resolves");
+
+        assert_eq!(resolved, ["-t", "alpha:1"]);
+    }
+
+    #[test]
     fn queue_resolves_explicit_default_marked_source_without_falling_back_to_marked() {
         let sessions = session_store_with_alpha_beta();
         let marked_target = Target::Pane(PaneTarget::with_window(session_name("beta"), 0, 0));
