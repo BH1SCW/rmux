@@ -83,6 +83,25 @@ async fn read_cursor(
         .await
 }
 
+async fn read_cursor_waiting(
+    handler: &RequestHandler,
+    connection_id: u64,
+    subscription_id: rmux_proto::PaneStateSubscriptionId,
+    after_revision: u64,
+) -> Response {
+    handler
+        .handle_pane_state_cursor(
+            connection_id,
+            PaneStateCursorRequest {
+                subscription_id,
+                after_revision,
+                wait: true,
+                max_events: Some(16),
+            },
+        )
+        .await
+}
+
 #[tokio::test]
 async fn pane_state_cursor_delivers_matching_pane_events_with_global_revisions() {
     let handler = RequestHandler::new();
@@ -219,5 +238,31 @@ async fn pane_state_closed_reason_variants_are_delivered_before_end_of_stream() 
             matches!(error.error, RmuxError::Server(message) if message == "subscription not found")
         ),
         response => panic!("closed subscription should be forgotten, got {response:?}"),
+    }
+}
+
+#[tokio::test]
+async fn pane_state_wait_cursor_advances_past_filtered_events_on_timeout() {
+    let handler = RequestHandler::new();
+    let (_session, target, pane_id) =
+        create_session_with_pane(&handler, "pane-state-filtered-wait").await;
+    let subscription_id = subscribe(&handler, 94, target, true, false).await;
+
+    handler.record_pane_state_change(
+        pane_id,
+        Some(1),
+        PaneStateChange::OptionSet {
+            name: "@agent.kind".to_owned(),
+            old: None,
+            new: "assistant".to_owned(),
+        },
+    );
+
+    match read_cursor_waiting(&handler, 94, subscription_id, 0).await {
+        Response::PaneStateCursor(response) => {
+            assert!(response.events.is_empty());
+            assert_eq!(response.next_revision, 1);
+        }
+        response => panic!("pane-state wait cursor failed: {response:?}"),
     }
 }

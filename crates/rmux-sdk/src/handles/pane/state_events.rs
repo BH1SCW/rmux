@@ -156,13 +156,12 @@ impl PaneStateEventStream {
         crate::capabilities::require(pane.transport(), &capabilities).await?;
         crate::capabilities::require_with_handshake(
             &cursor_transport,
-            &[CAPABILITY_SDK_PANE_STATE_EVENTS],
-            &[CAPABILITY_SDK_PANE_STATE_EVENTS],
+            &capabilities,
+            &capabilities,
         )
         .await?;
 
-        let response = pane
-            .transport()
+        let response = cursor_transport
             .request(Request::SubscribePaneState(SubscribePaneStateRequest {
                 target: pane.proto_target_ref(),
                 include_title: options.include_title,
@@ -178,7 +177,7 @@ impl PaneStateEventStream {
         let unsubscribe = Request::UnsubscribePaneState(UnsubscribePaneStateRequest {
             subscription_id: response.subscription_id,
         });
-        let drop_guard = DropGuard::best_effort(pane.transport().clone(), unsubscribe);
+        let drop_guard = DropGuard::best_effort(cursor_transport.clone(), unsubscribe);
         let mut pending = VecDeque::new();
         pending.push_back(snapshot_event(response.pane_id, response.snapshot));
 

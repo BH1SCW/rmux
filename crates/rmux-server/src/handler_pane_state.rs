@@ -23,7 +23,10 @@ use crate::pane_terminals::HandlerState;
 use super::pane_support::resolve_pane_target_ref;
 use super::RequestHandler;
 
+#[cfg(not(test))]
 const PANE_STATE_WAIT_CAP: Duration = Duration::from_secs(25);
+#[cfg(test)]
+const PANE_STATE_WAIT_CAP: Duration = Duration::from_millis(50);
 const FOREGROUND_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const FOREGROUND_MAX_PANES_PER_TICK: usize = 32;
 
@@ -148,6 +151,9 @@ impl RequestHandler {
         };
 
         loop {
+            let notified = self.pane_state_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let mut events = Vec::new();
             let read = {
                 let journal = self.lock_pane_state_journal();
@@ -177,16 +183,15 @@ impl RequestHandler {
                         next_revision,
                     });
                 }
-                Ok(PaneStateRead::Ready { .. }) => {
-                    let notified = self.pane_state_notify.notified();
-                    if tokio::time::timeout(PANE_STATE_WAIT_CAP, notified)
+                Ok(PaneStateRead::Ready { next_revision, .. }) => {
+                    if tokio::time::timeout(PANE_STATE_WAIT_CAP, notified.as_mut())
                         .await
                         .is_err()
                     {
                         return Response::PaneStateCursor(PaneStateCursorResponse {
                             subscription_id: request.subscription_id,
                             events: Vec::new(),
-                            next_revision: request.after_revision,
+                            next_revision,
                         });
                     }
                 }

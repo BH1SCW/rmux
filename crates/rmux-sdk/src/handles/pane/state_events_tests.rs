@@ -77,13 +77,17 @@ async fn next_keeps_waiting_after_empty_long_poll_response() {
 
     let server = tokio::spawn(async move {
         answer_handshake(&mut server_stream, state_event_capabilities()).await;
+    });
+
+    let cursor_server = tokio::spawn(async move {
+        answer_handshake(&mut cursor_server_stream, state_event_capabilities()).await;
 
         assert!(matches!(
-            read_request(&mut server_stream).await,
+            read_request(&mut cursor_server_stream).await,
             Request::SubscribePaneState(_)
         ));
         write_response(
-            &mut server_stream,
+            &mut cursor_server_stream,
             Response::SubscribePaneState(Box::new(SubscribePaneStateResponse {
                 subscription_id,
                 pane_id,
@@ -96,10 +100,6 @@ async fn next_keeps_waiting_after_empty_long_poll_response() {
             })),
         )
         .await;
-    });
-
-    let cursor_server = tokio::spawn(async move {
-        answer_handshake(&mut cursor_server_stream, state_event_capabilities()).await;
 
         match read_request(&mut cursor_server_stream).await {
             Request::PaneStateCursor(request) => {
@@ -194,25 +194,6 @@ async fn cursor_long_poll_uses_dedicated_transport_without_blocking_main_request
         capabilities.push(CAPABILITY_SDK_PANE_OPTIONS.to_owned());
         answer_handshake(&mut main_server_stream, capabilities).await;
 
-        assert!(matches!(
-            read_request(&mut main_server_stream).await,
-            Request::SubscribePaneState(_)
-        ));
-        write_response(
-            &mut main_server_stream,
-            Response::SubscribePaneState(Box::new(SubscribePaneStateResponse {
-                subscription_id,
-                pane_id,
-                snapshot: PaneStateSnapshot {
-                    revision: 0,
-                    title: Some("initial".to_owned()),
-                    options: Vec::new(),
-                    foreground: None,
-                },
-            })),
-        )
-        .await;
-
         match read_request(&mut main_server_stream).await {
             Request::PaneOptionGet(request) => {
                 assert_eq!(request.name, "@agent.kind");
@@ -232,6 +213,25 @@ async fn cursor_long_poll_uses_dedicated_transport_without_blocking_main_request
 
     let cursor_server = tokio::spawn(async move {
         answer_handshake(&mut cursor_server_stream, state_event_capabilities()).await;
+
+        assert!(matches!(
+            read_request(&mut cursor_server_stream).await,
+            Request::SubscribePaneState(_)
+        ));
+        write_response(
+            &mut cursor_server_stream,
+            Response::SubscribePaneState(Box::new(SubscribePaneStateResponse {
+                subscription_id,
+                pane_id,
+                snapshot: PaneStateSnapshot {
+                    revision: 0,
+                    title: Some("initial".to_owned()),
+                    options: Vec::new(),
+                    foreground: None,
+                },
+            })),
+        )
+        .await;
 
         match read_request(&mut cursor_server_stream).await {
             Request::PaneStateCursor(request) => {
