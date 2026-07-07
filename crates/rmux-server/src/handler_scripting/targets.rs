@@ -323,7 +323,7 @@ fn queue_target_spec_for_flag(
 }
 
 fn switch_client_target_find_type(value: &str) -> TargetFindType {
-    if value.contains(':') || value.contains('.') || value.contains('%') || value.contains('=') {
+    if value == "=" || value.contains(':') || value.contains('.') || value.contains('%') {
         TargetFindType::Pane
     } else {
         TargetFindType::Session
@@ -1073,6 +1073,40 @@ mod tests {
             )))),
         )
         .expect("switch-client bare target resolves");
+
+        assert_eq!(resolved, ["-t", "2"]);
+    }
+
+    #[test]
+    fn queue_preserves_switch_client_equals_prefixed_session_target() {
+        let mut sessions = session_store_with_alpha_beta();
+        sessions
+            .create_session(
+                session_name("2"),
+                rmux_proto::TerminalSize { cols: 80, rows: 24 },
+            )
+            .expect("equals-prefixed session create succeeds");
+        let alpha = sessions
+            .session_mut(&session_name("alpha"))
+            .expect("alpha session exists");
+        alpha
+            .create_window(rmux_proto::TerminalSize { cols: 80, rows: 24 })
+            .expect("second alpha window can be created");
+        alpha
+            .create_window(rmux_proto::TerminalSize { cols: 80, rows: 24 })
+            .expect("third alpha window can be created");
+
+        let resolved = resolve_queue_target_arguments(
+            "switch-client",
+            vec!["-t".to_owned(), "=2".to_owned()],
+            &sessions,
+            &TargetFindContext::new(Some(Target::Pane(PaneTarget::with_window(
+                session_name("alpha"),
+                0,
+                0,
+            )))),
+        )
+        .expect("switch-client equals-prefixed session target resolves");
 
         assert_eq!(resolved, ["-t", "2"]);
     }

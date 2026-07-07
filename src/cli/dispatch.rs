@@ -109,27 +109,34 @@ fn dispatch_commands(
     let mut exit_code = 0;
     let queued_commands = commands.len() > 1;
     let mut queued_attach_session = None::<QueuedAttachSession>;
-    let mut commands = commands.into_iter().peekable();
-    while let Some(command) = commands.next() {
+    for (index, command) in commands.iter().cloned().enumerate() {
         let command_is_detach_client = matches!(&command, Command::DetachClient(_));
-        let queue_attach_detach = queued_commands
+        let command_is_kill_server = matches!(&command, Command::KillServer);
+        let queue_attach_sequence = queued_commands
             && matches!(&command, Command::AttachSession(_))
-            && commands
-                .peek()
-                .is_some_and(|next| matches!(next, Command::DetachClient(_)));
+            && attach_sequence_has_terminal_tail(&commands[index + 1..]);
+        let queued_attach_active = queued_attach_session.is_some();
         exit_code = dispatch(
             command,
             socket_path,
             startup.clone(),
             client_terminal.clone(),
-            queue_attach_detach,
+            queue_attach_sequence,
             &mut queued_attach_session,
         )?;
-        if command_is_detach_client {
+        if command_is_kill_server && queued_attach_active && exit_code == 0 {
+            exit_code = 1;
+        }
+        if command_is_detach_client || command_is_kill_server {
             queued_attach_session = None;
         }
     }
     Ok(exit_code)
+}
+
+fn attach_sequence_has_terminal_tail(tail: &[Command]) -> bool {
+    tail.iter()
+        .any(|command| matches!(command, Command::DetachClient(_) | Command::KillServer))
 }
 
 fn command_allows_detached_connection_reuse(candidate: &Command) -> bool {

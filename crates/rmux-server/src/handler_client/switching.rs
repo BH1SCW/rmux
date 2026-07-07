@@ -1,8 +1,12 @@
 use std::time::Instant;
 
-use rmux_core::LifecycleEvent;
+use rmux_core::{
+    LifecycleEvent, TargetFindContext, TargetFindFlags, TargetFindType, UnresolvedTarget,
+};
 use rmux_proto::request::{SwitchClientExt2Request, SwitchClientExt3Request};
-use rmux_proto::{ErrorResponse, OptionName, Response, RmuxError, SwitchClientResponse, Target};
+use rmux_proto::{
+    ErrorResponse, OptionName, Response, RmuxError, SessionName, SwitchClientResponse, Target,
+};
 
 use crate::handler_support::attached_client_required;
 use crate::pane_io::AttachControl;
@@ -441,6 +445,23 @@ impl RequestHandler {
         target: &str,
         zoom: bool,
     ) -> Result<rmux_proto::SessionName, RmuxError> {
+        if switch_client_target_is_session_lookup(target) {
+            let state = self.state.lock().await;
+            return match state.sessions.resolve_unresolved_target(
+                &UnresolvedTarget::new(target.to_owned()),
+                TargetFindType::Session,
+                TargetFindFlags::PREFER_UNATTACHED,
+                &TargetFindContext::new(None),
+            ) {
+                Ok(Target::Session(session_name)) => Ok(session_name),
+                Ok(other) => Err(RmuxError::Server(format!(
+                    "resolve-target produced {} where a session target was required",
+                    switch_target_response_name(&other)
+                ))),
+                Err(error) => Err(normalize_switch_session_lookup_error(target, error)),
+            };
+        }
+
         match Target::parse(target)? {
             Target::Session(session_name) => {
                 let state = self.state.lock().await;
@@ -550,5 +571,30 @@ impl RequestHandler {
             index - 1
         };
         Ok(session_names.get(next_index).cloned())
+    }
+}
+
+fn switch_client_target_is_session_lookup(value: &str) -> bool {
+    value != "=" && !value.contains(':') && !value.contains('.') && !value.contains('%')
+}
+
+fn normalize_switch_session_lookup_error(target: &str, error: RmuxError) -> RmuxError {
+    if matches!(
+        &error,
+        RmuxError::InvalidTarget { reason, .. } if reason.starts_with("can't find session: ")
+    ) {
+        let lookup = target.strip_prefix('=').unwrap_or(target);
+        if let Ok(session_name) = SessionName::new(lookup.to_owned()) {
+            return session_not_found(&session_name);
+        }
+    }
+    error
+}
+
+fn switch_target_response_name(target: &Target) -> &'static str {
+    match target {
+        Target::Session(_) => "session",
+        Target::Window(_) => "window",
+        Target::Pane(_) => "pane",
     }
 }

@@ -23,10 +23,11 @@
 - Aligns tmux 3.7b expression-format arithmetic for `%` modulo parsing,
   NaN/inf operands, and signed integer sentinel edge cases, including the
   `-9223372036854775808 / -1` overflow case.
-- Matches tmux queued attach sequencing: `attach-session ; detach-client`
-  uses the detached transition only when a terminal is present, while an
-  `attach-session` that is final or followed by another command performs the
-  normal terminal attach instead of being dropped.
+- Matches tmux queued attach sequencing: `attach-session ; detach-client` and
+  `attach-session ; <command> ; detach-client` use a real queued attached
+  client when a terminal is present, `attach-session ; kill-server` exits with
+  the server gone, and an `attach-session` that is final or has no terminal
+  tail still performs the normal terminal attach instead of being dropped.
 - Updated the command inventory so `list-commands`, help text, parser
   acceptance, source-file handling, and runtime support stay coherent for the
   tmux-compatible 0.9.0 surface.
