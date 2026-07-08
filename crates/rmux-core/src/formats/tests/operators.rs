@@ -261,6 +261,30 @@ fn expression_empty_and_prefixed_integer_operands_match_tmux() {
 }
 
 #[test]
+fn expression_non_finite_and_wide_integer_operands_match_tmux_sentinel() {
+    assert_eq!(
+        render_template("#{e|/|:9223372036854775808,2}", &StaticWindowValues),
+        "-4611686018427387904"
+    );
+    assert_eq!(
+        render_template("#{e|*|:9223372036854775808,2}", &StaticWindowValues),
+        i64::MIN.to_string()
+    );
+    assert_eq!(
+        render_template("#{e|m|:9223372036854775808,3}", &StaticWindowValues),
+        "-2"
+    );
+    assert_eq!(
+        render_template("#{e|/|:inf,2}", &StaticWindowValues),
+        "-4611686018427387904"
+    );
+    assert_eq!(
+        render_template("#{e|*|:nan,2}", &StaticWindowValues),
+        i64::MIN.to_string()
+    );
+}
+
+#[test]
 fn expression_arithmetic_float_option_renders_two_decimals() {
     assert_eq!(
         render_template("#{e|+|f:1.23,2.34}", &StaticWindowValues),

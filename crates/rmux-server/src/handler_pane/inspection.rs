@@ -847,7 +847,7 @@ fn sort_pane_list_lines(rows: &mut [PaneListLine], sort_order: PaneListSortOrder
             PaneListSortOrder::Size => {
                 (left.size.cols(), left.size.rows()).cmp(&(right.size.cols(), right.size.rows()))
             }
-            PaneListSortOrder::Activity => right.activity_at.cmp(&left.activity_at),
+            PaneListSortOrder::Activity => left.activity_at.cmp(&right.activity_at),
             PaneListSortOrder::Creation => left.created_at.cmp(&right.created_at),
         };
         let primary = if reversed { primary.reverse() } else { primary };

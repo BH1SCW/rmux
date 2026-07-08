@@ -164,6 +164,11 @@ impl RequestHandler {
                 .expand_run_shell_command(&request, client_name.as_deref())
                 .await?;
             let parsed = self.parse_command_string_one_group(&command).await?;
+            if parsed_contains_attach_session(&parsed) {
+                return Err(RmuxError::Server(
+                    "open terminal failed: not a terminal".to_owned(),
+                ));
+            }
             let current_target = self
                 .run_shell_commands_current_target(requester_pid, request.target)
                 .await;
@@ -696,6 +701,13 @@ impl RequestHandler {
             command.caller_cwd.as_deref(),
         )
     }
+}
+
+fn parsed_contains_attach_session(parsed: &ParsedCommands) -> bool {
+    parsed
+        .commands()
+        .iter()
+        .any(|command| command.name() == "attach-session")
 }
 
 fn pane_id_for_target(

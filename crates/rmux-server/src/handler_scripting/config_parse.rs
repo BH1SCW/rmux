@@ -590,20 +590,18 @@ fn resolve_set_option_scope(
     let is_user = is_user_option_name(option);
     let supports_scope = |scope: &OptionScopeSelector| option_name_supports_scope(option, scope);
 
-    if global && !is_user && pane && !server && !window && option_name_supports_pane_scope(option) {
+    if pane && !server && !window {
         match target.clone() {
             Some(Target::Pane(target)) => {
                 let scope = OptionScopeSelector::Pane(target);
-                if supports_scope(&scope) {
+                if is_user || supports_scope(&scope) {
                     return Ok(scope.into());
                 }
             }
-            Some(_) => {
-                return Err(RmuxError::Server(
-                    "set-option -p requires a pane target".to_owned(),
-                ));
+            None if is_user || option_supports_pane_scope(option) => {
+                return Ok(ResolvedSetOptionScope::NoOp);
             }
-            None => return Ok(ResolvedSetOptionScope::NoOp),
+            _ => {}
         }
     }
 
@@ -617,15 +615,6 @@ fn resolve_set_option_scope(
         ));
     }
 
-    if !global && !is_user && pane {
-        if let Some(Target::Pane(target)) = target.clone() {
-            let scope = OptionScopeSelector::Pane(target);
-            if supports_scope(&scope) {
-                return Ok(scope.into());
-            }
-        }
-    }
-
     if !global && !is_user && (server || pane || window) {
         let scope = natural_known_set_option_scope(option, target)?;
         return Ok(scope.into());
@@ -637,6 +626,10 @@ fn resolve_set_option_scope(
             return Ok(scope.into());
         }
         return Ok(ResolvedSetOptionScope::NoOp);
+    }
+
+    if global && pane {
+        return Ok(OptionScopeSelector::WindowGlobal.into());
     }
 
     if pane {
@@ -792,15 +785,22 @@ fn natural_known_set_option_scope(
     }
 }
 
+fn option_supports_pane_scope(option: &str) -> bool {
+    option_name_supports_scope(option, &dummy_pane_scope())
+}
+
+fn dummy_pane_scope() -> OptionScopeSelector {
+    OptionScopeSelector::Pane(PaneTarget::with_window(
+        SessionName::new("set-option").expect("valid session name"),
+        0,
+        0,
+    ))
+}
+
 fn option_name_supports_scope(option: &str, scope: &OptionScopeSelector) -> bool {
     rmux_core::resolve_option_name(option)
         .map(|query| query.supports_scope(scope))
         .unwrap_or(false)
-}
-
-fn option_name_supports_pane_scope(option: &str) -> bool {
-    let pane = PaneTarget::new(SessionName::new("_").expect("valid dummy session"), 0);
-    option_name_supports_scope(option, &OptionScopeSelector::Pane(pane))
 }
 
 enum ResolvedSetOptionScope {
@@ -895,7 +895,14 @@ fn resolve_show_options_scope(
             find_context,
             command,
         )?)),
-        (false, true, _) if global => resolve_show_options_global_scope(name, quiet),
+        (false, true, target) if global => resolve_show_options_global_pane_scope(
+            name,
+            quiet,
+            target,
+            sessions,
+            find_context,
+            command,
+        ),
         (false, true, Some(Target::Pane(target))) => Ok(OptionScopeSelector::Pane(target)),
         (false, true, Some(_)) => Err(RmuxError::Server(format!(
             "{command} -p requires a pane target"
@@ -933,6 +940,49 @@ fn resolve_show_options_global_scope(
             Ok(OptionScopeSelector::SessionGlobal)
         }
         Err(error) => Err(error),
+    }
+}
+
+fn resolve_show_options_global_pane_scope(
+    name: Option<&str>,
+    quiet: bool,
+    target: Option<Target>,
+    sessions: &SessionStore,
+    find_context: &TargetFindContext,
+    command: &str,
+) -> Result<OptionScopeSelector, RmuxError> {
+    if let Some(name) = name {
+        match rmux_core::resolve_option_name(name) {
+            Ok(query) if query.is_user() || query.supports_scope(&dummy_pane_scope()) => {
+                return resolve_show_options_pane_scope(target, sessions, find_context, command);
+            }
+            Ok(_) => return resolve_show_options_global_scope(Some(name), quiet),
+            Err(error) if quiet && show_options_quiet_suppresses(&error) => {
+                return resolve_show_options_pane_scope(target, sessions, find_context, command);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    resolve_show_options_pane_scope(target, sessions, find_context, command)
+}
+
+fn resolve_show_options_pane_scope(
+    target: Option<Target>,
+    sessions: &SessionStore,
+    find_context: &TargetFindContext,
+    command: &str,
+) -> Result<OptionScopeSelector, RmuxError> {
+    match target {
+        Some(Target::Pane(target)) => Ok(OptionScopeSelector::Pane(target)),
+        Some(_) => Err(RmuxError::Server(format!(
+            "{command} -p requires a pane target"
+        ))),
+        None => Ok(OptionScopeSelector::Pane(implicit_pane_target(
+            sessions,
+            find_context,
+            command,
+        )?)),
     }
 }
 

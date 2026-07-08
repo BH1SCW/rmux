@@ -36,6 +36,18 @@ pub(crate) struct RespawnWindowResult {
 }
 
 impl HandlerState {
+    pub(crate) fn respawn_window_removed_pane_ids(
+        &self,
+        target: &WindowTarget,
+    ) -> Result<Vec<PaneId>, RmuxError> {
+        let session = self
+            .sessions
+            .session(target.session_name())
+            .ok_or_else(|| session_not_found(target.session_name()))?;
+        let pane_ids = window_pane_ids(session, target.session_name(), target.window_index())?;
+        Ok(pane_ids.into_iter().skip(1).collect())
+    }
+
     pub(crate) fn create_window(
         &mut self,
         session_name: &SessionName,

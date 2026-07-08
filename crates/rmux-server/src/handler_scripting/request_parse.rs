@@ -177,9 +177,6 @@ pub(super) fn parse_queue_invocation(
     if let Some(command) = parse_prompt_history_queue_command(&command_name, arguments.clone())? {
         return Ok(QueueInvocation::PromptHistory(command));
     }
-    if command_name == "show-options" && show_options_global_pane_is_noop(&arguments) {
-        return Ok(QueueInvocation::NoOp);
-    }
     if command_name == "start-server" {
         let args = CommandTokens::new(arguments);
         parse_no_argument_request(args, "start-server")?;
@@ -194,59 +191,6 @@ pub(super) fn parse_queue_invocation(
         find_context,
     )
     .map(QueueInvocation::Request)
-}
-
-fn show_options_global_pane_is_noop(arguments: &[String]) -> bool {
-    let mut global = false;
-    let mut pane = false;
-    let mut name = None;
-    let mut index = 0;
-    while let Some(argument) = arguments.get(index) {
-        if argument == "--" {
-            index += 1;
-            name = arguments.get(index).map(String::as_str);
-            break;
-        }
-        if !argument.starts_with('-') || argument == "-" {
-            name = arguments.get(index).map(String::as_str);
-            break;
-        }
-        if argument == "-t" {
-            index += 2;
-            continue;
-        }
-        if argument.starts_with("-t") && argument.len() > 2 {
-            index += 1;
-            continue;
-        }
-        for flag in argument[1..].chars() {
-            match flag {
-                'g' => global = true,
-                'p' => pane = true,
-                _ => {}
-            }
-        }
-        index += 1;
-    }
-    global
-        && pane
-        && name
-            .map(show_option_name_supports_pane_scope)
-            .unwrap_or(true)
-}
-
-fn show_option_name_supports_pane_scope(name: &str) -> bool {
-    rmux_core::resolve_option_name(name)
-        .map(|query| query.supports_scope(&dummy_pane_scope()))
-        .unwrap_or(false)
-}
-
-fn dummy_pane_scope() -> rmux_proto::types::OptionScopeSelector {
-    rmux_proto::types::OptionScopeSelector::Pane(rmux_proto::PaneTarget::with_window(
-        rmux_proto::SessionName::new("show-options").expect("valid session name"),
-        0,
-        0,
-    ))
 }
 
 pub(crate) fn parse_request_from_parts(
@@ -405,14 +349,5 @@ mod tests {
         assert!(request.copy_mode_command);
         assert_mouse_target(request.target.as_ref());
         assert_eq!(request.keys, vec!["select-word"]);
-    }
-
-    #[test]
-    fn show_options_global_pane_noop_skips_separator_before_option_name() {
-        assert!(show_options_global_pane_is_noop(&[
-            "-gp".to_owned(),
-            "--".to_owned(),
-            "remain-on-exit".to_owned(),
-        ]));
     }
 }

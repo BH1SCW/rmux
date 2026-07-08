@@ -250,6 +250,7 @@ impl PaneStateEventStream {
         }
         if matches!(event, PaneStateEvent::Closed { .. }) {
             self.closed = true;
+            self.pending.clear();
         }
     }
 }

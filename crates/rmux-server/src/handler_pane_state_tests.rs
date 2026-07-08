@@ -377,6 +377,49 @@ async fn duplicate_closed_for_same_pane_is_suppressed_until_reopened() {
 }
 
 #[tokio::test]
+async fn pane_state_late_subscription_after_died_kept_receives_killed_close() {
+    let handler = RequestHandler::new();
+    let (_session, target, pane_id) =
+        create_session_with_pane(&handler, "pane-state-late-died-kept-killed").await;
+
+    handler.record_pane_state_change(
+        pane_id,
+        Some(1),
+        PaneStateChange::Closed {
+            reason: PaneStateClosedReason::DiedKept,
+        },
+    );
+    let first_closed_revision = handler
+        .pane_state_journal
+        .lock()
+        .expect("pane-state journal lock should not be poisoned")
+        .current_revision();
+    let subscription_id = subscribe(&handler, 106, target, false, false).await;
+    handler.record_pane_state_change(
+        pane_id,
+        None,
+        PaneStateChange::Closed {
+            reason: PaneStateClosedReason::Killed,
+        },
+    );
+
+    match read_cursor(&handler, 106, subscription_id, first_closed_revision).await {
+        Response::PaneStateCursor(response) => {
+            assert_eq!(response.events.len(), 1);
+            assert!(matches!(
+                response.events.as_slice(),
+                [PaneStateEventDto::Closed {
+                    pane_id: event_pane_id,
+                    reason: PaneStateClosedReason::Killed,
+                    ..
+                }] if *event_pane_id == pane_id
+            ));
+        }
+        response => panic!("late subscription should receive final killed close, got {response:?}"),
+    }
+}
+
+#[tokio::test]
 async fn respawn_pane_reopens_pane_state_before_future_close() {
     let handler = RequestHandler::new();
     let (_session, target, pane_id) =
@@ -970,6 +1013,55 @@ async fn move_window_replacement_emits_closed_for_replaced_pane_state_subscriber
     assert!(matches!(response, Response::MoveWindow(_)), "{response:?}");
 
     assert_closed_event(&handler, 102, subscription_id, beta_pane_id).await;
+}
+
+#[tokio::test]
+async fn move_window_replacement_keeps_linked_destination_pane_state_open() {
+    let handler = RequestHandler::new();
+    let (alpha, _alpha_target, _alpha_pane_id) =
+        create_session_with_pane(&handler, "pane-state-move-linked-source").await;
+    let (_source_target, _source_pane_id) = create_window_with_pane(&handler, &alpha, 1).await;
+    let (beta, beta_target, beta_pane_id) =
+        create_session_with_pane(&handler, "pane-state-move-linked-dest").await;
+    let (gamma, _gamma_target, _gamma_pane_id) =
+        create_session_with_pane(&handler, "pane-state-move-linked-peer").await;
+
+    let response = handler
+        .handle(Request::LinkWindow(LinkWindowRequest {
+            source: WindowTarget::with_window(beta.clone(), 0),
+            target: WindowTarget::with_window(gamma, 0),
+            after: false,
+            before: false,
+            kill_destination: true,
+            detached: true,
+        }))
+        .await;
+    assert!(matches!(response, Response::LinkWindow(_)), "{response:?}");
+
+    let subscription_id = subscribe(&handler, 107, beta_target, false, false).await;
+    let response = handler
+        .handle(Request::MoveWindow(MoveWindowRequest {
+            source: Some(WindowTarget::with_window(alpha, 1)),
+            target: MoveWindowTarget::Window(WindowTarget::with_window(beta, 0)),
+            renumber: false,
+            kill_destination: true,
+            detached: true,
+            after: false,
+            before: false,
+        }))
+        .await;
+    assert!(matches!(response, Response::MoveWindow(_)), "{response:?}");
+
+    match read_cursor(&handler, 107, subscription_id, 0).await {
+        Response::PaneStateCursor(response) => {
+            assert!(
+                response.events.is_empty(),
+                "linked destination pane {beta_pane_id:?} must not be closed by move-window -k: {:?}",
+                response.events
+            );
+        }
+        response => panic!("pane-state cursor failed: {response:?}"),
+    }
 }
 
 #[tokio::test]

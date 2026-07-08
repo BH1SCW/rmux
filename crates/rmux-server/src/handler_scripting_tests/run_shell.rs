@@ -1,4 +1,5 @@
 use super::*;
+use rmux_proto::{ErrorResponse, RmuxError};
 #[tokio::test]
 async fn run_shell_foreground_returns_stdout_like_tmux() {
     let handler = RequestHandler::new();
@@ -218,6 +219,33 @@ async fn queued_run_shell_command_mode_ignores_positional_arguments_like_tmux() 
             .stdout(),
         b"-"
     );
+}
+
+#[tokio::test]
+async fn run_shell_command_mode_attach_session_requires_terminal_like_tmux() {
+    let handler = RequestHandler::new();
+    create_named_session(&handler, "run-shell-attach-target").await;
+
+    let response = handler
+        .handle(Request::RunShell(Box::new(RunShellRequest {
+            command: "attach-session -t run-shell-attach-target".to_owned(),
+            arguments: Vec::new(),
+            background: false,
+            as_commands: true,
+            show_stderr: false,
+            delay_seconds: None,
+            start_directory: None,
+            target: None,
+            source_depth: None,
+        })))
+        .await;
+
+    assert!(matches!(
+        response,
+        Response::Error(ErrorResponse {
+            error: RmuxError::Server(message)
+        }) if message == "open terminal failed: not a terminal"
+    ));
 }
 
 #[tokio::test]

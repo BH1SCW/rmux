@@ -231,7 +231,11 @@ impl RequestHandler {
                     resume_revision,
                 }) => {
                     return match self
-                        .snapshot_for_subscription(connection_id, request.subscription_id)
+                        .snapshot_for_subscription(
+                            connection_id,
+                            request.subscription_id,
+                            Some(resume_revision.saturating_sub(1)),
+                        )
                         .await
                     {
                         Ok(snapshot) => Response::PaneStateLag(Box::new(PaneStateLagResponse {
@@ -420,6 +424,7 @@ impl RequestHandler {
         &self,
         connection_id: u64,
         subscription_id: PaneStateSubscriptionId,
+        closed_lag_revision: Option<u64>,
     ) -> Result<PaneStateSnapshot, RmuxError> {
         let info = {
             let journal = self.lock_pane_state_journal();
@@ -428,6 +433,17 @@ impl RequestHandler {
                 .map_err(|message| RmuxError::Server(message.to_owned()))?
                 .ok_or_else(|| RmuxError::Server("subscription not found".to_owned()))?
         };
+
+        if info.closed {
+            let revision = closed_lag_revision
+                .unwrap_or_else(|| self.lock_pane_state_journal().current_revision());
+            return Ok(PaneStateSnapshot {
+                revision,
+                title: info.include.title.then(String::new),
+                options: Vec::new(),
+                foreground: None,
+            });
+        }
 
         let (mut snapshot, foreground_seed) = {
             let state = self.state.lock().await;

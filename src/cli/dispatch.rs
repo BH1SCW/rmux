@@ -744,13 +744,6 @@ fn run_shell_command_and_arguments(
         return Ok((String::new(), Vec::new()));
     };
     if as_commands {
-        let remaining = command.collect::<Vec<_>>();
-        if !remaining.is_empty() {
-            return Err(ExitFailure::new(
-                1,
-                "run-shell -C accepts exactly one command argument".to_owned(),
-            ));
-        }
         return Ok((shell_command, Vec::new()));
     }
     Ok((shell_command, command.collect()))
@@ -901,14 +894,14 @@ mod tests {
     }
 
     #[test]
-    fn run_shell_as_commands_rejects_discarded_positional_arguments() {
-        let error = run_shell_command_and_arguments(
+    fn run_shell_as_commands_ignores_trailing_positional_arguments_like_tmux() {
+        let (command, arguments) = run_shell_command_and_arguments(
             vec!["display-message ok".to_owned(), "discarded".to_owned()],
             true,
         )
-        .expect_err("extra -C arguments must not be silently discarded");
+        .expect("tmux accepts and ignores trailing -C arguments");
 
-        assert_eq!(error.exit_code(), 1);
-        assert!(error.message().contains("exactly one command argument"));
+        assert_eq!(command, "display-message ok");
+        assert!(arguments.is_empty());
     }
 }

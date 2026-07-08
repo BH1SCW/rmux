@@ -293,9 +293,11 @@ RMUX treats server shutdown as a hard boundary and does not guarantee that
 asynchronous `run-shell` hook jobs complete after `kill-server` or the last
 session closes.
 
-Test/fixture: `tests/fixtures/tmux_3_7_round4_evidence.md` references the round-3
-shutdown-marker probe: tmux delivered 5/5 markers, while RMUX delivered 3/8 in
-the same bounded probe. Round4 intentionally did not change shutdown draining.
+Test/fixture: `tests/fixtures/tmux_3_7_round4_evidence.md` records a
+single-session shutdown probe measured on July 8, 2026: a `session-closed`
+hook running `run-shell "printf '%s\n' session-closed >> '$out'"` delivered the
+marker under tmux 3.7b, while RMUX wrote no marker before daemon exit. Round4
+intentionally did not change shutdown draining.
 
 Inventory impact: hooks remain listed, but documentation must not promise
 tmux-identical asynchronous `run-shell` delivery during daemon shutdown.
@@ -336,11 +338,13 @@ RMUX's CLI falls back from `kill-window` to `kill-session` for the last window
 so the server and SDK can keep the documented direct `window.kill()` error for
 the only-window case. That fallback reverses the last-window hook order.
 
-Test/fixture: `tests/fixtures/tmux_3_7_round4_evidence.md` records the round-3 deterministic
-hook probe: `kill-window` on the last window produced tmux order
-`window-unlinked` then `session-closed`, while RMUX produced `session-closed`
-then `window-unlinked`. Round4 code deliberately left
-`crates/rmux-sdk/src/handles/window.rs` only-window kill error semantics intact.
+Test/fixture: `tests/fixtures/tmux_3_7_round4_evidence.md` records a
+July 8, 2026 deterministic hook probe: with a second session keeping the
+server alive, `kill-window -t victim:0` on the target session's last window
+produced tmux order `window-unlinked` then `session-closed`, while RMUX
+produced `session-closed` then `window-unlinked`. Round4 code deliberately
+left `crates/rmux-sdk/src/handles/window.rs` only-window kill error semantics
+intact.
 
 Inventory impact: CLI `kill-window` behavior remains available, but hook-order
 parity claims must exclude the last-window fallback path.

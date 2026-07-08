@@ -947,10 +947,19 @@ mod tests {
         let extra = vec![b'x'; read_capacity + 256];
         bytes.extend_from_slice(&extra);
 
-        client.write_all(&bytes).await?;
-        let request = connection.read_request().await?;
+        let writer = tokio::spawn(async move {
+            client.write_all(&bytes).await?;
+            client.shutdown().await
+        });
+
+        let request = tokio::time::timeout(Duration::from_secs(5), connection.read_request())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "read_request timed out"))??;
         assert!(matches!(request, Some(Request::AttachSession(_))));
-        let (_stream, buffered_bytes) = connection.into_raw_parts();
+        let (mut stream, buffered_bytes) = connection.into_raw_parts();
+        let mut stream_remainder = Vec::new();
+        stream.read_to_end(&mut stream_remainder).await?;
+        writer.await.expect("writer task")?;
 
         assert!(
             buffered_bytes.len() <= read_capacity,
@@ -961,6 +970,10 @@ mod tests {
             "bytes not yet read by the detached decoder must remain in the stream"
         );
         assert_eq!(&buffered_bytes, &extra[..buffered_bytes.len()]);
+
+        let mut observed_extra = buffered_bytes;
+        observed_extra.extend_from_slice(&stream_remainder);
+        assert_eq!(observed_extra, extra);
         Ok(())
     }
 

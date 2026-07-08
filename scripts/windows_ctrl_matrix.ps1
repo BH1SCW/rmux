@@ -6,7 +6,8 @@ param(
     [string[]]$OnlyProgram = @(),
     [string[]]$OnlyKey = @(),
     [switch]$StaticMatrixSpec,
-    [switch]$PortableSmokeOnly
+    [switch]$PortableSmokeOnly,
+    [switch]$AllowPortableSmokeSkip
 )
 
 Set-StrictMode -Version Latest
@@ -51,6 +52,8 @@ if ($StaticMatrixSpec) {
         "WezTerm",
         "Alacritty",
         "PortableSmokeOnly",
+        "AllowPortableSmokeSkip",
+        "windows-ctrl-matrix-portable-smoke requires an interactive session",
         "Ctrl-C",
         "Ctrl-D",
         "Ctrl-A",
@@ -93,9 +96,12 @@ if ($PortableSmokeOnly -and -not $env:RMUX_FORCE_WINDOWS_CTRL_MATRIX_GUI) {
             "owner=release-engineering"
             "cadence=release-candidate-and-manual-windows-review"
         )
-        Write-Host $skipMessage
-        Write-Host "Set RMUX_FORCE_WINDOWS_CTRL_MATRIX_GUI=1 to force the GUI focus smoke from this session."
-        exit 0
+        if ($AllowPortableSmokeSkip -or $env:RMUX_ALLOW_WINDOWS_CTRL_MATRIX_SKIP) {
+            Write-Host $skipMessage
+            Write-Host "Set RMUX_FORCE_WINDOWS_CTRL_MATRIX_GUI=1 to force the GUI focus smoke from this session."
+            exit 0
+        }
+        throw "windows-ctrl-matrix-portable-smoke requires an interactive session; set RMUX_FORCE_WINDOWS_CTRL_MATRIX_GUI=1 to force it or pass -AllowPortableSmokeSkip only for an explicitly accepted manual skip."
     }
 }
 

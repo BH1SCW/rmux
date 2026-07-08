@@ -181,7 +181,7 @@ async fn wait_for_pipe_child_count_to_return_to(baseline: usize) {
 }
 
 #[tokio::test]
-async fn list_panes_activity_sort_lists_newest_activity_first() {
+async fn list_panes_activity_sort_lists_oldest_activity_first_like_tmux() {
     let handler = RequestHandler::new();
     let session = session_name("list-panes-activity-sort");
     create_session(&handler, &session).await;
@@ -253,7 +253,7 @@ async fn list_panes_activity_sort_lists_newest_activity_first() {
             })))
             .await,
     );
-    assert_eq!(stdout, "1\n0\n");
+    assert_eq!(stdout, "0\n1\n");
 }
 
 async fn wait_for_dead_pane(
@@ -1072,6 +1072,51 @@ async fn break_pane_print_target_refreshes_automatic_window_name() {
     assert!(
         !current_command.is_empty(),
         "pane_current_command sanity check, got {output:?}"
+    );
+}
+
+#[tokio::test]
+async fn attached_input_to_dead_kept_pane_does_not_fail_liveness_probe() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("alpha");
+    create_session(&handler, &alpha).await;
+    assert!(matches!(
+        handler
+            .handle(Request::SetOption(SetOptionRequest {
+                scope: ScopeSelector::Pane(PaneTarget::with_window(alpha.clone(), 0, 0)),
+                option: OptionName::RemainOnExit,
+                value: "on".to_owned(),
+                mode: SetOptionMode::Replace,
+            }))
+            .await,
+        Response::SetOption(_)
+    ));
+
+    let respawned = handler
+        .handle(Request::RespawnPane(Box::new(RespawnPaneRequest {
+            target: PaneTarget::with_window(alpha.clone(), 0, 0),
+            kill: true,
+            start_directory: None,
+            environment: None,
+            command: Some(vec!["exit 0".to_owned()]),
+            process_command: None,
+        })))
+        .await;
+    assert!(matches!(respawned, Response::RespawnPane(_)));
+    wait_for_dead_pane(&handler, &alpha, 0, 0).await;
+
+    let requester_pid = 44_200_u32;
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+
+    let result = handler
+        .handle_attached_live_input_for_test(requester_pid, b"x")
+        .await;
+    assert!(
+        !matches!(&result, Err(error) if error.to_string().contains("target pane has exited")),
+        "attached input must not use child-process liveness as a pane liveness gate: {result:?}"
     );
 }
 

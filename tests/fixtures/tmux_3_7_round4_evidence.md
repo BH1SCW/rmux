@@ -59,8 +59,24 @@ The same RMUX attach emitted initial `%output` for the current backlog before
 
 ## C-D44 shutdown hook run-shell delivery
 
-The bounded round-3 shutdown-marker probe delivered 5/5 markers in tmux and 3/8
-markers in RMUX. Round4 intentionally did not change shutdown draining.
+Reproduction, measured July 8, 2026 with `/Users/pingudelfuego/.local/bin/tmux`
+(`tmux 3.7b`) and `target/debug/rmux`:
+
+```sh
+new-session -d -s victim 'sleep 30'
+set-hook -g session-closed \
+  "run-shell \"printf '%s\n' session-closed >> '$out'\""
+kill-session -t victim
+```
+
+With that single-session shutdown, tmux wrote:
+
+```text
+session-closed
+```
+
+RMUX wrote no marker before the daemon exited. Round4 intentionally did not
+change shutdown draining.
 
 ## C-D45 startup config messages
 
@@ -75,9 +91,32 @@ RMUX exited 1 with `invalid session: ` for both commands.
 
 ## C-D47 kill-window last-window CLI fallback
 
-The deterministic hook probe for `kill-window` on the last window produced tmux
-order `window-unlinked` then `session-closed`. RMUX produced `session-closed`
-then `window-unlinked`.
+Reproduction, measured July 8, 2026 with `/Users/pingudelfuego/.local/bin/tmux`
+(`tmux 3.7b`) and `target/debug/rmux`:
+
+```sh
+new-session -d -s keep 'sleep 30'
+new-session -d -s victim 'sleep 30'
+set-hook -g window-unlinked \
+  "run-shell \"printf '%s\n' window-unlinked >> '$out'\""
+set-hook -g session-closed \
+  "run-shell \"printf '%s\n' session-closed >> '$out'\""
+kill-window -t victim:0
+```
+
+tmux wrote:
+
+```text
+window-unlinked
+session-closed
+```
+
+RMUX wrote:
+
+```text
+session-closed
+window-unlinked
+```
 
 ## C-D48 queued attach terminal-exit banners
 

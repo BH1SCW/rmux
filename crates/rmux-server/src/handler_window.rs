@@ -719,6 +719,13 @@ impl RequestHandler {
                 Ok(start_directory) => start_directory,
                 Err(error) => return Response::Error(ErrorResponse { error }),
             };
+            let planned_removed_pane_ids = if request.kill {
+                state
+                    .respawn_window_removed_pane_ids(&request.target)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             match state.respawn_window(
                 request.target,
                 RespawnWindowOptions {
@@ -742,15 +749,20 @@ impl RequestHandler {
                         result.removed_pane_ids,
                     )
                 }
-                Err(error) => (Response::Error(ErrorResponse { error }), None, Vec::new()),
+                Err(error) => (
+                    Response::Error(ErrorResponse { error }),
+                    None,
+                    planned_removed_pane_ids,
+                ),
             }
         };
 
-        if matches!(&response, Response::RespawnWindow(_)) {
-            if retained_pane_id.is_some() {
-                self.forget_pane_snapshot_coalescers(&removed_pane_ids);
-                self.record_panes_closed_as_killed(&removed_pane_ids);
-            }
+        if !removed_pane_ids.is_empty() {
+            self.forget_pane_snapshot_coalescers(&removed_pane_ids);
+            self.record_panes_closed_as_killed(&removed_pane_ids);
+        }
+        if matches!(&response, Response::RespawnWindow(_)) || !removed_pane_ids.is_empty() {
+            let _ = retained_pane_id;
             self.refresh_attached_session(&session_name).await;
         }
 
@@ -935,6 +947,9 @@ fn move_window_replaced_destination_pane_ids(
     if source.session_name() == target.session_name()
         && source.window_index() == target.window_index()
     {
+        return Vec::new();
+    }
+    if state.window_link_count(target.session_name(), target.window_index()) > 1 {
         return Vec::new();
     }
     state

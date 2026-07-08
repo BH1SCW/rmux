@@ -92,7 +92,7 @@ fn arithmetic_operand(value: &str) -> Option<f64> {
     if value.is_finite() && value > i64::MIN as f64 && value < i64::MAX as f64 {
         return Some((value as i64) as f64);
     }
-    Some(value)
+    Some(i64::MIN as f64)
 }
 
 fn comparison_operand(value: &str) -> Option<f64> {

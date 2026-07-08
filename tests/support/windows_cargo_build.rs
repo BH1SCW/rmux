@@ -27,6 +27,7 @@ pub(crate) struct WindowsCargoBuildGuard {
 pub(crate) fn acquire(parent_target_dir: &Path) -> io::Result<WindowsCargoBuildGuard> {
     fs::create_dir_all(parent_target_dir)?;
     let path = parent_target_dir.join("rmux-windows-cargo-build.lock");
+    let started = Instant::now();
     let mut retry_started = Instant::now();
     let mut retry_error = None;
     loop {
@@ -51,7 +52,9 @@ pub(crate) fn acquire(parent_target_dir: &Path) -> io::Result<WindowsCargoBuildG
                     retry_error = current_error;
                     retry_started = Instant::now();
                 }
-                if retry_started.elapsed() >= retry_timeout {
+                let absolute_timeout_reached = started.elapsed() >= LOCK_WAIT_TIMEOUT;
+                let retry_timeout_reached = retry_started.elapsed() >= retry_timeout;
+                if absolute_timeout_reached || retry_timeout_reached {
                     if is_share_violation(&error) {
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,

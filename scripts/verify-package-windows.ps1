@@ -110,12 +110,7 @@ function NewPortableAliasSmoke([string]$Binary, [string]$Root) {
     try {
         New-Item -ItemType SymbolicLink -Path $alias -Target $Binary -ErrorAction Stop | Out-Null
     } catch {
-        return [pscustomobject]@{
-            Available = $false
-            Binary = $null
-            Directory = $null
-            Reason = "symlink-unavailable: $($_.Exception.Message)"
-        }
+        Fail "portable alias smoke requires a symlink alias and could not create one: $($_.Exception.Message)"
     }
 
     [pscustomobject]@{
@@ -380,7 +375,7 @@ try {
     if ($RunBinary -or $RunDaemonSmoke) {
         $portableAlias = NewPortableAliasSmoke $binary $tmpRoot
         if (-not $portableAlias.Available) {
-            Write-Output "portable_alias_smoke=skipped reason=$($portableAlias.Reason)"
+            Fail "portable alias smoke unexpectedly returned unavailable: $($portableAlias.Reason)"
         }
     }
 
