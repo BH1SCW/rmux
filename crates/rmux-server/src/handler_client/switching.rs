@@ -16,8 +16,8 @@ use crate::pane_terminals::session_not_found;
 use super::super::attach_support::attach_render_target_for_session;
 use super::super::{
     attach_support::attach_target_for_session, client_environment_snapshot,
-    control_support::ManagedClient, parse_session_sort_order, switch_target_selector_count,
-    update_environment_from_client, RequestHandler, SessionSortOrder,
+    control_support::ManagedClient, parse_session_sort_order, switch_client_target_find_type,
+    switch_target_selector_count, update_environment_from_client, RequestHandler, SessionSortOrder,
 };
 
 impl RequestHandler {
@@ -445,31 +445,33 @@ impl RequestHandler {
         target: &str,
         zoom: bool,
     ) -> Result<rmux_proto::SessionName, RmuxError> {
-        if switch_client_target_is_session_lookup(target) {
+        let find_type = switch_client_target_find_type(target);
+        let resolved = {
             let state = self.state.lock().await;
-            return match state.sessions.resolve_unresolved_target(
+            state.sessions.resolve_unresolved_target(
                 &UnresolvedTarget::new(target.to_owned()),
-                TargetFindType::Session,
+                find_type,
                 TargetFindFlags::PREFER_UNATTACHED,
                 &TargetFindContext::new(None),
-            ) {
-                Ok(Target::Session(session_name)) => Ok(session_name),
-                Ok(other) => Err(RmuxError::Server(format!(
-                    "resolve-target produced {} where a session target was required",
-                    switch_target_response_name(&other)
-                ))),
-                Err(error) => Err(normalize_switch_session_lookup_error(target, error)),
-            };
+            )
+        }
+        .map_err(|error| {
+            if find_type == TargetFindType::Session {
+                normalize_switch_session_lookup_error(target, error)
+            } else {
+                error
+            }
+        })?;
+
+        if find_type == TargetFindType::Session && !matches!(resolved, Target::Session(_)) {
+            return Err(RmuxError::Server(format!(
+                "resolve-target produced {} where a session target was required",
+                switch_target_response_name(&resolved)
+            )));
         }
 
-        match Target::parse(target)? {
-            Target::Session(session_name) => {
-                let state = self.state.lock().await;
-                if state.sessions.session(&session_name).is_none() {
-                    return Err(session_not_found(&session_name));
-                }
-                Ok(session_name)
-            }
+        match resolved {
+            Target::Session(session_name) => Ok(session_name),
             Target::Window(target) => {
                 let mut state = self.state.lock().await;
                 let session = state
@@ -574,10 +576,6 @@ impl RequestHandler {
     }
 }
 
-fn switch_client_target_is_session_lookup(value: &str) -> bool {
-    value != "=" && !value.contains(':') && !value.contains('.') && !value.contains('%')
-}
-
 fn normalize_switch_session_lookup_error(target: &str, error: RmuxError) -> RmuxError {
     if matches!(
         &error,
@@ -596,5 +594,72 @@ fn switch_target_response_name(target: &Target) -> &'static str {
         Target::Session(_) => "session",
         Target::Window(_) => "window",
         Target::Pane(_) => "pane",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rmux_proto::{NewSessionRequest, NewWindowRequest, Request, Response, TerminalSize};
+
+    fn session_name(value: &str) -> SessionName {
+        SessionName::new(value).expect("valid session name")
+    }
+
+    async fn create_session(handler: &RequestHandler, name: SessionName) {
+        let response = handler
+            .handle(Request::NewSession(NewSessionRequest {
+                session_name: name,
+                detached: true,
+                size: Some(TerminalSize { cols: 80, rows: 24 }),
+                environment: None,
+            }))
+            .await;
+        assert!(matches!(response, Response::NewSession(_)), "{response:?}");
+    }
+
+    #[tokio::test]
+    async fn apply_switch_target_resolves_window_id_target() {
+        let handler = RequestHandler::new();
+        let alpha = session_name("switch-window-id-alpha");
+        create_session(&handler, alpha.clone()).await;
+        let response = handler
+            .handle(Request::NewWindow(Box::new(NewWindowRequest {
+                target: alpha.clone(),
+                name: None,
+                detached: true,
+                environment: None,
+                command: None,
+                start_directory: None,
+                target_window_index: None,
+                insert_at_target: false,
+                process_command: None,
+            })))
+            .await;
+        assert!(matches!(response, Response::NewWindow(_)), "{response:?}");
+        let window_id = {
+            let state = handler.state.lock().await;
+            state
+                .sessions
+                .session(&alpha)
+                .and_then(|session| session.window_at(1))
+                .map(|window| window.id().to_string())
+                .expect("second window id exists")
+        };
+
+        let switched = handler
+            .apply_switch_target(&window_id, false)
+            .await
+            .expect("window id target resolves");
+        assert_eq!(switched, alpha);
+        let state = handler.state.lock().await;
+        assert_eq!(
+            state
+                .sessions
+                .session(&alpha)
+                .expect("alpha session exists")
+                .active_window_index(),
+            1
+        );
     }
 }

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::RequestHandler;
-use crate::pane_io::AttachControl;
+use crate::pane_io::{AttachControl, PaneAlertEvent};
 use crate::pane_terminals::PaneLifecycleProcessState;
 use rmux_proto::{
     BreakPaneRequest, DisplayPanesRequest, KillPaneRequest, ListPanesRequest, ListWindowsRequest,
@@ -107,6 +107,15 @@ async fn create_session(handler: &RequestHandler, session_name: &SessionName) {
     assert!(matches!(created, rmux_proto::Response::NewSession(_)));
 }
 
+fn list_stdout(response: Response) -> String {
+    match response {
+        Response::ListPanes(response) => {
+            String::from_utf8(response.output.stdout).expect("list-panes stdout is utf8")
+        }
+        response => panic!("expected list-panes success, got {response:?}"),
+    }
+}
+
 async fn attach_to_existing_session(
     handler: &RequestHandler,
     requester_pid: u32,
@@ -169,6 +178,60 @@ async fn wait_for_pipe_child_count_to_return_to(baseline: usize) {
         );
         sleep(Duration::from_millis(25)).await;
     }
+}
+
+#[tokio::test]
+async fn list_panes_activity_sort_lists_newest_activity_first() {
+    let handler = RequestHandler::new();
+    let session = session_name("list-panes-activity-sort");
+    create_session(&handler, &session).await;
+    let split = handler
+        .handle(Request::SplitWindow(SplitWindowRequest {
+            target: SplitWindowTarget::Session(session.clone()),
+            direction: SplitDirection::Horizontal,
+            before: false,
+            environment: None,
+        }))
+        .await;
+    assert!(matches!(split, Response::SplitWindow(_)), "{split:?}");
+    let second_pane_id = {
+        let state = handler.state.lock().await;
+        state
+            .sessions
+            .session(&session)
+            .and_then(|session| session.window_at(0))
+            .and_then(|window| window.pane(1))
+            .map(|pane| pane.id())
+            .expect("second pane exists")
+    };
+
+    sleep(Duration::from_secs(1)).await;
+    handler
+        .handle_pane_alert_event(PaneAlertEvent {
+            session_name: session.clone(),
+            pane_id: second_pane_id,
+            bell_count: 0,
+            title_changed: false,
+            title_change: None,
+            clipboard_set: false,
+            queue_activity_alert: false,
+            generation: None,
+        })
+        .await;
+
+    let stdout = list_stdout(
+        handler
+            .handle(Request::ListPanes(Box::new(ListPanesRequest {
+                target: session,
+                target_window_index: Some(0),
+                format: Some("#{pane_index}".to_owned()),
+                filter: None,
+                sort_order: Some("activity".to_owned()),
+                reversed: false,
+            })))
+            .await,
+    );
+    assert_eq!(stdout, "1\n0\n");
 }
 
 async fn wait_for_dead_pane(

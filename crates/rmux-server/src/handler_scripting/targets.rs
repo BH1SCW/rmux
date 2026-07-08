@@ -9,7 +9,7 @@ use rmux_proto::{
     Target, WindowTarget,
 };
 
-use super::super::target_support::pane_id_target;
+use super::super::{switch_client_target_find_type, target_support::pane_id_target};
 use super::values::{missing_argument, parse_u32};
 
 pub(super) fn resolve_queue_target_arguments(
@@ -320,14 +320,6 @@ fn queue_target_spec_for_flag(
         spec.find_type = hook_target_find_type(value, arguments);
     }
     Some(spec)
-}
-
-fn switch_client_target_find_type(value: &str) -> TargetFindType {
-    if value == "=" || value.contains(':') || value.contains('.') || value.contains('%') {
-        TargetFindType::Pane
-    } else {
-        TargetFindType::Session
-    }
 }
 
 fn set_option_target_find_type(arguments: &[String]) -> TargetFindType {
@@ -1075,6 +1067,68 @@ mod tests {
         .expect("switch-client bare target resolves");
 
         assert_eq!(resolved, ["-t", "2"]);
+    }
+
+    #[test]
+    fn queue_resolves_switch_client_bare_target_as_session_when_window_name_collides() {
+        let mut sessions = session_store_with_alpha_beta();
+        sessions
+            .create_session(
+                session_name("editor"),
+                rmux_proto::TerminalSize { cols: 80, rows: 24 },
+            )
+            .expect("editor session create succeeds");
+        sessions
+            .session_mut(&session_name("alpha"))
+            .expect("alpha session exists")
+            .rename_window(0, "editor".to_owned())
+            .expect("alpha window rename succeeds");
+
+        let resolved = resolve_queue_target_arguments(
+            "switch-client",
+            vec!["-t".to_owned(), "editor".to_owned()],
+            &sessions,
+            &TargetFindContext::new(Some(Target::Pane(PaneTarget::with_window(
+                session_name("alpha"),
+                0,
+                0,
+            )))),
+        )
+        .expect("switch-client bare collision target resolves");
+
+        assert_eq!(resolved, ["-t", "editor"]);
+    }
+
+    #[test]
+    fn queue_resolves_switch_client_window_id_target_as_window() {
+        let mut sessions = session_store_with_alpha_beta();
+        let (window_index, _) = sessions
+            .session_mut(&session_name("alpha"))
+            .expect("alpha session exists")
+            .create_window(rmux_proto::TerminalSize { cols: 80, rows: 24 })
+            .expect("second alpha window can be created");
+        let window_id = sessions
+            .session(&session_name("alpha"))
+            .and_then(|session| session.window_at(window_index))
+            .map(|window| window.id().to_string())
+            .expect("second alpha window id exists");
+
+        let resolved = resolve_queue_target_arguments(
+            "switch-client",
+            vec!["-t".to_owned(), window_id],
+            &sessions,
+            &TargetFindContext::new(Some(Target::Pane(PaneTarget::with_window(
+                session_name("beta"),
+                0,
+                0,
+            )))),
+        )
+        .expect("switch-client window id target resolves");
+
+        assert_eq!(
+            resolved,
+            vec!["-t".to_owned(), format!("alpha:{window_index}")]
+        );
     }
 
     #[test]

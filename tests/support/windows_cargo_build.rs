@@ -1,5 +1,6 @@
 use std::fs;
 use std::io;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::thread;
@@ -10,6 +11,7 @@ use std::os::windows::fs::OpenOptionsExt;
 
 const LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(180);
 const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const LNK1104_RETRY_LIMIT: usize = 3;
 #[allow(dead_code)]
 const PRIVATE_TARGET_DIR: &str = "rmux-windows-smoke-build";
 #[allow(dead_code)]
@@ -75,8 +77,47 @@ pub(crate) fn copy_binary_for_current_process(
     Ok(destination)
 }
 
+#[allow(dead_code)]
+pub(crate) fn run_cargo_build_with_lnk1104_retry<F>(
+    mut make_command: F,
+) -> io::Result<process::Output>
+where
+    F: FnMut() -> process::Command,
+{
+    for attempt in 0..=LNK1104_RETRY_LIMIT {
+        let output = make_command().output()?;
+        if output.status.success()
+            || !output_contains_lnk1104(&output)
+            || attempt == LNK1104_RETRY_LIMIT
+        {
+            return Ok(output);
+        }
+
+        let next_attempt = attempt + 2;
+        eprintln!(
+            "cargo build hit LNK1104; retrying Windows smoke build attempt {next_attempt}/{}",
+            LNK1104_RETRY_LIMIT + 1
+        );
+        thread::sleep(Duration::from_millis(250 * (1_u64 << attempt)));
+    }
+
+    unreachable!("bounded retry loop must return from inside the loop")
+}
+
+#[allow(dead_code)]
+pub(crate) fn emit_command_output(output: &process::Output) -> io::Result<()> {
+    io::stdout().write_all(&output.stdout)?;
+    io::stderr().write_all(&output.stderr)?;
+    Ok(())
+}
+
 fn is_lock_contention(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(32 | 33)) || error.kind() == io::ErrorKind::PermissionDenied
+}
+
+fn output_contains_lnk1104(output: &process::Output) -> bool {
+    String::from_utf8_lossy(&output.stdout).contains("LNK1104")
+        || String::from_utf8_lossy(&output.stderr).contains("LNK1104")
 }
 
 impl Drop for WindowsCargoBuildGuard {

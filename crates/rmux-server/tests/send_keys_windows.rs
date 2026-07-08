@@ -191,19 +191,25 @@ fn resolve_rmux_binary() -> TestResult<PathBuf> {
 
     let _cargo_build_guard = windows_cargo_build::acquire()?;
 
-    let status = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-        .arg("build")
-        .arg("--bin")
-        .arg("rmux")
-        .arg("--locked")
-        .arg("--manifest-path")
-        .arg(workspace_root().join("Cargo.toml"))
-        .env("CARGO_TARGET_DIR", &build_target_dir)
-        .status()?;
-    if !status.success() {
-        return Err(
-            format!("failed to build rmux binary for Windows send-keys smoke: {status}").into(),
-        );
+    let output = windows_cargo_build::run_cargo_build_with_lnk1104_retry(|| {
+        let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        command
+            .arg("build")
+            .arg("--bin")
+            .arg("rmux")
+            .arg("--locked")
+            .arg("--manifest-path")
+            .arg(workspace_root().join("Cargo.toml"))
+            .env("CARGO_TARGET_DIR", &build_target_dir);
+        command
+    })?;
+    windows_cargo_build::emit_command_output(&output)?;
+    if !output.status.success() {
+        return Err(format!(
+            "failed to build rmux binary for Windows send-keys smoke: {}",
+            output.status
+        )
+        .into());
     }
     if !candidate.is_file() {
         return Err(format!(

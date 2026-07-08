@@ -65,6 +65,8 @@ mod shutdown_support;
 pub(crate) use shutdown_support::DetachedRequestGuard;
 #[path = "handler_subscriptions.rs"]
 mod subscription_support;
+#[path = "handler_switch_target.rs"]
+mod switch_target_support;
 #[path = "handler_target_actions.rs"]
 mod target_action_support;
 #[path = "handler_targets.rs"]
@@ -129,6 +131,7 @@ use option_support::option_value_u32;
 use pane_support::PaneSnapshotRevisionRegistry;
 use session_lease_support::SessionLeaseStore;
 use subscription_support::OutputSubscriptionState;
+pub(in crate::handler) use switch_target_support::switch_client_target_find_type;
 pub(in crate::handler) use target_support::{
     active_session_target, active_window_target, fallback_current_target,
     resolve_existing_session_target, resolve_session_lookup, target_for_request_response,

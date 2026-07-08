@@ -71,6 +71,48 @@ struct PaneStateSubscription {
     closed: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct EvictedPaneStateRevisions {
+    title: u64,
+    options: u64,
+    foreground: u64,
+    closed: u64,
+}
+
+impl EvictedPaneStateRevisions {
+    fn record(&mut self, record: &PaneStateRecord) {
+        let revision = record.revision;
+        match record.change {
+            PaneStateChange::TitleChanged { .. } => {
+                self.title = self.title.max(revision);
+            }
+            PaneStateChange::OptionSet { .. } | PaneStateChange::OptionUnset { .. } => {
+                self.options = self.options.max(revision);
+            }
+            PaneStateChange::ForegroundChanged { .. } => {
+                self.foreground = self.foreground.max(revision);
+            }
+            PaneStateChange::Closed { .. } => {
+                self.closed = self.closed.max(revision);
+            }
+        }
+    }
+
+    fn max_matching(self, include: PaneStateInclude) -> u64 {
+        let mut revision = self.closed;
+        if include.title {
+            revision = revision.max(self.title);
+        }
+        if include.options {
+            revision = revision.max(self.options);
+        }
+        if include.foreground {
+            revision = revision.max(self.foreground);
+        }
+        revision
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PaneStateSubscriptionInfo {
     pub(crate) pane_id: PaneId,
@@ -84,6 +126,7 @@ pub(crate) struct PaneStateJournal {
     next_subscription: u64,
     limits: SubscriptionLimits,
     records: VecDeque<PaneStateRecord>,
+    evicted_revisions: HashMap<PaneId, EvictedPaneStateRevisions>,
     subscriptions: HashMap<PaneStateSubscriptionId, PaneStateSubscription>,
 }
 
@@ -105,6 +148,7 @@ impl PaneStateJournal {
             next_subscription: 1,
             limits,
             records: VecDeque::new(),
+            evicted_revisions: HashMap::new(),
             subscriptions: HashMap::new(),
         }
     }
@@ -128,9 +172,18 @@ impl PaneStateJournal {
             change,
         });
         while self.records.len() > self.capacity {
-            self.records.pop_front();
+            if let Some(record) = self.records.pop_front() {
+                self.record_eviction(&record);
+            }
         }
         revision
+    }
+
+    fn record_eviction(&mut self, record: &PaneStateRecord) {
+        self.evicted_revisions
+            .entry(record.pane_id)
+            .or_default()
+            .record(record);
     }
 
     pub(crate) fn subscribe(
@@ -274,6 +327,9 @@ impl PaneStateJournal {
             return Err("subscription is not owned by this connection");
         }
         let limit = max_events.max(1);
+        if let Some(read) = self.relevant_lag(subscription, after_revision) {
+            return Ok(read);
+        }
         if subscription.closed {
             for record in self.records.iter().filter(|record| {
                 record.revision > after_revision
@@ -329,6 +385,41 @@ impl PaneStateJournal {
             limited: false,
             event_count: output.len(),
         })
+    }
+
+    fn relevant_lag(
+        &self,
+        subscription: &PaneStateSubscription,
+        after_revision: u64,
+    ) -> Option<PaneStateRead> {
+        let evicted_revision = self
+            .evicted_revisions
+            .get(&subscription.pane_id)?
+            .max_matching(subscription.include);
+        if evicted_revision == 0 || after_revision >= evicted_revision {
+            return None;
+        }
+        Some(PaneStateRead::Lag {
+            missed_from_revision: after_revision,
+            resume_revision: self.oldest_matching_revision_after(subscription, after_revision),
+        })
+    }
+
+    fn oldest_matching_revision_after(
+        &self,
+        subscription: &PaneStateSubscription,
+        after_revision: u64,
+    ) -> u64 {
+        self.records
+            .iter()
+            .find(|record| {
+                record.revision > after_revision
+                    && record.pane_id == subscription.pane_id
+                    && record_matches_include(record, subscription.include)
+            })
+            .map_or(self.next_revision.max(after_revision), |record| {
+                record.revision
+            })
     }
 }
 
@@ -656,5 +747,53 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    #[test]
+    fn closed_subscription_reports_lag_when_matching_events_were_evicted() {
+        let mut journal = PaneStateJournal::new(3);
+        let subscription = journal
+            .subscribe(
+                7,
+                pane_id(1),
+                PaneStateInclude {
+                    title: true,
+                    options: false,
+                    foreground: false,
+                },
+            )
+            .expect("subscription within limits");
+
+        for index in 0..5 {
+            journal.push(
+                pane_id(1),
+                Some(1),
+                PaneStateChange::TitleChanged {
+                    old: index.to_string(),
+                    new: (index + 1).to_string(),
+                },
+            );
+        }
+        journal.push(
+            pane_id(1),
+            Some(1),
+            PaneStateChange::Closed {
+                reason: PaneStateClosedReason::Killed,
+            },
+        );
+        journal.mark_pane_closed(pane_id(1));
+
+        let mut events = Vec::new();
+        assert_eq!(
+            journal.read_after(7, subscription, 0, 16, &mut events),
+            Ok(PaneStateRead::Lag {
+                missed_from_revision: 0,
+                resume_revision: 4,
+            })
+        );
+        assert!(
+            events.is_empty(),
+            "lagged read must not silently emit retained suffix: {events:?}"
+        );
     }
 }

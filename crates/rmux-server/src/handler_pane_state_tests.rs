@@ -1,13 +1,17 @@
-use std::time::Duration;
+use std::{
+    sync::{Arc, Barrier},
+    time::Duration,
+};
 
 use super::RequestHandler;
 use crate::pane_state_journal::{PaneStateChange, PANE_STATE_JOURNAL_CAPACITY};
 use rmux_core::{events::SubscriptionLimits, PaneId};
 use rmux_proto::{
-    KillSessionRequest, KillWindowRequest, NewSessionRequest, NewWindowRequest, PaneKillRequest,
-    PaneStateClosedReason, PaneStateCursorRequest, PaneStateEventDto, PaneTarget, PaneTargetRef,
-    Request, Response, RmuxError, SessionName, SubscribePaneStateRequest, TerminalSize,
-    WindowTarget,
+    KillSessionRequest, KillWindowRequest, NewSessionRequest, NewWindowRequest,
+    OptionScopeSelector, PaneKillRequest, PaneOptionSetRequest, PaneStateClosedReason,
+    PaneStateCursorRequest, PaneStateEventDto, PaneTarget, PaneTargetRef, Request, Response,
+    RmuxError, SelectPaneRequest, SessionName, SetOptionByNameRequest, SetOptionMode,
+    SourceFileRequest, SubscribePaneStateRequest, TerminalSize, WindowTarget,
 };
 
 fn session_name(value: &str) -> SessionName {
@@ -73,6 +77,16 @@ async fn read_cursor(
     subscription_id: rmux_proto::PaneStateSubscriptionId,
     after_revision: u64,
 ) -> Response {
+    read_cursor_with_max(handler, connection_id, subscription_id, after_revision, 16).await
+}
+
+async fn read_cursor_with_max(
+    handler: &RequestHandler,
+    connection_id: u64,
+    subscription_id: rmux_proto::PaneStateSubscriptionId,
+    after_revision: u64,
+    max_events: u16,
+) -> Response {
     handler
         .handle_pane_state_cursor(
             connection_id,
@@ -80,7 +94,7 @@ async fn read_cursor(
                 subscription_id,
                 after_revision,
                 wait: false,
-                max_events: Some(16),
+                max_events: Some(max_events),
             },
         )
         .await
@@ -103,6 +117,21 @@ async fn read_cursor_waiting(
             },
         )
         .await
+}
+
+fn expect_single_pane_state_event(response: Response) -> PaneStateEventDto {
+    match response {
+        Response::PaneStateCursor(mut response) => {
+            assert_eq!(
+                response.events.len(),
+                1,
+                "expected exactly one pane-state event, got {:?}",
+                response.events
+            );
+            response.events.remove(0)
+        }
+        response => panic!("pane-state cursor failed: {response:?}"),
+    }
 }
 
 #[tokio::test]
@@ -279,15 +308,243 @@ async fn pane_state_wait_cursor_advances_past_filtered_events_on_timeout() {
                 "filtered wait must stay empty, got {:?}",
                 response.events
             );
-            assert!(
-                response.next_revision >= expected_revision,
-                "filtered wait must advance at least past the filtered event: got {}, expected at least {}",
-                response.next_revision,
-                expected_revision
+            assert_eq!(
+                response.next_revision, expected_revision,
+                "filtered wait must advance exactly past the filtered event"
             );
         }
         response => panic!("pane-state wait cursor failed: {response:?}"),
     }
+}
+
+#[tokio::test]
+async fn set_option_by_name_pane_origin_emits_pane_state_option_event() {
+    let handler = RequestHandler::new();
+    let (_session, target, pane_id) =
+        create_session_with_pane(&handler, "pane-state-set-option-origin").await;
+    let subscription_id = subscribe(&handler, 980, target.clone(), false, true).await;
+
+    let response = handler
+        .handle(Request::SetOptionByName(Box::new(SetOptionByNameRequest {
+            scope: OptionScopeSelector::Pane(target),
+            name: "@d2.set-option".to_owned(),
+            value: Some("direct".to_owned()),
+            mode: SetOptionMode::Replace,
+            only_if_unset: false,
+            unset: false,
+            unset_pane_overrides: false,
+            format: false,
+            format_target: None,
+        })))
+        .await;
+    assert!(
+        matches!(response, Response::SetOptionByName(_)),
+        "{response:?}"
+    );
+
+    let event =
+        expect_single_pane_state_event(read_cursor(&handler, 980, subscription_id, 0).await);
+    assert!(matches!(
+        event,
+        PaneStateEventDto::OptionSet {
+            pane_id: event_pane_id,
+            name,
+            old_value: None,
+            new_value,
+            ..
+        } if event_pane_id == pane_id && name == "@d2.set-option" && new_value == "direct"
+    ));
+}
+
+#[tokio::test]
+async fn pane_option_set_sdk_origin_emits_pane_state_option_event() {
+    let handler = RequestHandler::new();
+    let (session, target, pane_id) =
+        create_session_with_pane(&handler, "pane-state-sdk-option-origin").await;
+    let subscription_id = subscribe(&handler, 981, target.clone(), false, true).await;
+
+    let response = handler
+        .handle(Request::PaneOptionSet(PaneOptionSetRequest {
+            target: PaneTargetRef::by_id(session, pane_id),
+            name: "@d2.sdk".to_owned(),
+            value: Some("sdk".to_owned()),
+            mode: SetOptionMode::Replace,
+            unset: false,
+        }))
+        .await;
+    assert!(
+        matches!(response, Response::PaneOptionSet(_)),
+        "{response:?}"
+    );
+
+    let event =
+        expect_single_pane_state_event(read_cursor(&handler, 981, subscription_id, 0).await);
+    assert!(matches!(
+        event,
+        PaneStateEventDto::OptionSet {
+            pane_id: event_pane_id,
+            name,
+            old_value: None,
+            new_value,
+            ..
+        } if event_pane_id == pane_id && name == "@d2.sdk" && new_value == "sdk"
+    ));
+}
+
+#[tokio::test]
+async fn select_pane_title_origin_emits_pane_state_title_event() {
+    let handler = RequestHandler::new();
+    let (_session, target, pane_id) =
+        create_session_with_pane(&handler, "pane-state-select-title-origin").await;
+    handler
+        .wait_for_pane_startup_to_finish_for_test(&target)
+        .await;
+    let subscription_id = subscribe(&handler, 982, target.clone(), true, false).await;
+
+    let response = handler
+        .handle(Request::SelectPane(Box::new(SelectPaneRequest {
+            target,
+            title: Some("selected-title".to_owned()),
+            input_disabled: None,
+            preserve_zoom: false,
+            style: None,
+        })))
+        .await;
+    assert!(matches!(response, Response::SelectPane(_)), "{response:?}");
+
+    let event =
+        expect_single_pane_state_event(read_cursor(&handler, 982, subscription_id, 0).await);
+    assert!(matches!(
+        event,
+        PaneStateEventDto::TitleChanged {
+            pane_id: event_pane_id,
+            new_title,
+            ..
+        } if event_pane_id == pane_id && new_title == "selected-title"
+    ));
+}
+
+#[tokio::test]
+async fn select_pane_style_origin_emits_pane_state_option_event() {
+    let handler = RequestHandler::new();
+    let (_session, target, pane_id) =
+        create_session_with_pane(&handler, "pane-state-select-style-origin").await;
+    let subscription_id = subscribe(&handler, 983, target.clone(), false, true).await;
+
+    let response = handler
+        .handle(Request::SelectPane(Box::new(SelectPaneRequest {
+            target,
+            title: None,
+            input_disabled: None,
+            preserve_zoom: false,
+            style: Some("fg=red".to_owned()),
+        })))
+        .await;
+    assert!(matches!(response, Response::SelectPane(_)), "{response:?}");
+
+    let event =
+        expect_single_pane_state_event(read_cursor(&handler, 983, subscription_id, 0).await);
+    assert!(matches!(
+        event,
+        PaneStateEventDto::OptionSet {
+            pane_id: event_pane_id,
+            name,
+            old_value: None,
+            new_value,
+            ..
+        } if event_pane_id == pane_id && name == "window-style" && new_value == "fg=red"
+    ));
+}
+
+#[tokio::test]
+async fn source_file_pane_option_origin_emits_pane_state_option_event() {
+    let handler = RequestHandler::new();
+    let (_session, target, pane_id) =
+        create_session_with_pane(&handler, "pane-state-source-file-origin").await;
+    let subscription_id = subscribe(&handler, 984, target.clone(), false, true).await;
+    let source = format!("set-option -p -t {target} @d2.source stdin\n");
+
+    let response = handler
+        .handle(Request::SourceFile(Box::new(SourceFileRequest {
+            paths: vec!["-".to_owned()],
+            quiet: false,
+            parse_only: false,
+            verbose: false,
+            expand_paths: false,
+            target: Some(target),
+            caller_cwd: None,
+            stdin: Some(source),
+        })))
+        .await;
+    assert!(matches!(response, Response::SourceFile(_)), "{response:?}");
+
+    let event =
+        expect_single_pane_state_event(read_cursor(&handler, 984, subscription_id, 0).await);
+    assert!(matches!(
+        event,
+        PaneStateEventDto::OptionSet {
+            pane_id: event_pane_id,
+            name,
+            old_value: None,
+            new_value,
+            ..
+        } if event_pane_id == pane_id && name == "@d2.source" && new_value == "stdin"
+    ));
+}
+
+#[tokio::test]
+async fn pane_state_revisions_are_strictly_increasing_under_concurrent_recording() {
+    let handler = RequestHandler::new();
+    let (_session, target, pane_id) =
+        create_session_with_pane(&handler, "pane-state-concurrent-revisions").await;
+    let subscription_id = subscribe(&handler, 985, target, false, true).await;
+    let barrier = Arc::new(Barrier::new(101));
+    let mut tasks = Vec::new();
+
+    for index in 0_u64..100 {
+        let task_handler = handler.clone();
+        let task_barrier = barrier.clone();
+        tasks.push(std::thread::spawn(move || {
+            task_barrier.wait();
+            task_handler.record_pane_state_change(
+                pane_id,
+                Some(1),
+                PaneStateChange::OptionSet {
+                    name: format!("@d2.concurrent.{index}"),
+                    old: None,
+                    new: index.to_string(),
+                },
+            );
+        }));
+    }
+
+    barrier.wait();
+    for task in tasks {
+        task.join()
+            .expect("concurrent pane-state task should finish");
+    }
+
+    let response = read_cursor_with_max(&handler, 985, subscription_id, 0, 128).await;
+    let events = match response {
+        Response::PaneStateCursor(response) => response.events,
+        response => panic!("pane-state cursor failed: {response:?}"),
+    };
+    assert_eq!(events.len(), 100, "expected all concurrent events");
+
+    let revisions = events
+        .iter()
+        .map(|event| match event {
+            PaneStateEventDto::OptionSet { revision, .. } => *revision,
+            event => panic!("expected option event, got {event:?}"),
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        revisions.windows(2).all(|pair| pair[0] < pair[1]),
+        "revisions must be delivered in strict order: {revisions:?}"
+    );
+    let mut sorted = revisions;
+    sorted.sort_unstable();
+    assert_eq!(sorted, (1_u64..=100).collect::<Vec<_>>());
 }
 
 #[tokio::test]
