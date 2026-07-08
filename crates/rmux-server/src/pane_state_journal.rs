@@ -129,6 +129,7 @@ pub(crate) struct PaneStateJournal {
     evicted_revisions: HashMap<PaneId, EvictedPaneStateRevisions>,
     subscriptions: HashMap<PaneStateSubscriptionId, PaneStateSubscription>,
     closed_panes: HashSet<PaneId>,
+    closed_pane_order: VecDeque<PaneId>,
 }
 
 impl Default for PaneStateJournal {
@@ -152,6 +153,7 @@ impl PaneStateJournal {
             evicted_revisions: HashMap::new(),
             subscriptions: HashMap::new(),
             closed_panes: HashSet::new(),
+            closed_pane_order: VecDeque::new(),
         }
     }
 
@@ -173,10 +175,15 @@ impl PaneStateJournal {
             generation,
             change,
         });
+        let mut evicted = false;
         while self.records.len() > self.capacity {
             if let Some(record) = self.records.pop_front() {
                 self.record_eviction(&record);
+                evicted = true;
             }
+        }
+        if evicted {
+            self.prune_evicted_revisions();
         }
         revision
     }
@@ -186,6 +193,30 @@ impl PaneStateJournal {
             .entry(record.pane_id)
             .or_default()
             .record(record);
+    }
+
+    fn prune_evicted_revisions(&mut self) {
+        let retained_panes = self
+            .records
+            .iter()
+            .map(|record| record.pane_id)
+            .chain(
+                self.subscriptions
+                    .values()
+                    .map(|subscription| subscription.pane_id),
+            )
+            .collect::<HashSet<_>>();
+        self.evicted_revisions
+            .retain(|pane_id, _| retained_panes.contains(pane_id));
+    }
+
+    fn prune_closed_panes(&mut self) {
+        while self.closed_panes.len() > self.capacity {
+            let Some(pane_id) = self.closed_pane_order.pop_front() else {
+                break;
+            };
+            self.closed_panes.remove(&pane_id);
+        }
     }
 
     pub(crate) fn subscribe(
@@ -243,12 +274,17 @@ impl PaneStateJournal {
         if subscription.connection_id != connection_id {
             return Err("subscription is not owned by this connection");
         }
-        Ok(self.subscriptions.remove(&subscription_id).is_some())
+        let removed = self.subscriptions.remove(&subscription_id).is_some();
+        if removed {
+            self.prune_evicted_revisions();
+        }
+        Ok(removed)
     }
 
     pub(crate) fn remove_connection(&mut self, connection_id: u64) {
         self.subscriptions
             .retain(|_, subscription| subscription.connection_id != connection_id);
+        self.prune_evicted_revisions();
     }
 
     pub(crate) fn remove_closed_subscription(
@@ -262,11 +298,19 @@ impl PaneStateJournal {
         if subscription.connection_id != connection_id || !subscription.closed {
             return false;
         }
-        self.subscriptions.remove(&subscription_id).is_some()
+        let removed = self.subscriptions.remove(&subscription_id).is_some();
+        if removed {
+            self.prune_evicted_revisions();
+        }
+        removed
     }
 
     pub(crate) fn mark_pane_closed(&mut self, pane_id: PaneId) -> bool {
         let newly_closed = self.closed_panes.insert(pane_id);
+        if newly_closed {
+            self.closed_pane_order.push_back(pane_id);
+            self.prune_closed_panes();
+        }
         for subscription in self.subscriptions.values_mut() {
             if subscription.pane_id == pane_id {
                 subscription.closed = true;
@@ -276,7 +320,9 @@ impl PaneStateJournal {
     }
 
     pub(crate) fn reopen_pane(&mut self, pane_id: PaneId) {
-        self.closed_panes.remove(&pane_id);
+        if self.closed_panes.remove(&pane_id) {
+            self.closed_pane_order.retain(|closed| *closed != pane_id);
+        }
     }
 
     pub(crate) fn foreground_subscription_count(&self) -> usize {
@@ -734,6 +780,85 @@ mod tests {
             .subscribe(7, pane_id(1), include)
             .expect("closed subscription must not consume connection or pane quota");
         assert_ne!(second, first);
+    }
+
+    #[test]
+    fn evicted_revisions_drop_panes_without_records_or_subscriptions() {
+        let mut journal = PaneStateJournal::new(1);
+        journal.push(
+            pane_id(1),
+            Some(1),
+            PaneStateChange::TitleChanged {
+                old: "a".to_owned(),
+                new: "b".to_owned(),
+            },
+        );
+        journal.push(
+            pane_id(2),
+            Some(1),
+            PaneStateChange::TitleChanged {
+                old: "c".to_owned(),
+                new: "d".to_owned(),
+            },
+        );
+
+        assert!(!journal.evicted_revisions.contains_key(&pane_id(1)));
+        assert!(journal.evicted_revisions.is_empty());
+    }
+
+    #[test]
+    fn evicted_revisions_keep_subscribed_panes_without_records() {
+        let mut journal = PaneStateJournal::new(1);
+        let subscription = journal
+            .subscribe(
+                7,
+                pane_id(1),
+                PaneStateInclude {
+                    title: true,
+                    options: false,
+                    foreground: false,
+                },
+            )
+            .expect("subscription within limits");
+        journal.push(
+            pane_id(1),
+            Some(1),
+            PaneStateChange::TitleChanged {
+                old: "a".to_owned(),
+                new: "b".to_owned(),
+            },
+        );
+        journal.push(
+            pane_id(2),
+            Some(1),
+            PaneStateChange::TitleChanged {
+                old: "c".to_owned(),
+                new: "d".to_owned(),
+            },
+        );
+
+        assert!(journal.evicted_revisions.contains_key(&pane_id(1)));
+        assert_eq!(
+            journal.read_after(7, subscription, 0, 16, &mut Vec::new()),
+            Ok(PaneStateRead::Lag {
+                missed_from_revision: 0,
+                resume_revision: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn closed_pane_tracking_is_bounded_by_journal_capacity() {
+        let mut journal = PaneStateJournal::new(2);
+
+        assert!(journal.mark_pane_closed(pane_id(1)));
+        assert!(journal.mark_pane_closed(pane_id(2)));
+        assert!(journal.mark_pane_closed(pane_id(3)));
+
+        assert_eq!(journal.closed_panes.len(), 2);
+        assert!(!journal.closed_panes.contains(&pane_id(1)));
+        assert!(journal.closed_panes.contains(&pane_id(2)));
+        assert!(journal.closed_panes.contains(&pane_id(3)));
     }
 
     #[test]

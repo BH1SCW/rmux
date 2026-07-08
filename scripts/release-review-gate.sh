@@ -20,6 +20,10 @@ Options:
   --skip-package-build Reuse --layout without rebuilding it.
   --no-tmux            Skip tmux authority checks inside the package smoke.
   -h, --help           Show this help.
+
+Environment:
+  RMUX_PERF_CURRENT_JSON  Required current-run perf JSON for release comparison.
+  RMUX_PERF_AUTO_CURRENT  Set to 1 to generate current perf JSON locally.
 USAGE
 }
 
@@ -101,6 +105,9 @@ run_step "perf baseline JSON" \
 run_step "perf baseline Lot 9 coverage" python3 scripts/check-perf-baseline.py "$perf_baseline"
 run_step "perf comparator self-test" python3 scripts/perf-diff.py --self-test
 if [ -z "$perf_current" ]; then
+  if [ "${RMUX_PERF_AUTO_CURRENT:-0}" != "1" ]; then
+    die "RMUX_PERF_CURRENT_JSON is required; set RMUX_PERF_AUTO_CURRENT=1 only for local regenerated-current runs"
+  fi
   perf_current_dir="$target_dir/perf-current"
   perf_current_log="$target_dir/perf-current.log"
   mkdir -p "$perf_current_dir"

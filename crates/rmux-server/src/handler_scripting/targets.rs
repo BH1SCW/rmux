@@ -1078,10 +1078,16 @@ mod tests {
                 rmux_proto::TerminalSize { cols: 80, rows: 24 },
             )
             .expect("editor session create succeeds");
+        let editor_window = sessions
+            .session_mut(&session_name("alpha"))
+            .expect("alpha session exists")
+            .create_window(rmux_proto::TerminalSize { cols: 80, rows: 24 })
+            .expect("second alpha window can be created")
+            .0;
         sessions
             .session_mut(&session_name("alpha"))
             .expect("alpha session exists")
-            .rename_window(0, "editor".to_owned())
+            .rename_window(editor_window, "editor".to_owned())
             .expect("alpha window rename succeeds");
 
         let resolved = resolve_queue_target_arguments(
@@ -1097,6 +1103,35 @@ mod tests {
         .expect("switch-client bare collision target resolves");
 
         assert_eq!(resolved, ["-t", "editor"]);
+        assert_ne!(editor_window, 0);
+    }
+
+    #[test]
+    fn queue_rejects_switch_client_bare_numeric_window_without_session_match() {
+        let mut sessions = session_store_with_alpha_beta();
+        let alpha = sessions
+            .session_mut(&session_name("alpha"))
+            .expect("alpha session exists");
+        alpha
+            .create_window(rmux_proto::TerminalSize { cols: 80, rows: 24 })
+            .expect("second alpha window can be created");
+        alpha
+            .create_window(rmux_proto::TerminalSize { cols: 80, rows: 24 })
+            .expect("third alpha window can be created");
+
+        let error = resolve_queue_target_arguments(
+            "switch-client",
+            vec!["-t".to_owned(), "2".to_owned()],
+            &sessions,
+            &TargetFindContext::new(Some(Target::Pane(PaneTarget::with_window(
+                session_name("alpha"),
+                0,
+                0,
+            )))),
+        )
+        .expect_err("switch-client bare numeric window index requires a session match");
+
+        assert!(error.to_string().contains("can't find session: 2"));
     }
 
     #[test]
