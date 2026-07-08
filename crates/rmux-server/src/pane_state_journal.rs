@@ -544,6 +544,14 @@ impl PaneStateJournal {
             .evicted_revisions
             .get(&subscription.pane_id)?
             .max_matching_state_change(subscription.include);
+        // The terminal Closed record is synthesized by read_after even after
+        // eviction, so only evictions strictly before the close require a
+        // snapshot rebase; gating on evicted post-close revisions would
+        // re-trigger Lag forever once the cursor parks at closed_revision - 1.
+        let evicted_revision = match subscription.closed_revision {
+            Some(closed_revision) => evicted_revision.min(closed_revision.saturating_sub(1)),
+            None => evicted_revision,
+        };
         if evicted_revision == 0 || after_revision >= evicted_revision {
             return None;
         }
@@ -1523,5 +1531,230 @@ mod tests {
             })
         );
         assert!(events.is_empty());
+    }
+
+    /// Model-based check of docs/design/pane-state-invariants.md I1/I2/I3/I5:
+    /// random interleavings of watched-pane pushes (including post-close
+    /// races), eviction-driving noise pushes, a close, and bounded consumer
+    /// reads against a tiny journal. The consumer must observe its matching
+    /// events in order with every gap preceded by a Lag rebase, must receive
+    /// exactly one terminal Closed within a bounded number of reads (no stuck
+    /// cursor, no error), and must observe nothing after it.
+    #[test]
+    fn invariants_hold_under_random_push_evict_close_read_interleavings() {
+        for seed in 0..128u64 {
+            run_invariant_scenario(seed);
+        }
+    }
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+
+        fn below(&mut self, bound: u64) -> u64 {
+            self.next() % bound
+        }
+    }
+
+    fn watched_title_change(step: u64) -> PaneStateChange {
+        PaneStateChange::TitleChanged {
+            old: format!("t{step}"),
+            new: format!("t{}", step + 1),
+        }
+    }
+
+    fn event_revision(event: &PaneStateEventDto) -> u64 {
+        match event {
+            PaneStateEventDto::TitleChanged { revision, .. }
+            | PaneStateEventDto::OptionSet { revision, .. }
+            | PaneStateEventDto::OptionUnset { revision, .. }
+            | PaneStateEventDto::ForegroundChanged { revision, .. }
+            | PaneStateEventDto::Closed { revision, .. } => *revision,
+            _ => unreachable!("unknown pane-state event variant from this rmux-proto version"),
+        }
+    }
+
+    struct InvariantConsumer {
+        seed: u64,
+        subscription: PaneStateSubscriptionId,
+        cursor: u64,
+        expected: VecDeque<u64>,
+        closed_delivered: usize,
+    }
+
+    impl InvariantConsumer {
+        fn read(&mut self, journal: &PaneStateJournal, max_events: usize) {
+            let seed = self.seed;
+            let mut events = Vec::new();
+            match journal
+                .read_after(7, self.subscription, self.cursor, max_events, &mut events)
+                .unwrap_or_else(|error| {
+                    panic!("seed {seed}: read_after must never error (I2), got: {error}")
+                }) {
+                PaneStateRead::Ready { next_revision, .. } => {
+                    for event in &events {
+                        let revision = event_revision(event);
+                        assert!(
+                            revision > self.cursor,
+                            "seed {seed}: delivered revision {revision} not past cursor (I1)"
+                        );
+                        self.cursor = revision;
+                        if matches!(event, PaneStateEventDto::Closed { .. }) {
+                            self.closed_delivered += 1;
+                            assert!(
+                                self.expected.is_empty(),
+                                "seed {seed}: Closed delivered before pending events (I5)"
+                            );
+                        } else {
+                            assert_eq!(
+                                self.expected.pop_front(),
+                                Some(revision),
+                                "seed {seed}: out-of-order or silently skipped event (I5)"
+                            );
+                        }
+                        assert!(
+                            self.closed_delivered <= 1,
+                            "seed {seed}: more than one terminal Closed delivered (I3)"
+                        );
+                    }
+                    assert!(
+                        next_revision >= self.cursor,
+                        "seed {seed}: next_revision regressed below cursor (I1)"
+                    );
+                    if events.is_empty() {
+                        self.cursor = self.cursor.max(next_revision);
+                    }
+                }
+                PaneStateRead::Lag {
+                    resume_revision, ..
+                } => {
+                    // Mirror the handler: snapshot rebase to resume - 1.
+                    let rebased = resume_revision.saturating_sub(1);
+                    assert!(
+                        rebased >= self.cursor,
+                        "seed {seed}: Lag rebase moved cursor backwards (I1)"
+                    );
+                    self.cursor = rebased;
+                    while self
+                        .expected
+                        .front()
+                        .is_some_and(|revision| *revision <= rebased)
+                    {
+                        self.expected.pop_front();
+                    }
+                }
+            }
+        }
+    }
+
+    fn run_invariant_scenario(seed: u64) {
+        let mut rng = Lcg(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(1));
+        let mut journal = PaneStateJournal::new(4);
+        let include = PaneStateInclude {
+            title: true,
+            options: true,
+            foreground: true,
+        };
+        let watched = pane_id(1);
+        let subscription = journal
+            .subscribe(7, watched, include)
+            .expect("subscribe watched pane");
+        let mut consumer = InvariantConsumer {
+            seed,
+            subscription,
+            cursor: 0,
+            expected: VecDeque::new(),
+            closed_delivered: 0,
+        };
+        let mut closed_revision: Option<u64> = None;
+        let close = |journal: &mut PaneStateJournal, closed_revision: &mut Option<u64>| {
+            if closed_revision.is_none() && journal.mark_pane_closed(watched) {
+                let revision = journal.push(
+                    watched,
+                    Some(1),
+                    PaneStateChange::Closed {
+                        reason: PaneStateClosedReason::Killed,
+                    },
+                );
+                journal.remember_pane_closed_event(
+                    watched,
+                    PaneStateClosedReason::Killed,
+                    revision,
+                );
+                *closed_revision = Some(revision);
+            }
+        };
+
+        for step in 0..200u64 {
+            match rng.below(14) {
+                0..=4 => {
+                    // Watched-pane state change; post-close pushes model the
+                    // in-flight title/option tasks that race a kill and must
+                    // never be delivered past the terminal Closed (I3) nor
+                    // wedge the cursor once evicted.
+                    let revision = journal.push(watched, Some(1), watched_title_change(step));
+                    if closed_revision.is_none() {
+                        consumer.expected.push_back(revision);
+                    }
+                }
+                5..=9 => {
+                    let noise = pane_id(2 + rng.below(3) as u32);
+                    journal.push(noise, Some(1), watched_title_change(step));
+                }
+                10 => close(&mut journal, &mut closed_revision),
+                _ => {
+                    let max_events = 1 + rng.below(3) as usize;
+                    consumer.read(&journal, max_events);
+                }
+            }
+        }
+
+        close(&mut journal, &mut closed_revision);
+        assert!(closed_revision.is_some(), "seed {seed}: close recorded");
+
+        // Drain: the consumer must reach the terminal Closed in bounded
+        // reads — a stuck cursor (Lag that never progresses) fails here.
+        let mut drain_reads = 0usize;
+        while consumer.closed_delivered == 0 {
+            drain_reads += 1;
+            assert!(
+                drain_reads < 1_000,
+                "seed {seed}: consumer did not reach terminal Closed within 1000 reads \
+                 (stuck cursor; I2/progress)"
+            );
+            consumer.read(&journal, 2);
+        }
+        assert_eq!(
+            consumer.closed_delivered, 1,
+            "seed {seed}: exactly one Closed (I3)"
+        );
+
+        // Post-terminal reads must deliver nothing (I3).
+        for _ in 0..2 {
+            let before_closed = consumer.closed_delivered;
+            let before_expected = consumer.expected.len();
+            let cursor_before = consumer.cursor;
+            consumer.read(&journal, 4);
+            assert_eq!(
+                consumer.closed_delivered, before_closed,
+                "seed {seed}: event after Closed (I3)"
+            );
+            assert_eq!(
+                consumer.expected.len(),
+                before_expected,
+                "seed {seed}: matching event delivered after Closed (I3)"
+            );
+            assert!(
+                consumer.cursor >= cursor_before,
+                "seed {seed}: cursor regressed after terminal Closed (I1)"
+            );
+        }
     }
 }

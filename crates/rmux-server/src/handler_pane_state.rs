@@ -437,6 +437,20 @@ impl RequestHandler {
         if info.closed {
             let revision = closed_lag_revision
                 .unwrap_or_else(|| self.lock_pane_state_journal().current_revision());
+            // Kept-dead panes (remain-on-exit) are still present in state:
+            // report their real title/options instead of a fabricated blank.
+            let state = self.state.lock().await;
+            if let Some(target) = pane_target_for_pane_id(&state, info.pane_id) {
+                let (mut snapshot, _foreground_seed) = pane_state_snapshot_locked(
+                    &state,
+                    &target,
+                    info.pane_id,
+                    info.include,
+                    revision,
+                );
+                snapshot.foreground = None;
+                return Ok(snapshot);
+            }
             return Ok(PaneStateSnapshot {
                 revision,
                 title: info.include.title.then(String::new),

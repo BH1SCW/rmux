@@ -29,6 +29,13 @@ def backticked_path_references(block: str) -> list[str]:
         path_text = reference.split("::", 1)[0].strip()
         candidate = path_text.split(None, 1)[0] if path_text else ""
         if "..." in candidate:
+            # Ellipses are fine in quoted transcript prose, but an ellipsized
+            # citation inside the auditable evidence namespace cannot be
+            # existence-checked and must not silently bypass the gate.
+            if candidate.startswith(TRACKED_REFERENCE_PREFIXES):
+                raise ValueError(
+                    f"ellipsized ledger evidence citation is not auditable: {candidate}"
+                )
             continue
         if looks_like_path_reference(candidate):
             paths.append(candidate)
@@ -105,7 +112,11 @@ def main() -> int:
                 f"{LEDGER}: {entry_id} cites gitignored {GITIGNORED_AUDIT_REFERENCE}; "
                 "ledger evidence must be tracked"
             )
-        for path_text in backticked_path_references(block):
+        try:
+            references = backticked_path_references(block)
+        except ValueError as error:
+            return fail(f"{LEDGER}: {entry_id} cites invalid ledger evidence path: {error}")
+        for path_text in references:
             try:
                 path = tracked_reference_path(path_text)
             except ValueError as error:

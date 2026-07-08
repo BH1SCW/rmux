@@ -96,7 +96,7 @@ if ($PortableSmokeOnly -and -not $env:RMUX_FORCE_WINDOWS_CTRL_MATRIX_GUI) {
             "owner=release-engineering"
             "cadence=release-candidate-and-manual-windows-review"
         )
-        if ($AllowPortableSmokeSkip -or $env:RMUX_ALLOW_WINDOWS_CTRL_MATRIX_SKIP) {
+        if ($AllowPortableSmokeSkip -or $env:RMUX_ALLOW_WINDOWS_CTRL_MATRIX_SKIP -eq '1') {
             Write-Host $skipMessage
             Write-Host "Set RMUX_FORCE_WINDOWS_CTRL_MATRIX_GUI=1 to force the GUI focus smoke from this session."
             exit 0

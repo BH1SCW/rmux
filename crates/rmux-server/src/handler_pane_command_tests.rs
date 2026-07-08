@@ -181,7 +181,7 @@ async fn wait_for_pipe_child_count_to_return_to(baseline: usize) {
 }
 
 #[tokio::test]
-async fn list_panes_activity_sort_lists_oldest_activity_first_like_tmux() {
+async fn list_panes_activity_sort_is_inert_like_tmux() {
     let handler = RequestHandler::new();
     let session = session_name("list-panes-activity-sort");
     create_session(&handler, &session).await;
@@ -244,7 +244,7 @@ async fn list_panes_activity_sort_lists_oldest_activity_first_like_tmux() {
     let stdout = list_stdout(
         handler
             .handle(Request::ListPanes(Box::new(ListPanesRequest {
-                target: session,
+                target: session.clone(),
                 target_window_index: Some(0),
                 format: Some("#{pane_index}".to_owned()),
                 filter: None,
@@ -254,6 +254,19 @@ async fn list_panes_activity_sort_lists_oldest_activity_first_like_tmux() {
             .await,
     );
     assert_eq!(stdout, "0\n1\n");
+    let reversed_stdout = list_stdout(
+        handler
+            .handle(Request::ListPanes(Box::new(ListPanesRequest {
+                target: session,
+                target_window_index: Some(0),
+                format: Some("#{pane_index}".to_owned()),
+                filter: None,
+                sort_order: Some("activity".to_owned()),
+                reversed: true,
+            })))
+            .await,
+    );
+    assert_eq!(reversed_stdout, "0\n1\n");
 }
 
 async fn wait_for_dead_pane(

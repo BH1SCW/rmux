@@ -232,9 +232,16 @@ function InvokeCtrlMatrixSmoke([string]$Binary) {
         & (Join-Path $PSScriptRoot "windows_ctrl_matrix.ps1") `
             -Rmux ([System.IO.Path]::GetFullPath($Binary)) `
             -OutDir $outDir `
-            -PortableSmokeOnly
+            -PortableSmokeOnly `
+            -AllowPortableSmokeSkip
         if ($LASTEXITCODE -ne 0) {
             Fail "Windows Ctrl matrix package smoke failed with exit code $LASTEXITCODE"
+        }
+        if (Test-Path (Join-Path $outDir "portable-smoke.skip.txt")) {
+            Write-Warning "windows ctrl-matrix portable smoke skipped (non-interactive session); run it manually on an interactive Windows session before tagging (RELEASING.md)"
+            if ($env:GITHUB_ACTIONS) {
+                Write-Host "::warning::windows ctrl-matrix portable smoke skipped (non-interactive session); run it manually on an interactive Windows session before tagging (RELEASING.md)"
+            }
         }
     } finally {
         Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction SilentlyContinue
