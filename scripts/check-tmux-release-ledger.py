@@ -11,6 +11,24 @@ from pathlib import Path
 LEDGER = Path("docs/compat/tmux-3.7-divergences.md")
 COMMAND_INVENTORY = Path("src/cli/command_inventory.rs")
 OPTIONS_REGISTRY = Path("crates/rmux-core/src/options/registry.rs")
+GITIGNORED_AUDIT_REFERENCE = ".rmux-audit/"
+TRACKED_REFERENCE_PREFIXES = (
+    "benches/",
+    "crates/",
+    "docs/",
+    "scripts/",
+    "src/",
+    "tests/",
+)
+
+
+def tracked_reference_paths(block: str) -> list[Path]:
+    paths: list[Path] = []
+    for reference in re.findall(r"`([^`]+)`", block):
+        path_text = reference.split("::", 1)[0]
+        if path_text.startswith(TRACKED_REFERENCE_PREFIXES) and Path(path_text).suffix:
+            paths.append(Path(path_text))
+    return paths
 
 
 def fail(message: str) -> int:
@@ -51,6 +69,14 @@ def main() -> int:
     for entry_id, block in entries.items():
         if "Test/fixture:" not in block:
             return fail(f"{LEDGER}: {entry_id} has no Test/fixture line")
+        if GITIGNORED_AUDIT_REFERENCE in block:
+            return fail(
+                f"{LEDGER}: {entry_id} cites gitignored {GITIGNORED_AUDIT_REFERENCE}; "
+                "ledger evidence must be tracked"
+            )
+        for path in tracked_reference_paths(block):
+            if not path.exists():
+                return fail(f"{LEDGER}: {entry_id} cites missing tracked fixture {path}")
         if "Inventory impact:" not in block:
             return fail(f"{LEDGER}: {entry_id} has no Inventory impact line")
 

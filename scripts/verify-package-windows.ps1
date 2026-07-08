@@ -110,12 +110,19 @@ function NewPortableAliasSmoke([string]$Binary, [string]$Root) {
     try {
         New-Item -ItemType SymbolicLink -Path $alias -Target $Binary -ErrorAction Stop | Out-Null
     } catch {
-        Fail "portable alias smoke requires a symlink alias and could not create one: $_"
+        return [pscustomobject]@{
+            Available = $false
+            Binary = $null
+            Directory = $null
+            Reason = "symlink-unavailable: $($_.Exception.Message)"
+        }
     }
 
     [pscustomobject]@{
+        Available = $true
         Binary = $alias
         Directory = Split-Path -Parent $alias
+        Reason = ""
     }
 }
 
@@ -372,6 +379,9 @@ try {
     $portableAlias = $null
     if ($RunBinary -or $RunDaemonSmoke) {
         $portableAlias = NewPortableAliasSmoke $binary $tmpRoot
+        if (-not $portableAlias.Available) {
+            Write-Output "portable_alias_smoke=skipped reason=$($portableAlias.Reason)"
+        }
     }
 
     if ($RunBinary) {
@@ -380,12 +390,14 @@ try {
         AssertSuccess $helperBinary @("-V") | Out-Null
         AssertDaemonBinary $daemonBinary
         AssertSuccess $binary @("diagnose", "--json") | Out-Null
-        AssertSuccess $portableAlias.Binary @("-V") | Out-Null
-        AssertHelperFallback $portableAlias.Binary
-        AssertSuccess $portableAlias.Binary @("diagnose", "--json") | Out-Null
-        InvokeWithPathPrefix $portableAlias.Directory {
-            AssertHelperFallback "rmux"
-            AssertSuccess "rmux" @("diagnose", "--json") | Out-Null
+        if ($portableAlias.Available) {
+            AssertSuccess $portableAlias.Binary @("-V") | Out-Null
+            AssertHelperFallback $portableAlias.Binary
+            AssertSuccess $portableAlias.Binary @("diagnose", "--json") | Out-Null
+            InvokeWithPathPrefix $portableAlias.Directory {
+                AssertHelperFallback "rmux"
+                AssertSuccess "rmux" @("diagnose", "--json") | Out-Null
+            }
         }
         InvokeWithPackageOnlyPath $packageRoot {
             AssertSuccess "rmux" @("-V") | Out-Null
@@ -448,18 +460,20 @@ try {
             & $binary "-L" $fallbackLabel "kill-server" | Out-Null
         }
 
-        $portableAliasLabel = "package-alias-smoke-$PID-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
-        try {
-            InvokeWithPathPrefix $portableAlias.Directory {
-                AssertSuccessNoCapture "rmux" @("-L", $portableAliasLabel, "new-session", "-d", "-s", "package_alias_smoke", "cmd.exe", "/d", "/q", "/k")
-                $sessions = AssertSuccess "rmux" @("-L", $portableAliasLabel, "list-sessions", "-F", "#{session_name}")
-                if (($sessions -join "`n") -notmatch 'package_alias_smoke') {
-                    Fail "portable alias daemon smoke did not list package_alias_smoke session"
+        if ($portableAlias.Available) {
+            $portableAliasLabel = "package-alias-smoke-$PID-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+            try {
+                InvokeWithPathPrefix $portableAlias.Directory {
+                    AssertSuccessNoCapture "rmux" @("-L", $portableAliasLabel, "new-session", "-d", "-s", "package_alias_smoke", "cmd.exe", "/d", "/q", "/k")
+                    $sessions = AssertSuccess "rmux" @("-L", $portableAliasLabel, "list-sessions", "-F", "#{session_name}")
+                    if (($sessions -join "`n") -notmatch 'package_alias_smoke') {
+                        Fail "portable alias daemon smoke did not list package_alias_smoke session"
+                    }
                 }
-            }
-        } finally {
-            InvokeWithPathPrefix $portableAlias.Directory {
-                & "rmux" "-L" $portableAliasLabel "kill-server" | Out-Null
+            } finally {
+                InvokeWithPathPrefix $portableAlias.Directory {
+                    & "rmux" "-L" $portableAliasLabel "kill-server" | Out-Null
+                }
             }
         }
     }

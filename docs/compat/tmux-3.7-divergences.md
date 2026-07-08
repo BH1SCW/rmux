@@ -181,7 +181,7 @@ RMUX keeps comparison results as integer boolean text even when the expression
 uses the `f` flag. tmux 3.7b formats the same truthy comparison result as a
 float string.
 
-Test/fixture: `.rmux-audit/round4-evidence.md` records the empirical tmux 3.7b
+Test/fixture: `tests/fixtures/tmux_3_7_round4_evidence.md` records the empirical tmux 3.7b
 commands. On July 7, 2026,
 `tmux -L r4 -f /dev/null display-message -p '#{e|==|f:5,5}'`,
 `'#{e|!=|f:5,6}'`, `'#{e|<|f:5,6}'`, `'#{e|<=|f:5,5}'`,
@@ -199,7 +199,7 @@ RMUX trims and evaluates spaced arithmetic operands such as ` 5 , 3 `. tmux
 because it accepts user-authored configuration that contains incidental spaces
 without silently failing the whole format.
 
-Test/fixture: `.rmux-audit/round4-evidence.md` records
+Test/fixture: `tests/fixtures/tmux_3_7_round4_evidence.md` records
 `tmux -L r4 -f /dev/null display-message -p '#{e|+|: 5 , 3 }'` exiting 0 with
 empty stdout, while RMUX exits 0 with stdout `8`.
 
@@ -213,7 +213,7 @@ tmux 3.7b accepts the newer `split-window -k`, `-m`, `-s`, `-S`, and `-R`
 surfaces. RMUX 0.9.0 does not implement their runtime semantics yet, so it
 rejects them instead of accepting flags that would behave incorrectly.
 
-Test/fixture: `.rmux-audit/round4-evidence.md` records tmux 3.7b accepting
+Test/fixture: `tests/fixtures/tmux_3_7_round4_evidence.md` records tmux 3.7b accepting
 `split-window -k` with rc 0 and parsing `split-window -m`, `-s`, `-S`, and
 `-R` far enough to report `expects an argument`; RMUX reports
 `command split-window: unknown flag -k` and the analogous unknown-flag errors
@@ -229,7 +229,7 @@ For `list-panes -O size` and the equivalent window listing sort, tmux 3.7b
 orders by area. RMUX currently orders by the structured `(cols, rows)` tuple.
 The tuple sort is deterministic and stable, but not tmux-compatible.
 
-Test/fixture: `.rmux-audit/round4-evidence.md` records a 3-pane session where
+Test/fixture: `tests/fixtures/tmux_3_7_round4_evidence.md` records a 3-pane session where
 tmux 3.7b `list-panes -O size -F '#{pane_index}:#{pane_width}x#{pane_height}'`
 prints `1:59x5,2:20x24,0:59x18`, while RMUX prints
 `2:20x24,1:59x5,0:59x18`.
@@ -244,7 +244,7 @@ requires a current client for the measured detached invocations. RMUX rejects
 the same flags with explicit unsupported-feature errors because subscription
 semantics are not implemented.
 
-Test/fixture: `.rmux-audit/round4-evidence.md` records tmux 3.7b
+Test/fixture: `tests/fixtures/tmux_3_7_round4_evidence.md` records tmux 3.7b
 `refresh-client -A %0:foo`, `refresh-client -B name:what:format`, and
 `refresh-client -r pane:fmt` exiting 1 with `no current client`; RMUX exits 1
 with `refresh-client -A is not supported`, `refresh-client -B is not supported`,
@@ -261,7 +261,7 @@ supplied. RMUX respawns with the session default shell. This preserves RMUX's
 current pane creation model, which does not retain enough command provenance to
 reconstruct every original argv safely.
 
-Test/fixture: `.rmux-audit/round4-evidence.md` records a `remain-on-exit`
+Test/fixture: `tests/fixtures/tmux_3_7_round4_evidence.md` records a `remain-on-exit`
 session with a dead `true` pane. tmux 3.7b `respawn-pane -t w:1.0` exits 0 and
 `display-message -p -t w:1.0 '#{pane_current_command}'` prints `true`; RMUX
 exits 0 and prints `bash`.
@@ -277,7 +277,7 @@ measured control-mode attach. RMUX emits the pane's current backlog as initial
 `%output`, which is useful for RMUX control clients that expect an immediate
 snapshot.
 
-Test/fixture: `.rmux-audit/round4-evidence.md` records
+Test/fixture: `tests/fixtures/tmux_3_7_round4_evidence.md` records
 `tmux -C -L r4 -f /dev/null attach -t w` after sending `printf old` producing
 `%begin`, `%end`, `%session-changed $0 w`, `%exit` and no `%output`. The same
 RMUX control attach emits `%output %0 ... printf old ... old ...` before
@@ -293,7 +293,7 @@ RMUX treats server shutdown as a hard boundary and does not guarantee that
 asynchronous `run-shell` hook jobs complete after `kill-server` or the last
 session closes.
 
-Test/fixture: `.rmux-audit/round4-evidence.md` references the round-3
+Test/fixture: `tests/fixtures/tmux_3_7_round4_evidence.md` references the round-3
 shutdown-marker probe: tmux delivered 5/5 markers, while RMUX delivered 3/8 in
 the same bounded probe. Round4 intentionally did not change shutdown draining.
 
@@ -306,7 +306,7 @@ tmux 3.7b renders some startup config messages before the first client reaches
 the normal pane view. RMUX applies the same final session state but does not
 surface that early config status message.
 
-Test/fixture: `.rmux-audit/round4-evidence.md` records a config containing
+Test/fixture: `tests/fixtures/tmux_3_7_round4_evidence.md` records a config containing
 `display-message hello`. Under pty startup, tmux 3.7b showed
 `/tmp/r4-startup-...conf:1: hello`; RMUX attached to the created session without
 that config status message.
@@ -321,7 +321,7 @@ tmux 3.7b reports `no mouse target` when `select-window -t=` or
 `kill-window -t=` is run outside a mouse event. RMUX currently reports the
 empty target through its session resolver as `invalid session: `.
 
-Test/fixture: `.rmux-audit/round4-evidence.md` records tmux 3.7b
+Test/fixture: `tests/fixtures/tmux_3_7_round4_evidence.md` records tmux 3.7b
 `select-window -t=` and `kill-window -t=` exiting 1 with `no mouse target`;
 RMUX exits 1 with `invalid session: ` for both commands.
 
@@ -336,7 +336,7 @@ RMUX's CLI falls back from `kill-window` to `kill-session` for the last window
 so the server and SDK can keep the documented direct `window.kill()` error for
 the only-window case. That fallback reverses the last-window hook order.
 
-Test/fixture: `.rmux-audit/round4-evidence.md` records the round-3 deterministic
+Test/fixture: `tests/fixtures/tmux_3_7_round4_evidence.md` records the round-3 deterministic
 hook probe: `kill-window` on the last window produced tmux order
 `window-unlinked` then `session-closed`, while RMUX produced `session-closed`
 then `window-unlinked`. Round4 code deliberately left
@@ -352,7 +352,7 @@ tmux 3.7b writes terminal-exit banners for queued attached clients, including
 transition and returns the matching exit status, but emits no banner bytes on
 the queued attach path.
 
-Test/fixture: `.rmux-audit/round4-evidence.md` records pty probes:
+Test/fixture: `tests/fixtures/tmux_3_7_round4_evidence.md` records pty probes:
 `attach -t w \; detach-client` exits 0 in both tools, tmux transcript length
 539 with `[detached (from session w)]`, RMUX transcript length 0; `attach -t w
 \; kill-server` exits 1 and leaves no server in both tools, tmux contains

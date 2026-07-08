@@ -708,7 +708,7 @@ impl RequestHandler {
         let client_environment = client_environment_snapshot(requester_pid);
         let spawn_environment = client_spawn_environment(client_environment.as_ref());
         let attached_count = self.attached_count(&session_name).await;
-        let response = {
+        let (response, retained_pane_id, removed_pane_ids) = {
             let mut state = self.state.lock().await;
             request.start_directory = match render_start_directory_template(
                 &state,
@@ -734,12 +734,23 @@ impl RequestHandler {
                     },
                 },
             ) {
-                Ok(response) => Response::RespawnWindow(response),
-                Err(error) => Response::Error(ErrorResponse { error }),
+                Ok(result) => {
+                    self.reopen_pane_state(result.retained_pane_id);
+                    (
+                        Response::RespawnWindow(result.response),
+                        Some(result.retained_pane_id),
+                        result.removed_pane_ids,
+                    )
+                }
+                Err(error) => (Response::Error(ErrorResponse { error }), None, Vec::new()),
             }
         };
 
-        if matches!(response, Response::RespawnWindow(_)) {
+        if matches!(&response, Response::RespawnWindow(_)) {
+            if retained_pane_id.is_some() {
+                self.forget_pane_snapshot_coalescers(&removed_pane_ids);
+                self.record_panes_closed_as_killed(&removed_pane_ids);
+            }
             self.refresh_attached_session(&session_name).await;
         }
 

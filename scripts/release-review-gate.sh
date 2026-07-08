@@ -112,7 +112,7 @@ if [ -z "$perf_current" ]; then
   perf_current_log="$target_dir/perf-current.log"
   mkdir -p "$perf_current_dir"
   run_step "perf current benchmark" \
-    bash -c 'scripts/perf-bench.sh --output-dir "$1" | tee "$2"' _ \
+    bash -c 'set -o pipefail; scripts/perf-bench.sh --output-dir "$1" | tee "$2"' _ \
       "$perf_current_dir" "$perf_current_log"
   perf_current="$(awk -F= '/^json=/{print $2}' "$perf_current_log" | tail -n1)"
   [ -n "$perf_current" ] || die "current perf benchmark did not report a JSON path"

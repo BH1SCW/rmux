@@ -284,12 +284,19 @@ impl RequestHandler {
         change: PaneStateChange,
     ) {
         let closes_pane = matches!(change, PaneStateChange::Closed { .. });
+        let close_reason = match &change {
+            PaneStateChange::Closed { reason } => Some(*reason),
+            _ => None,
+        };
         {
             let mut journal = self.lock_pane_state_journal();
             if closes_pane && !journal.mark_pane_closed(pane_id) {
                 return;
             }
-            journal.push(pane_id, generation, change);
+            let revision = journal.push(pane_id, generation, change);
+            if let Some(reason) = close_reason {
+                journal.remember_pane_closed_event(pane_id, reason, revision);
+            }
         }
         if closes_pane {
             self.remove_foreground_state_cache(pane_id);

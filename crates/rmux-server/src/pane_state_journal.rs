@@ -69,6 +69,8 @@ struct PaneStateSubscription {
     pane_id: PaneId,
     include: PaneStateInclude,
     closed: bool,
+    closed_revision: Option<u64>,
+    closed_reason: Option<PaneStateClosedReason>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -258,6 +260,8 @@ impl PaneStateJournal {
                 pane_id,
                 include,
                 closed: false,
+                closed_revision: None,
+                closed_reason: None,
             },
         );
         Ok(id)
@@ -305,6 +309,28 @@ impl PaneStateJournal {
         removed
     }
 
+    fn prune_closed_subscriptions(&mut self) {
+        let closed_count = self
+            .subscriptions
+            .values()
+            .filter(|subscription| subscription.closed)
+            .count();
+        if closed_count <= self.capacity {
+            return;
+        }
+
+        let mut closed_ids = self
+            .subscriptions
+            .iter()
+            .filter_map(|(id, subscription)| subscription.closed.then_some(*id))
+            .collect::<Vec<_>>();
+        closed_ids.sort_unstable();
+        for id in closed_ids.into_iter().take(closed_count - self.capacity) {
+            self.subscriptions.remove(&id);
+        }
+        self.prune_evicted_revisions();
+    }
+
     pub(crate) fn mark_pane_closed(&mut self, pane_id: PaneId) -> bool {
         let newly_closed = self.closed_panes.insert(pane_id);
         if newly_closed {
@@ -316,7 +342,22 @@ impl PaneStateJournal {
                 subscription.closed = true;
             }
         }
+        self.prune_closed_subscriptions();
         newly_closed
+    }
+
+    pub(crate) fn remember_pane_closed_event(
+        &mut self,
+        pane_id: PaneId,
+        reason: PaneStateClosedReason,
+        revision: u64,
+    ) {
+        for subscription in self.subscriptions.values_mut() {
+            if subscription.pane_id == pane_id && subscription.closed {
+                subscription.closed_revision = Some(revision);
+                subscription.closed_reason = Some(reason);
+            }
+        }
     }
 
     pub(crate) fn reopen_pane(&mut self, pane_id: PaneId) {
@@ -383,9 +424,6 @@ impl PaneStateJournal {
             return Err("subscription is not owned by this connection");
         }
         let limit = max_events.max(1);
-        if let Some(read) = self.relevant_lag(subscription, after_revision) {
-            return Ok(read);
-        }
         if subscription.closed {
             for record in self.records.iter().filter(|record| {
                 record.revision > after_revision
@@ -410,6 +448,26 @@ impl PaneStateJournal {
                     event_count: output.len(),
                 });
             }
+            if output.is_empty() {
+                if let (Some(revision), Some(reason)) =
+                    (subscription.closed_revision, subscription.closed_reason)
+                {
+                    if after_revision < revision {
+                        output.push(PaneStateEventDto::Closed {
+                            revision,
+                            pane_id: subscription.pane_id,
+                            reason,
+                        });
+                        return Ok(PaneStateRead::Ready {
+                            next_revision: revision,
+                            limited: false,
+                            event_count: output.len(),
+                        });
+                    }
+                }
+            }
+        } else if let Some(read) = self.relevant_lag(subscription, after_revision) {
+            return Ok(read);
         }
         if let Some(oldest) = self.records.front().map(|record| record.revision) {
             if after_revision.saturating_add(1) < oldest && self.next_revision > after_revision {
@@ -783,6 +841,41 @@ mod tests {
     }
 
     #[test]
+    fn closed_subscriptions_are_bounded_by_journal_capacity() {
+        let mut journal = PaneStateJournal::with_limits(
+            2,
+            SubscriptionLimits::new(8, 8, 16, std::time::Duration::from_secs(60)),
+        );
+        let include = PaneStateInclude {
+            title: false,
+            options: false,
+            foreground: true,
+        };
+
+        for pane in 1..=4 {
+            let pane_id = pane_id(pane);
+            journal
+                .subscribe(7, pane_id, include)
+                .expect("subscription within limits");
+            let revision = journal.push(
+                pane_id,
+                Some(9),
+                PaneStateChange::Closed {
+                    reason: PaneStateClosedReason::Killed,
+                },
+            );
+            assert!(journal.mark_pane_closed(pane_id));
+            journal.remember_pane_closed_event(pane_id, PaneStateClosedReason::Killed, revision);
+        }
+
+        assert_eq!(journal.subscriptions.len(), 2);
+        assert!(journal
+            .subscriptions
+            .values()
+            .all(|subscription| subscription.closed));
+    }
+
+    #[test]
     fn evicted_revisions_drop_panes_without_records_or_subscriptions() {
         let mut journal = PaneStateJournal::new(1);
         journal.push(
@@ -914,8 +1007,8 @@ mod tests {
     }
 
     #[test]
-    fn closed_subscription_reports_lag_when_matching_events_were_evicted() {
-        let mut journal = PaneStateJournal::new(3);
+    fn closed_subscription_reads_retained_closed_before_pane_scoped_lag() {
+        let mut journal = PaneStateJournal::new(1);
         let subscription = journal
             .subscribe(
                 7,
@@ -938,7 +1031,7 @@ mod tests {
                 },
             );
         }
-        journal.push(
+        let closed_revision = journal.push(
             pane_id(1),
             Some(1),
             PaneStateChange::Closed {
@@ -946,18 +1039,86 @@ mod tests {
             },
         );
         journal.mark_pane_closed(pane_id(1));
+        journal.remember_pane_closed_event(
+            pane_id(1),
+            PaneStateClosedReason::Killed,
+            closed_revision,
+        );
 
         let mut events = Vec::new();
         assert_eq!(
             journal.read_after(7, subscription, 0, 16, &mut events),
-            Ok(PaneStateRead::Lag {
-                missed_from_revision: 0,
-                resume_revision: 4,
+            Ok(PaneStateRead::Ready {
+                next_revision: 6,
+                limited: false,
+                event_count: 1,
             })
         );
-        assert!(
-            events.is_empty(),
-            "lagged read must not silently emit retained suffix: {events:?}"
+        assert!(matches!(
+            events.as_slice(),
+            [PaneStateEventDto::Closed {
+                revision: 6,
+                reason: PaneStateClosedReason::Killed,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn closed_subscription_synthesizes_closed_after_record_eviction() {
+        let mut journal = PaneStateJournal::new(2);
+        let subscription = journal
+            .subscribe(
+                7,
+                pane_id(1),
+                PaneStateInclude {
+                    title: true,
+                    options: false,
+                    foreground: false,
+                },
+            )
+            .expect("subscription within limits");
+
+        let closed_revision = journal.push(
+            pane_id(1),
+            Some(1),
+            PaneStateChange::Closed {
+                reason: PaneStateClosedReason::Killed,
+            },
         );
+        assert!(journal.mark_pane_closed(pane_id(1)));
+        journal.remember_pane_closed_event(
+            pane_id(1),
+            PaneStateClosedReason::Killed,
+            closed_revision,
+        );
+        for index in 0..3 {
+            journal.push(
+                pane_id(2),
+                Some(1),
+                PaneStateChange::TitleChanged {
+                    old: index.to_string(),
+                    new: (index + 1).to_string(),
+                },
+            );
+        }
+
+        let mut events = Vec::new();
+        assert_eq!(
+            journal.read_after(7, subscription, 0, 16, &mut events),
+            Ok(PaneStateRead::Ready {
+                next_revision: closed_revision,
+                limited: false,
+                event_count: 1,
+            })
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [PaneStateEventDto::Closed {
+                revision,
+                reason: PaneStateClosedReason::Killed,
+                ..
+            }] if *revision == closed_revision
+        ));
     }
 }

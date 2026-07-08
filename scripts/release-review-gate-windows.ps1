@@ -47,15 +47,11 @@ function Run([string]$Program, [string[]]$Arguments) {
 }
 
 function Assert-CargoFilter([int]$MinTests, [string[]]$CargoArguments) {
-    Run "powershell" (@(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        $assertCargoFilter,
-        [string]$MinTests,
-        "--"
-    ) + $CargoArguments)
+    $arguments = @([string]$MinTests, "--") + $CargoArguments
+    & $assertCargoFilter @arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo filter check failed for cargo $($CargoArguments -join ' ')"
+    }
 }
 
 function Run-PythonScript([string]$Script, [string[]]$Arguments = @()) {

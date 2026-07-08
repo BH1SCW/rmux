@@ -354,13 +354,15 @@ impl RequestHandler {
                 Some(self.pane_exit_callback()),
                 |_, _| {},
             ) {
-                Ok(response) => (Response::RespawnPane(response), Some(pane_id)),
+                Ok(response) => {
+                    self.reopen_pane_state(pane_id);
+                    (Response::RespawnPane(response), Some(pane_id))
+                }
                 Err(error) => (Response::Error(ErrorResponse { error }), None),
             }
         };
 
-        if let Some(pane_id) = respawned_pane_id {
-            self.reopen_pane_state(pane_id);
+        if respawned_pane_id.is_some() {
             self.refresh_attached_session(&session_name).await;
         }
 

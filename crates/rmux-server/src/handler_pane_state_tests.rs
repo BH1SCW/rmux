@@ -10,9 +10,10 @@ use rmux_proto::{
     ErrorResponse, KillSessionRequest, KillWindowRequest, LinkWindowRequest, MoveWindowRequest,
     MoveWindowTarget, NewSessionRequest, NewWindowRequest, OptionScopeSelector, PaneKillRequest,
     PaneOptionSetRequest, PaneStateClosedReason, PaneStateCursorRequest, PaneStateEventDto,
-    PaneTarget, PaneTargetRef, Request, Response, RmuxError, SelectPaneRequest, SessionName,
-    SetOptionByNameRequest, SetOptionMode, SourceFileRequest, SubscribePaneStateRequest,
-    TerminalSize, UnlinkWindowRequest, WindowTarget,
+    PaneTarget, PaneTargetRef, Request, RespawnPaneRequest, RespawnWindowRequest, Response,
+    RmuxError, SelectPaneRequest, SessionName, SetOptionByNameRequest, SetOptionMode,
+    SourceFileRequest, SplitDirection, SplitWindowRequest, SplitWindowTarget,
+    SubscribePaneStateRequest, TerminalSize, UnlinkWindowRequest, WindowTarget,
 };
 
 fn session_name(value: &str) -> SessionName {
@@ -360,6 +361,120 @@ async fn duplicate_closed_for_same_pane_is_suppressed_until_reopened() {
     )
     .await
     {
+        Response::PaneStateCursor(response) => {
+            assert_eq!(response.events.len(), 1);
+            assert!(matches!(
+                response.events.as_slice(),
+                [PaneStateEventDto::Closed {
+                    pane_id: event_pane_id,
+                    reason: PaneStateClosedReason::Killed,
+                    ..
+                }] if *event_pane_id == pane_id
+            ));
+        }
+        response => panic!("pane-state cursor failed: {response:?}"),
+    }
+}
+
+#[tokio::test]
+async fn respawn_pane_reopens_pane_state_before_future_close() {
+    let handler = RequestHandler::new();
+    let (_session, target, pane_id) =
+        create_session_with_pane(&handler, "pane-state-respawn-pane-reopen").await;
+
+    handler.record_pane_state_change(
+        pane_id,
+        Some(1),
+        PaneStateChange::Closed {
+            reason: PaneStateClosedReason::DiedKept,
+        },
+    );
+
+    let response = handler
+        .handle(Request::RespawnPane(Box::new(RespawnPaneRequest {
+            target: target.clone(),
+            kill: true,
+            start_directory: None,
+            environment: None,
+            command: None,
+            process_command: None,
+        })))
+        .await;
+    assert!(matches!(response, Response::RespawnPane(_)), "{response:?}");
+
+    let after_respawn_revision = handler
+        .pane_state_journal
+        .lock()
+        .expect("pane-state journal lock should not be poisoned")
+        .current_revision();
+    let subscription_id = subscribe(&handler, 104, target, false, false).await;
+    handler.record_pane_state_change(
+        pane_id,
+        Some(2),
+        PaneStateChange::Closed {
+            reason: PaneStateClosedReason::Killed,
+        },
+    );
+
+    match read_cursor(&handler, 104, subscription_id, after_respawn_revision).await {
+        Response::PaneStateCursor(response) => {
+            assert_eq!(response.events.len(), 1);
+            assert!(matches!(
+                response.events.as_slice(),
+                [PaneStateEventDto::Closed {
+                    pane_id: event_pane_id,
+                    reason: PaneStateClosedReason::Killed,
+                    ..
+                }] if *event_pane_id == pane_id
+            ));
+        }
+        response => panic!("pane-state cursor failed: {response:?}"),
+    }
+}
+
+#[tokio::test]
+async fn respawn_window_reopens_retained_pane_state_before_future_close() {
+    let handler = RequestHandler::new();
+    let (session, target, pane_id) =
+        create_session_with_pane(&handler, "pane-state-respawn-window-reopen").await;
+
+    handler.record_pane_state_change(
+        pane_id,
+        Some(1),
+        PaneStateChange::Closed {
+            reason: PaneStateClosedReason::DiedKept,
+        },
+    );
+
+    let response = handler
+        .handle(Request::RespawnWindow(Box::new(RespawnWindowRequest {
+            target: WindowTarget::with_window(session, 0),
+            kill: true,
+            environment: None,
+            command: None,
+            start_directory: None,
+        })))
+        .await;
+    assert!(
+        matches!(response, Response::RespawnWindow(_)),
+        "{response:?}"
+    );
+
+    let after_respawn_revision = handler
+        .pane_state_journal
+        .lock()
+        .expect("pane-state journal lock should not be poisoned")
+        .current_revision();
+    let subscription_id = subscribe(&handler, 105, target, false, false).await;
+    handler.record_pane_state_change(
+        pane_id,
+        Some(2),
+        PaneStateChange::Closed {
+            reason: PaneStateClosedReason::Killed,
+        },
+    );
+
+    match read_cursor(&handler, 105, subscription_id, after_respawn_revision).await {
         Response::PaneStateCursor(response) => {
             assert_eq!(response.events.len(), 1);
             assert!(matches!(
@@ -758,6 +873,53 @@ async fn kill_window_emits_closed_for_pane_state_subscribers() {
     assert!(matches!(response, Response::KillWindow(_)), "{response:?}");
 
     assert_closed_event(&handler, 96, subscription_id, pane_id).await;
+}
+
+#[tokio::test]
+async fn respawn_window_kill_emits_closed_for_destroyed_pane_state_subscribers() {
+    let handler = RequestHandler::new();
+    let (session, _initial_target, _initial_pane_id) =
+        create_session_with_pane(&handler, "pane-state-respawn-window-destroyed").await;
+
+    let split = handler
+        .handle(Request::SplitWindow(SplitWindowRequest {
+            target: SplitWindowTarget::Session(session.clone()),
+            direction: SplitDirection::Vertical,
+            before: false,
+            environment: None,
+        }))
+        .await;
+    let split_target = match split {
+        Response::SplitWindow(response) => response.pane,
+        response => panic!("expected split-window success, got {response:?}"),
+    };
+    let split_pane_id = {
+        let state = handler.state.lock().await;
+        state
+            .sessions
+            .session(&session)
+            .and_then(|session| session.window_at(0))
+            .and_then(|window| window.pane(split_target.pane_index()))
+            .map(|pane| pane.id())
+            .expect("split pane exists")
+    };
+    let subscription_id = subscribe(&handler, 106, split_target, false, false).await;
+
+    let response = handler
+        .handle(Request::RespawnWindow(Box::new(RespawnWindowRequest {
+            target: WindowTarget::with_window(session, 0),
+            kill: true,
+            environment: None,
+            command: None,
+            start_directory: None,
+        })))
+        .await;
+    assert!(
+        matches!(response, Response::RespawnWindow(_)),
+        "{response:?}"
+    );
+
+    assert_closed_event(&handler, 106, subscription_id, split_pane_id).await;
 }
 
 #[tokio::test]
