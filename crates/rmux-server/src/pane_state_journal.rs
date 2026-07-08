@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use rmux_core::events::{SubscriptionLimitError, SubscriptionLimits};
 use rmux_core::PaneId;
 use rmux_proto::{
     ForegroundStateDto, PaneStateClosedReason, PaneStateEventDto, PaneStateSubscriptionId,
@@ -81,6 +82,7 @@ pub(crate) struct PaneStateJournal {
     capacity: usize,
     next_revision: u64,
     next_subscription: u64,
+    limits: SubscriptionLimits,
     records: VecDeque<PaneStateRecord>,
     subscriptions: HashMap<PaneStateSubscriptionId, PaneStateSubscription>,
 }
@@ -93,10 +95,15 @@ impl Default for PaneStateJournal {
 
 impl PaneStateJournal {
     pub(crate) fn new(capacity: usize) -> Self {
+        Self::with_limits(capacity, SubscriptionLimits::default())
+    }
+
+    pub(crate) fn with_limits(capacity: usize, limits: SubscriptionLimits) -> Self {
         Self {
             capacity: capacity.max(1),
             next_revision: 0,
             next_subscription: 1,
+            limits,
             records: VecDeque::new(),
             subscriptions: HashMap::new(),
         }
@@ -131,7 +138,29 @@ impl PaneStateJournal {
         connection_id: u64,
         pane_id: PaneId,
         include: PaneStateInclude,
-    ) -> PaneStateSubscriptionId {
+    ) -> Result<PaneStateSubscriptionId, SubscriptionLimitError> {
+        let connection_count = self
+            .subscriptions
+            .values()
+            .filter(|subscription| subscription.connection_id == connection_id)
+            .count();
+        if connection_count >= self.limits.max_per_connection() {
+            return Err(SubscriptionLimitError::PerConnection {
+                limit: self.limits.max_per_connection(),
+            });
+        }
+
+        let pane_count = self
+            .subscriptions
+            .values()
+            .filter(|subscription| subscription.pane_id == pane_id)
+            .count();
+        if pane_count >= self.limits.max_per_pane() {
+            return Err(SubscriptionLimitError::PerPane {
+                limit: self.limits.max_per_pane(),
+            });
+        }
+
         let id = PaneStateSubscriptionId::new(self.next_subscription);
         self.next_subscription = self.next_subscription.saturating_add(1).max(1);
         self.subscriptions.insert(
@@ -143,7 +172,7 @@ impl PaneStateJournal {
                 closed: false,
             },
         );
-        id
+        Ok(id)
     }
 
     pub(crate) fn unsubscribe(
@@ -194,6 +223,13 @@ impl PaneStateJournal {
             .count()
     }
 
+    pub(crate) fn title_subscription_count(&self) -> usize {
+        self.subscriptions
+            .values()
+            .filter(|subscription| subscription.include.title && !subscription.closed)
+            .count()
+    }
+
     pub(crate) fn subscription_info(
         &self,
         connection_id: u64,
@@ -237,6 +273,32 @@ impl PaneStateJournal {
         if subscription.connection_id != connection_id {
             return Err("subscription is not owned by this connection");
         }
+        let limit = max_events.max(1);
+        if subscription.closed {
+            for record in self.records.iter().filter(|record| {
+                record.revision > after_revision
+                    && record.pane_id == subscription.pane_id
+                    && record_matches_include(record, subscription.include)
+            }) {
+                output.push(record_to_dto(record));
+                if output.len() >= limit {
+                    let next_revision = output_revision(output).unwrap_or(after_revision);
+                    return Ok(PaneStateRead::Ready {
+                        next_revision,
+                        limited: true,
+                        event_count: output.len(),
+                    });
+                }
+            }
+            if !output.is_empty() {
+                let next_revision = output_revision(output).unwrap_or(after_revision);
+                return Ok(PaneStateRead::Ready {
+                    next_revision,
+                    limited: false,
+                    event_count: output.len(),
+                });
+            }
+        }
         if let Some(oldest) = self.records.front().map(|record| record.revision) {
             if after_revision.saturating_add(1) < oldest && self.next_revision > after_revision {
                 return Ok(PaneStateRead::Lag {
@@ -246,7 +308,6 @@ impl PaneStateJournal {
             }
         }
 
-        let limit = max_events.max(1);
         for record in self.records.iter().filter(|record| {
             record.revision > after_revision
                 && record.pane_id == subscription.pane_id
@@ -364,15 +425,17 @@ mod tests {
     #[test]
     fn subscription_filters_by_pane_and_include_mask() {
         let mut journal = PaneStateJournal::new(8);
-        let subscription = journal.subscribe(
-            7,
-            pane_id(1),
-            PaneStateInclude {
-                title: true,
-                options: false,
-                foreground: false,
-            },
-        );
+        let subscription = journal
+            .subscribe(
+                7,
+                pane_id(1),
+                PaneStateInclude {
+                    title: true,
+                    options: false,
+                    foreground: false,
+                },
+            )
+            .expect("subscription within limits");
         journal.push(
             pane_id(1),
             Some(1),
@@ -417,15 +480,17 @@ mod tests {
     #[test]
     fn empty_filtered_read_advances_to_current_revision() {
         let mut journal = PaneStateJournal::new(4);
-        let subscription = journal.subscribe(
-            7,
-            pane_id(1),
-            PaneStateInclude {
-                title: true,
-                options: false,
-                foreground: false,
-            },
-        );
+        let subscription = journal
+            .subscribe(
+                7,
+                pane_id(1),
+                PaneStateInclude {
+                    title: true,
+                    options: false,
+                    foreground: false,
+                },
+            )
+            .expect("subscription within limits");
         journal.push(
             pane_id(1),
             Some(1),
@@ -459,15 +524,17 @@ mod tests {
     #[test]
     fn stale_cursor_reports_lag() {
         let mut journal = PaneStateJournal::new(2);
-        let subscription = journal.subscribe(
-            7,
-            pane_id(1),
-            PaneStateInclude {
-                title: true,
-                options: true,
-                foreground: false,
-            },
-        );
+        let subscription = journal
+            .subscribe(
+                7,
+                pane_id(1),
+                PaneStateInclude {
+                    title: true,
+                    options: true,
+                    foreground: false,
+                },
+            )
+            .expect("subscription within limits");
         for index in 0..4 {
             journal.push(
                 pane_id(1),
@@ -491,15 +558,17 @@ mod tests {
     #[test]
     fn closed_pane_stops_foreground_watch_without_hiding_closed_event() {
         let mut journal = PaneStateJournal::new(8);
-        let subscription = journal.subscribe(
-            7,
-            pane_id(1),
-            PaneStateInclude {
-                title: false,
-                options: false,
-                foreground: true,
-            },
-        );
+        let subscription = journal
+            .subscribe(
+                7,
+                pane_id(1),
+                PaneStateInclude {
+                    title: false,
+                    options: false,
+                    foreground: true,
+                },
+            )
+            .expect("subscription within limits");
         assert_eq!(journal.foreground_subscription_count(), 1);
 
         journal.push(
@@ -535,5 +604,57 @@ mod tests {
             journal.read_after(7, subscription, 1, 16, &mut Vec::new()),
             Err("subscription not found")
         );
+    }
+
+    #[test]
+    fn closed_subscription_reads_retained_closed_event_before_reporting_global_lag() {
+        let mut journal = PaneStateJournal::new(2);
+        let subscription = journal
+            .subscribe(
+                7,
+                pane_id(1),
+                PaneStateInclude {
+                    title: true,
+                    options: true,
+                    foreground: true,
+                },
+            )
+            .expect("subscription within limits");
+
+        for index in 0..4 {
+            journal.push(
+                pane_id(2),
+                Some(1),
+                PaneStateChange::TitleChanged {
+                    old: index.to_string(),
+                    new: (index + 1).to_string(),
+                },
+            );
+        }
+        journal.push(
+            pane_id(1),
+            Some(9),
+            PaneStateChange::Closed {
+                reason: PaneStateClosedReason::Killed,
+            },
+        );
+        journal.mark_pane_closed(pane_id(1));
+
+        let mut events = Vec::new();
+        assert_eq!(
+            journal.read_after(7, subscription, 0, 16, &mut events),
+            Ok(PaneStateRead::Ready {
+                next_revision: 5,
+                limited: false,
+                event_count: 1,
+            })
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [PaneStateEventDto::Closed {
+                reason: PaneStateClosedReason::Killed,
+                ..
+            }]
+        ));
     }
 }

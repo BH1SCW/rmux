@@ -850,6 +850,7 @@ impl RequestHandler {
         let _ = &removed_sessions;
         if !removed_pane_ids.is_empty() {
             self.forget_pane_snapshot_coalescers(&removed_pane_ids);
+            self.record_panes_closed_as_killed(&removed_pane_ids);
         }
         for event in queued_lifecycle_events {
             self.emit_prepared(event);

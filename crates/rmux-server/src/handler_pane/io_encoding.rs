@@ -123,7 +123,7 @@ pub(in crate::handler) fn prepare_pane_input_write(
             sink: PaneInputSink::QueuedStarting,
         });
     }
-    let master = state.pane_master_in_window(&session_name, window_index, pane_index)?;
+    let master = state.clone_pane_master_if_alive(&session_name, window_index, pane_index)?;
     #[cfg(not(any(test, windows)))]
     let _ = bytes;
     Ok(PaneInputWrite {

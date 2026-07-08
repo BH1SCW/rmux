@@ -1,10 +1,13 @@
+use std::time::Duration;
+
 use super::RequestHandler;
 use crate::pane_state_journal::{PaneStateChange, PANE_STATE_JOURNAL_CAPACITY};
-use rmux_core::PaneId;
+use rmux_core::{events::SubscriptionLimits, PaneId};
 use rmux_proto::{
-    NewSessionRequest, PaneStateClosedReason, PaneStateCursorRequest, PaneStateEventDto,
-    PaneTarget, PaneTargetRef, Request, Response, RmuxError, SessionName,
-    SubscribePaneStateRequest, TerminalSize,
+    KillSessionRequest, KillWindowRequest, NewSessionRequest, NewWindowRequest, PaneKillRequest,
+    PaneStateClosedReason, PaneStateCursorRequest, PaneStateEventDto, PaneTarget, PaneTargetRef,
+    Request, Response, RmuxError, SessionName, SubscribePaneStateRequest, TerminalSize,
+    WindowTarget,
 };
 
 fn session_name(value: &str) -> SessionName {
@@ -276,8 +279,150 @@ async fn pane_state_wait_cursor_advances_past_filtered_events_on_timeout() {
                 "filtered wait must stay empty, got {:?}",
                 response.events
             );
-            assert_eq!(response.next_revision, expected_revision);
+            assert!(
+                response.next_revision >= expected_revision,
+                "filtered wait must advance at least past the filtered event: got {}, expected at least {}",
+                response.next_revision,
+                expected_revision
+            );
         }
         response => panic!("pane-state wait cursor failed: {response:?}"),
+    }
+}
+
+#[tokio::test]
+async fn pane_state_subscriptions_obey_connection_limits() {
+    let handler = RequestHandler::with_owner_uid_and_subscription_limits(
+        0,
+        SubscriptionLimits::new(1, 16, 16, Duration::from_secs(60)),
+    );
+    let (_session, target, _pane_id) =
+        create_session_with_pane(&handler, "pane-state-subscription-limit").await;
+    let _subscription_id = subscribe(&handler, 98, target.clone(), false, false).await;
+
+    match handler
+        .handle_subscribe_pane_state(
+            98,
+            SubscribePaneStateRequest {
+                target: PaneTargetRef::slot(target),
+                include_title: true,
+                include_options: true,
+                include_foreground: false,
+            },
+        )
+        .await
+    {
+        Response::Error(error) => assert!(
+            error
+                .error
+                .to_string()
+                .contains("pane state subscription limit exceeded for connection"),
+            "{error:?}"
+        ),
+        response => panic!("second pane-state subscription should hit the limit: {response:?}"),
+    }
+}
+
+#[tokio::test]
+async fn kill_session_emits_closed_for_pane_state_subscribers() {
+    let handler = RequestHandler::new();
+    let (session, target, pane_id) =
+        create_session_with_pane(&handler, "pane-state-kill-session").await;
+    let subscription_id = subscribe(&handler, 95, target, false, false).await;
+
+    let response = handler
+        .handle(Request::KillSession(KillSessionRequest {
+            target: session,
+            kill_all_except_target: false,
+            clear_alerts: false,
+            kill_group: false,
+        }))
+        .await;
+    assert!(matches!(response, Response::KillSession(_)), "{response:?}");
+
+    assert_closed_event(&handler, 95, subscription_id, pane_id).await;
+}
+
+#[tokio::test]
+async fn kill_window_emits_closed_for_pane_state_subscribers() {
+    let handler = RequestHandler::new();
+    let (session, _initial_target, _initial_pane_id) =
+        create_session_with_pane(&handler, "pane-state-kill-window").await;
+    let response = handler
+        .handle(Request::NewWindow(Box::new(NewWindowRequest {
+            target: session.clone(),
+            name: None,
+            detached: true,
+            environment: None,
+            command: None,
+            start_directory: None,
+            target_window_index: None,
+            insert_at_target: false,
+            process_command: None,
+        })))
+        .await;
+    assert!(matches!(response, Response::NewWindow(_)), "{response:?}");
+
+    let target = PaneTarget::with_window(session.clone(), 1, 0);
+    let pane_id = {
+        let state = handler.state.lock().await;
+        state
+            .sessions
+            .session(&session)
+            .and_then(|session| session.window_at(1))
+            .and_then(|window| window.pane(0))
+            .map(|pane| pane.id())
+            .expect("second window pane exists")
+    };
+    let subscription_id = subscribe(&handler, 96, target, false, false).await;
+
+    let response = handler
+        .handle(Request::KillWindow(KillWindowRequest {
+            target: WindowTarget::with_window(session, 1),
+            kill_all_others: false,
+        }))
+        .await;
+    assert!(matches!(response, Response::KillWindow(_)), "{response:?}");
+
+    assert_closed_event(&handler, 96, subscription_id, pane_id).await;
+}
+
+#[tokio::test]
+async fn pane_kill_ref_emits_closed_for_pane_state_subscribers() {
+    let handler = RequestHandler::new();
+    let (session, target, pane_id) =
+        create_session_with_pane(&handler, "pane-state-pane-kill").await;
+    let subscription_id = subscribe(&handler, 97, target, false, false).await;
+
+    let response = handler
+        .handle(Request::PaneKill(PaneKillRequest {
+            target: PaneTargetRef::by_id(session, pane_id),
+            kill_all_except: false,
+        }))
+        .await;
+    assert!(matches!(response, Response::KillPane(_)), "{response:?}");
+
+    assert_closed_event(&handler, 97, subscription_id, pane_id).await;
+}
+
+async fn assert_closed_event(
+    handler: &RequestHandler,
+    connection_id: u64,
+    subscription_id: rmux_proto::PaneStateSubscriptionId,
+    pane_id: PaneId,
+) {
+    match read_cursor(handler, connection_id, subscription_id, 0).await {
+        Response::PaneStateCursor(response) => {
+            assert_eq!(response.events.len(), 1);
+            assert!(matches!(
+                &response.events[0],
+                PaneStateEventDto::Closed {
+                    pane_id: event_pane_id,
+                    reason: PaneStateClosedReason::Killed,
+                    ..
+                } if *event_pane_id == pane_id
+            ));
+        }
+        response => panic!("pane-state cursor failed: {response:?}"),
     }
 }

@@ -643,7 +643,7 @@ fn dispatch(
         }
         Command::RunShell(args) if args.background => {
             let (command, arguments) =
-                run_shell_command_and_arguments(args.command, args.as_commands);
+                run_shell_command_and_arguments(args.command, args.as_commands)?;
             run_command_resolved(socket_path, "run-shell", move |connection| {
                 let target =
                     resolve_run_shell_target(connection, socket_path, args.target.as_ref())?;
@@ -707,7 +707,7 @@ fn run_shell_foreground(
     socket_path: &Path,
     args: crate::cli_args::RunShellArgs,
 ) -> Result<i32, ExitFailure> {
-    let (command, arguments) = run_shell_command_and_arguments(args.command, args.as_commands);
+    let (command, arguments) = run_shell_command_and_arguments(args.command, args.as_commands)?;
     let mut connection = connect(socket_path)
         .map_err(|error| ExitFailure::from_client_connect(socket_path, error))?;
     let target = resolve_run_shell_target(&mut connection, socket_path, args.target.as_ref())?;
@@ -738,15 +738,22 @@ fn run_shell_foreground(
 fn run_shell_command_and_arguments(
     command: Vec<String>,
     as_commands: bool,
-) -> (String, Vec<String>) {
+) -> Result<(String, Vec<String>), ExitFailure> {
     let mut command = command.into_iter();
     let Some(shell_command) = command.next() else {
-        return (String::new(), Vec::new());
+        return Ok((String::new(), Vec::new()));
     };
     if as_commands {
-        return (shell_command, Vec::new());
+        let remaining = command.collect::<Vec<_>>();
+        if !remaining.is_empty() {
+            return Err(ExitFailure::new(
+                1,
+                "run-shell -C accepts exactly one command argument".to_owned(),
+            ));
+        }
+        return Ok((shell_command, Vec::new()));
     }
-    (shell_command, command.collect())
+    Ok((shell_command, command.collect()))
 }
 
 fn resolve_run_shell_target(
@@ -877,4 +884,31 @@ fn run_source_file(
         return Ok(response.exit_status().unwrap_or(0));
     }
     finish_command_success(response, "source-file")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_shell_as_commands_accepts_single_command_string() {
+        let (command, arguments) =
+            run_shell_command_and_arguments(vec!["display-message ok".to_owned()], true)
+                .expect("single command string is valid");
+
+        assert_eq!(command, "display-message ok");
+        assert!(arguments.is_empty());
+    }
+
+    #[test]
+    fn run_shell_as_commands_rejects_discarded_positional_arguments() {
+        let error = run_shell_command_and_arguments(
+            vec!["display-message ok".to_owned(), "discarded".to_owned()],
+            true,
+        )
+        .expect_err("extra -C arguments must not be silently discarded");
+
+        assert_eq!(error.exit_code(), 1);
+        assert!(error.message().contains("exactly one command argument"));
+    }
 }

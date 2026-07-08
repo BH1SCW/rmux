@@ -503,7 +503,9 @@ fn request_cancels_on_peer_disconnect(request: &Request) -> bool {
             if matches!(wait.mode, WaitForMode::Wait | WaitForMode::Lock)
     ) || matches!(
         request,
-        Request::SdkWaitForOutput(_) | Request::SdkWaitForOutputRef(_)
+        Request::SdkWaitForOutput(_)
+            | Request::SdkWaitForOutputRef(_)
+            | Request::PaneStateCursor(rmux_proto::PaneStateCursorRequest { wait: true, .. })
     )
 }
 

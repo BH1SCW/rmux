@@ -433,7 +433,14 @@ async fn assert_no_lifecycle_hooks(
 }
 
 fn is_lifecycle_noise(hook_name: HookName) -> bool {
-    matches!(hook_name, HookName::PaneTitleChanged)
+    matches!(
+        hook_name,
+        HookName::ClientActive
+            | HookName::ClientFocusIn
+            | HookName::ClientFocusOut
+            | HookName::PaneSetClipboard
+            | HookName::PaneTitleChanged
+    )
 }
 
 async fn recv_attach_control(

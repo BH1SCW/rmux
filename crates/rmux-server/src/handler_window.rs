@@ -172,6 +172,7 @@ impl RequestHandler {
 
         if matches!(response, Response::KillWindow(_)) {
             self.forget_pane_snapshot_coalescers(&removed_pane_ids);
+            self.record_panes_closed_as_killed(&removed_pane_ids);
             let mut affected_sessions = removed_windows
                 .iter()
                 .map(|removed_window| removed_window.target.session_name().clone())

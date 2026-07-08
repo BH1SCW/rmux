@@ -197,26 +197,6 @@ function New-Directory([string]$Path) {
     New-Item -ItemType Directory -Force -Path $Path | Out-Null
 }
 
-function Escape-SendKeysText([string]$Text) {
-    $builder = [System.Text.StringBuilder]::new()
-    foreach ($ch in $Text.ToCharArray()) {
-        switch ($ch) {
-            "+" { [void]$builder.Append("{+}") }
-            "^" { [void]$builder.Append("{^}") }
-            "%" { [void]$builder.Append("{%}") }
-            "~" { [void]$builder.Append("{~}") }
-            "(" { [void]$builder.Append("{(}") }
-            ")" { [void]$builder.Append("{)}") }
-            "{" { [void]$builder.Append("{{}") }
-            "}" { [void]$builder.Append("{}}") }
-            "[" { [void]$builder.Append("{[}") }
-            "]" { [void]$builder.Append("{]}") }
-            default { [void]$builder.Append($ch) }
-        }
-    }
-    $builder.ToString()
-}
-
 function Send-Line([string]$Text) {
     Send-TextOnly $Text
     Start-Sleep -Milliseconds 80
@@ -369,6 +349,12 @@ function Close-Window([string]$Title) {
 
 function Command-Exists([string]$Name) {
     [bool](Get-Command $Name -ErrorAction SilentlyContinue)
+}
+
+function Wsl-Command-Exists([string]$Name) {
+    if (-not (Command-Exists "wsl.exe")) { return $false }
+    & wsl.exe --exec sh -lc "command -v '$Name' >/dev/null 2>&1"
+    $LASTEXITCODE -eq 0
 }
 
 function Find-FirstPath([string[]]$Candidates) {
@@ -545,7 +531,7 @@ function ConvertTo-MsysPath([string]$Path) {
 }
 
 function Python-Literal([string]$Value) {
-    "'" + $Value.Replace("\", "\\").Replace("'", "\\'") + "'"
+    "'" + $Value.Replace("\", "\\").Replace("'", "\'") + "'"
 }
 
 function Write-PythonCaseScript([string]$Path, [string]$MarkerPath, [string]$Body) {
@@ -838,6 +824,7 @@ foreach ($terminal in $terminalSpecs) {
             if ($shell -eq "pwsh" -and -not (Command-Exists "pwsh.exe")) { continue }
             if ($shell -eq "powershell.exe" -and -not (Command-Exists "powershell.exe")) { continue }
             if ($shell -eq "wsl-bash" -and -not (Command-Exists "wsl.exe")) { continue }
+            if ($case.Program -eq "fzf" -and -not (Command-Exists "fzf.exe")) { continue }
             if ($shell -eq "git-bash") {
                 try {
                     [void](Shell-Spec "git-bash" "probe" "direct" "" "")
@@ -845,7 +832,13 @@ foreach ($terminal in $terminalSpecs) {
                     continue
                 }
             }
-            if (-not (Command-Exists "python.exe") -and $case.Program.StartsWith("python")) { continue }
+            if ($case.Program.StartsWith("python")) {
+                if ($shell -eq "wsl-bash") {
+                    if (-not (Wsl-Command-Exists "python3")) { continue }
+                } elseif (-not (Command-Exists "python.exe")) {
+                    continue
+                }
+            }
             $caseIndex++
             $caseName = "c{0:D3}" -f $caseIndex
             $caseDir = Join-Path $OutDir $caseName

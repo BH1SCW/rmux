@@ -92,7 +92,7 @@ pub(crate) use web_support::{
 };
 #[path = "handler_window.rs"]
 mod window_support;
-use crate::pane_state_journal::PaneStateJournal;
+use crate::pane_state_journal::{PaneStateJournal, PANE_STATE_JOURNAL_CAPACITY};
 use crate::pane_terminals::HandlerState;
 use crate::server_access::{current_owner_uid, AccessMode, ServerAccessStore};
 use crate::wait_for::WaitForStore;
@@ -505,7 +505,10 @@ impl RequestHandler {
             pane_snapshot_revisions: Arc::new(StdMutex::new(
                 PaneSnapshotRevisionRegistry::default(),
             )),
-            pane_state_journal: Arc::new(StdMutex::new(PaneStateJournal::default())),
+            pane_state_journal: Arc::new(StdMutex::new(PaneStateJournal::with_limits(
+                PANE_STATE_JOURNAL_CAPACITY,
+                subscription_limits,
+            ))),
             pane_state_notify: Arc::new(Notify::new()),
             foreground_watch_started: Arc::new(AtomicBool::new(false)),
             foreground_state_cache: Arc::new(StdMutex::new(HashMap::new())),

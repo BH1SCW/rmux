@@ -101,7 +101,7 @@ pub(super) fn run_attach_session_queued(
         return run_nested_attach_session_as_switch_client(prepared)
             .map(QueuedAttachSessionResult::Completed);
     }
-    if !stdio_can_attach_terminal() {
+    if !stdin_can_attach_terminal() {
         return Err(ExitFailure::new(1, "open terminal failed: not a terminal"));
     }
 
@@ -519,8 +519,8 @@ fn attach_terminal_exit_failure(error: ClientError) -> ExitFailure {
     }
 }
 
-fn stdio_can_attach_terminal() -> bool {
-    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+fn stdin_can_attach_terminal() -> bool {
+    std::io::stdin().is_terminal()
 }
 
 #[cfg(unix)]

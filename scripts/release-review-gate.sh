@@ -106,7 +106,7 @@ if [ -n "$perf_current" ]; then
       --fail-on-regression \
       --json-out "$target_dir/perf-current-diff.json"
 else
-  printf '\n[release-review] perf comparator skipped: set RMUX_PERF_CURRENT_JSON to compare a current run\n'
+  die "RMUX_PERF_CURRENT_JSON must point to the current perf JSON for release-review perf comparison"
 fi
 run_step "worktree hygiene" scripts/check-worktree-hygiene.sh
 run_step "platform neutrality" scripts/check-platform-neutrality.sh

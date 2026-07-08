@@ -76,10 +76,10 @@ impl RequestHandler {
             }
         };
 
+        for (pane_id, generation, outcome) in &pane_option_events {
+            self.record_pane_option_mutation(*pane_id, Some(*generation), outcome);
+        }
         if matches!(response, Response::PaneOptionSet(_)) {
-            for (pane_id, generation, outcome) in &pane_option_events {
-                self.record_pane_option_mutation(*pane_id, Some(*generation), outcome);
-            }
             if let Some(session_name) = refresh_session.as_ref() {
                 self.refresh_attached_session(session_name).await;
             }

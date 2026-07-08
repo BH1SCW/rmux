@@ -12,6 +12,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+$assertCargoFilter = Join-Path $PSScriptRoot "assert-cargo-filter-nonempty.ps1"
 
 function Fail([string]$Message) {
     Write-Error "error: $Message"
@@ -33,6 +34,14 @@ function Invoke-NativeCapture([string]$Program, [string[]]$Arguments) {
     [pscustomobject]@{
         Output = $output
         Status = $status
+    }
+}
+
+function Assert-CargoFilter([int]$MinTests, [string[]]$CargoArguments) {
+    $arguments = @([string]$MinTests, "--") + $CargoArguments
+    & $assertCargoFilter @arguments
+    if ($LASTEXITCODE -ne 0) {
+        Fail "cargo filter check failed for cargo $($CargoArguments -join ' ')"
     }
 }
 
@@ -101,12 +110,7 @@ function NewPortableAliasSmoke([string]$Binary, [string]$Root) {
     try {
         New-Item -ItemType SymbolicLink -Path $alias -Target $Binary -ErrorAction Stop | Out-Null
     } catch {
-        Copy-Item -LiteralPath (Split-Path -Parent $Binary) -Destination $links -Recurse -Force
-        $copied = Join-Path $links (Join-Path ([System.IO.Path]::GetFileName((Split-Path -Parent $Binary))) ([System.IO.Path]::GetFileName($Binary)))
-        if (-not (Test-Path -LiteralPath $copied -PathType Leaf)) {
-            Fail "failed to create portable alias smoke copy after symlink failure: $_"
-        }
-        $alias = $copied
+        Fail "portable alias smoke requires a symlink alias and could not create one: $_"
     }
 
     [pscustomobject]@{
@@ -165,6 +169,15 @@ function InvokeSdkWindowsSmoke([string]$Binary) {
     $previousBinary = $env:RMUX_SDK_WINDOWS_SMOKE_RMUX_BIN
     try {
         $env:RMUX_SDK_WINDOWS_SMOKE_RMUX_BIN = [System.IO.Path]::GetFullPath($Binary)
+        Assert-CargoFilter 1 @(
+            "test",
+            "--locked",
+            "-p",
+            "rmux-sdk",
+            "--test",
+            "smoke_v1_windows",
+            "daemon_backed_sdk_windows_happy_path_uses_named_pipe_and_cleans_daemon"
+        )
         & cargo @(
             "test",
             "--locked",

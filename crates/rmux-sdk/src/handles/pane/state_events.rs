@@ -5,13 +5,14 @@ use crate::handles::session::unexpected_response;
 use crate::transport::{DropGuard, TransportClient};
 use crate::{Pane, PaneId, Result};
 use rmux_proto::{
-    PaneOptionEntry as ProtoPaneOptionEntry, PaneStateClosedReason, PaneStateCursorRequest,
-    PaneStateEventDto, PaneStateSnapshot, PaneStateSubscriptionId, Request, Response,
-    SubscribePaneStateRequest, UnsubscribePaneStateRequest, CAPABILITY_SDK_PANE_FOREGROUND,
-    CAPABILITY_SDK_PANE_STATE_EVENTS,
+    PaneOptionEntry as ProtoPaneOptionEntry, PaneStateCursorRequest, PaneStateEventDto,
+    PaneStateSnapshot, PaneStateSubscriptionId, Request, Response, SubscribePaneStateRequest,
+    UnsubscribePaneStateRequest, CAPABILITY_SDK_PANE_FOREGROUND, CAPABILITY_SDK_PANE_STATE_EVENTS,
 };
 
 use super::foreground::ForegroundState;
+
+pub use rmux_proto::PaneStateClosedReason;
 
 const PANE_STATE_BATCH_SIZE: u16 = 256;
 

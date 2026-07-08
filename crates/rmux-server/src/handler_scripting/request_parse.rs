@@ -202,7 +202,12 @@ fn show_options_global_pane_is_noop(arguments: &[String]) -> bool {
     let mut name = None;
     let mut index = 0;
     while let Some(argument) = arguments.get(index) {
-        if argument == "--" || !argument.starts_with('-') || argument == "-" {
+        if argument == "--" {
+            index += 1;
+            name = arguments.get(index).map(String::as_str);
+            break;
+        }
+        if !argument.starts_with('-') || argument == "-" {
             name = arguments.get(index).map(String::as_str);
             break;
         }
@@ -400,5 +405,14 @@ mod tests {
         assert!(request.copy_mode_command);
         assert_mouse_target(request.target.as_ref());
         assert_eq!(request.keys, vec!["select-word"]);
+    }
+
+    #[test]
+    fn show_options_global_pane_noop_skips_separator_before_option_name() {
+        assert!(show_options_global_pane_is_noop(&[
+            "-gp".to_owned(),
+            "--".to_owned(),
+            "remain-on-exit".to_owned(),
+        ]));
     }
 }

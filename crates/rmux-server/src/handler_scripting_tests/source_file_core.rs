@@ -958,6 +958,38 @@ async fn queued_source_file_accepts_compact_format_target_with_attached_value() 
 }
 
 #[tokio::test]
+async fn queued_display_message_accepts_compact_print_and_commands_flags() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("display-compact-pc");
+    assert!(matches!(
+        handler
+            .handle(Request::NewSession(NewSessionRequest {
+                session_name: alpha.clone(),
+                detached: true,
+                size: Some(TerminalSize { cols: 80, rows: 24 }),
+                environment: None,
+            }))
+            .await,
+        Response::NewSession(_)
+    ));
+
+    let parsed = CommandParser::new()
+        .parse("display-message -pC '#{session_name}'")
+        .expect("display-message -pC parses");
+    let output = handler
+        .execute_parsed_commands(
+            std::process::id(),
+            parsed,
+            QueueExecutionContext::without_caller_cwd()
+                .with_current_target(Some(Target::Session(alpha))),
+        )
+        .await
+        .expect("display-message -pC should execute");
+
+    assert_eq!(output.stdout(), b"display-compact-pc\n");
+}
+
+#[tokio::test]
 async fn nested_source_file_preserves_implicit_target_canfail_behavior() {
     let handler = RequestHandler::new();
     for session in [session_name("alpha"), session_name("beta")] {

@@ -7,9 +7,10 @@ use rmux_core::{OptionMutationOutcome, PaneId};
 use rmux_proto::types::OptionScopeSelector;
 use rmux_proto::{
     ErrorResponse, ForegroundStateDto, PaneForegroundStateResponse, PaneOptionEntry,
-    PaneStateCursorRequest, PaneStateCursorResponse, PaneStateLagResponse, PaneStateSnapshot,
-    PaneStateSubscriptionId, PaneTarget, Response, RmuxError, SubscribePaneStateRequest,
-    SubscribePaneStateResponse, UnsubscribePaneStateRequest, UnsubscribePaneStateResponse,
+    PaneStateClosedReason, PaneStateCursorRequest, PaneStateCursorResponse, PaneStateLagResponse,
+    PaneStateSnapshot, PaneStateSubscriptionId, PaneTarget, Response, RmuxError,
+    SubscribePaneStateRequest, SubscribePaneStateResponse, UnsubscribePaneStateRequest,
+    UnsubscribePaneStateResponse,
 };
 
 use crate::foreground_probe::{
@@ -51,8 +52,18 @@ impl RequestHandler {
         generation: u64,
         state: ForegroundStateDto,
     ) {
-        self.lock_foreground_state_cache()
-            .insert(pane_id, (generation, state));
+        let mut cache = self.lock_foreground_state_cache();
+        match cache.entry(pane_id) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert((generation, state));
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry)
+                if entry.get().0 != generation =>
+            {
+                entry.insert((generation, state));
+            }
+            std::collections::hash_map::Entry::Occupied(_) => {}
+        }
     }
 
     fn replace_foreground_state_cache(
@@ -95,7 +106,16 @@ impl RequestHandler {
             };
             let mut journal = self.lock_pane_state_journal();
             let revision = journal.current_revision();
-            let subscription_id = journal.subscribe(connection_id, pane_id, include);
+            let subscription_id = match journal.subscribe(connection_id, pane_id, include) {
+                Ok(subscription_id) => subscription_id,
+                Err(error) => {
+                    return Response::Error(ErrorResponse {
+                        error: super::subscription_support::pane_state_subscription_limit_error(
+                            error,
+                        ),
+                    });
+                }
+            };
             let (snapshot, foreground_seed) =
                 pane_state_snapshot_locked(&state, &target, pane_id, include, revision);
             (subscription_id, pane_id, snapshot, foreground_seed)
@@ -150,6 +170,10 @@ impl RequestHandler {
             Err(error) => return Response::Error(ErrorResponse { error }),
         };
 
+        let wait_deadline = request
+            .wait
+            .then(|| tokio::time::Instant::now() + PANE_STATE_WAIT_CAP);
+
         loop {
             let notified = self.pane_state_notify.notified();
             tokio::pin!(notified);
@@ -184,7 +208,14 @@ impl RequestHandler {
                     });
                 }
                 Ok(PaneStateRead::Ready { next_revision, .. }) => {
-                    if tokio::time::timeout(PANE_STATE_WAIT_CAP, notified.as_mut())
+                    let Some(deadline) = wait_deadline else {
+                        return Response::PaneStateCursor(PaneStateCursorResponse {
+                            subscription_id: request.subscription_id,
+                            events: Vec::new(),
+                            next_revision,
+                        });
+                    };
+                    if tokio::time::timeout_at(deadline, notified.as_mut())
                         .await
                         .is_err()
                     {
@@ -266,6 +297,18 @@ impl RequestHandler {
         self.pane_state_notify.notify_waiters();
     }
 
+    pub(in crate::handler) fn record_panes_closed_as_killed(&self, pane_ids: &[PaneId]) {
+        for pane_id in pane_ids {
+            self.record_pane_state_change(
+                *pane_id,
+                None,
+                PaneStateChange::Closed {
+                    reason: PaneStateClosedReason::Killed,
+                },
+            );
+        }
+    }
+
     fn start_foreground_watch_if_needed(&self) {
         if self
             .foreground_watch_started
@@ -289,16 +332,7 @@ impl RequestHandler {
                     self.foreground_watch_started
                         .store(false, Ordering::Release);
                     self.clear_foreground_state_cache();
-                    if journal.foreground_subscription_count() == 0 {
-                        return;
-                    }
-                    if self
-                        .foreground_watch_started
-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                        .is_err()
-                    {
-                        return;
-                    }
+                    return;
                 }
                 journal.pane_ids_with_foreground_subscriptions()
             };
@@ -365,6 +399,10 @@ impl RequestHandler {
             journal.remove_connection(connection_id);
         }
         self.pane_state_notify.notify_waiters();
+    }
+
+    pub(in crate::handler) fn pane_state_has_title_subscriptions(&self) -> bool {
+        self.lock_pane_state_journal().title_subscription_count() > 0
     }
 
     async fn snapshot_for_subscription(
@@ -589,6 +627,7 @@ mod tests {
         let new_state = foreground_state(10, "cmd", "C:/new");
 
         handler.seed_foreground_state_cache(pane_id, 3, old_state.clone());
+        handler.seed_foreground_state_cache(pane_id, 3, new_state.clone());
         let previous = handler
             .replace_foreground_state_cache(pane_id, 3, new_state.clone())
             .expect("seeded snapshot baseline is preserved");
