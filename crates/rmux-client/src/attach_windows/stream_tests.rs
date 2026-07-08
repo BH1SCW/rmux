@@ -734,6 +734,51 @@ fn spool_compacts_when_physical_offset_reaches_cap_but_backlog_fits() {
 }
 
 #[test]
+fn spool_defers_compaction_for_small_reclaimable_prefix_near_cap() {
+    let mut spool = AttachOutputSpool::default();
+
+    spool
+        .push_with_limit(AttachOutputFrame::strict(b"a".to_vec()), 16)
+        .expect("first frame fits");
+    spool
+        .push_with_limit(AttachOutputFrame::strict(vec![b'b'; 15]), 16)
+        .expect("second frame reaches logical cap");
+    assert_eq!(
+        spool
+            .pop()
+            .expect("pop succeeds")
+            .expect("first frame exists")
+            .bytes,
+        b"a"
+    );
+
+    spool
+        .push_with_limit(AttachOutputFrame::strict(b"c".to_vec()), 16)
+        .expect("one-byte refill fits in physical slack without compaction");
+
+    assert_eq!(spool.end_offset, 17);
+    assert_eq!(spool.outstanding_bytes, 16);
+    assert_eq!(spool.frames.front().map(|frame| frame.offset), Some(1));
+    assert_eq!(
+        spool
+            .pop()
+            .expect("pop succeeds")
+            .expect("second frame exists")
+            .bytes,
+        vec![b'b'; 15]
+    );
+    assert_eq!(
+        spool
+            .pop()
+            .expect("pop succeeds")
+            .expect("third frame exists")
+            .bytes,
+        b"c"
+    );
+    assert!(spool.pop().expect("empty pop succeeds").is_none());
+}
+
+#[test]
 fn pending_render_replacement_survives_spool_cap_failure() {
     let mut queue = AttachOutputQueue::spawn(SharedOutput::default());
     queue

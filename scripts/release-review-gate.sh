@@ -100,14 +100,20 @@ run_step "perf baseline JSON" \
   bash -c 'test -s "$1" && python3 -m json.tool "$1" >/dev/null' _ "$perf_baseline"
 run_step "perf baseline Lot 9 coverage" python3 scripts/check-perf-baseline.py "$perf_baseline"
 run_step "perf comparator self-test" python3 scripts/perf-diff.py --self-test
-if [ -n "$perf_current" ]; then
-  run_step "perf comparator" \
-    python3 scripts/perf-diff.py "$perf_baseline" "$perf_current" \
-      --fail-on-regression \
-      --json-out "$target_dir/perf-current-diff.json"
-else
-  die "RMUX_PERF_CURRENT_JSON must point to the current perf JSON for release-review perf comparison"
+if [ -z "$perf_current" ]; then
+  perf_current_dir="$target_dir/perf-current"
+  perf_current_log="$target_dir/perf-current.log"
+  mkdir -p "$perf_current_dir"
+  run_step "perf current benchmark" \
+    bash -c 'scripts/perf-bench.sh --output-dir "$1" | tee "$2"' _ \
+      "$perf_current_dir" "$perf_current_log"
+  perf_current="$(awk -F= '/^json=/{print $2}' "$perf_current_log" | tail -n1)"
+  [ -n "$perf_current" ] || die "current perf benchmark did not report a JSON path"
 fi
+run_step "perf comparator" \
+  python3 scripts/perf-diff.py "$perf_baseline" "$perf_current" \
+    --fail-on-regression \
+    --json-out "$target_dir/perf-current-diff.json"
 run_step "worktree hygiene" scripts/check-worktree-hygiene.sh
 run_step "platform neutrality" scripts/check-platform-neutrality.sh
 run_step "workspace clippy" \

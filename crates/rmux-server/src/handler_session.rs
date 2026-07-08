@@ -770,6 +770,7 @@ impl RequestHandler {
             let mut queued_events = Vec::new();
             let mut removed_pane_ids = Vec::new();
             let mut removed_sessions: Vec<(SessionName, SessionId)> = Vec::new();
+            let mut response_error = None;
 
             for session_name in &sessions_to_remove {
                 if !state.sessions.contains_session(session_name) {
@@ -825,22 +826,23 @@ impl RequestHandler {
                             current_runtime_owner.as_ref(),
                             next_runtime_owner.as_ref(),
                         ) {
-                            return Response::Error(ErrorResponse { error });
+                            response_error = Some(error);
+                            break;
                         }
                     }
                     Err(RmuxError::SessionNotFound(_)) => {}
                     Err(error) => {
-                        return Response::Error(ErrorResponse { error });
+                        response_error = Some(error);
+                        break;
                     }
                 }
             }
 
-            (
-                Response::KillSession(KillSessionResponse { existed: true }),
-                queued_events,
-                removed_pane_ids,
-                removed_sessions,
-            )
+            let response = response_error.map_or_else(
+                || Response::KillSession(KillSessionResponse { existed: true }),
+                |error| Response::Error(ErrorResponse { error }),
+            );
+            (response, queued_events, removed_pane_ids, removed_sessions)
         };
 
         #[cfg(all(any(unix, windows), feature = "web"))]
@@ -855,7 +857,11 @@ impl RequestHandler {
         for event in queued_lifecycle_events {
             self.emit_prepared(event);
         }
-        self.remove_session_leases(&sessions_to_remove);
+        let removed_session_names = removed_sessions
+            .iter()
+            .map(|(session_name, _)| session_name.clone())
+            .collect::<Vec<_>>();
+        self.remove_session_leases(&removed_session_names);
 
         let _ = self.queue_shutdown_if_server_empty().await;
 

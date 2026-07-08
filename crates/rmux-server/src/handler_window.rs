@@ -496,6 +496,7 @@ impl RequestHandler {
 
         if let Response::LinkWindow(success) = &response {
             self.forget_pane_snapshot_coalescers(&removed_destination_pane_ids);
+            self.record_panes_closed_as_killed(&removed_destination_pane_ids);
             self.emit(LifecycleEvent::WindowLinked {
                 session_name: success.target.session_name().clone(),
                 target: Some(success.target.clone()),
@@ -533,6 +534,7 @@ impl RequestHandler {
 
         if matches!(response, Response::MoveWindow(_)) {
             self.forget_pane_snapshot_coalescers(&removed_destination_pane_ids);
+            self.record_panes_closed_as_killed(&removed_destination_pane_ids);
             let lifecycle_events =
                 move_window_lifecycle_events(&response, &request, unlinked_window.as_ref());
             for event in lifecycle_events {
@@ -582,6 +584,7 @@ impl RequestHandler {
             if let Some(removed_window) = removed_window {
                 if kill_if_last && removed_window.link_count == 1 {
                     self.forget_pane_snapshot_coalescers(&removed_window.pane_ids);
+                    self.record_panes_closed_as_killed(&removed_window.pane_ids);
                 }
                 self.emit(LifecycleEvent::WindowUnlinked {
                     session_name: session_name.clone(),

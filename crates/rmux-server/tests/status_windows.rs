@@ -238,7 +238,7 @@ fn resolve_rmux_binary() -> TestResult<PathBuf> {
     let build_target_dir = windows_cargo_build::private_target_dir(&target_dir);
     let candidate = build_target_dir.join("debug").join("rmux.exe");
 
-    let _cargo_build_guard = windows_cargo_build::acquire()?;
+    let _cargo_build_guard = windows_cargo_build::acquire(&target_dir)?;
 
     let output = windows_cargo_build::run_cargo_build_with_lnk1104_retry(|| {
         let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));

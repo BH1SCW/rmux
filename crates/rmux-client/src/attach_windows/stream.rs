@@ -667,14 +667,15 @@ impl AttachOutputSpool {
         let offset = self.next_write_offset(frame.kind);
         let len = frame.len();
         let next_end_offset = checked_spool_end_offset(offset, len)?;
-        if next_end_offset > max_bytes {
+        if self.should_compact_for_write(next_end_offset, max_bytes) {
             self.compact()?;
         }
         let offset = self.next_write_offset(frame.kind);
         let next_end_offset = checked_spool_end_offset(offset, len)?;
-        if next_end_offset > max_bytes {
+        let physical_limit = spool_physical_limit(max_bytes);
+        if next_end_offset > physical_limit {
             return Err(io::Error::other(format!(
-                "attach output spool exceeded {max_bytes} bytes"
+                "attach output spool exceeded {physical_limit} bytes"
             )));
         }
         let file = self.file()?;
@@ -727,6 +728,18 @@ impl AttachOutputSpool {
             }
         }
         self.end_offset
+    }
+
+    fn should_compact_for_write(&self, next_end_offset: u64, max_bytes: u64) -> bool {
+        if next_end_offset <= max_bytes {
+            return false;
+        }
+        next_end_offset > spool_physical_limit(max_bytes)
+            || self.reclaimable_bytes() >= spool_compact_threshold(max_bytes)
+    }
+
+    fn reclaimable_bytes(&self) -> u64 {
+        self.frames.front().map_or(0, |frame| frame.offset)
     }
 
     fn tail_render_len_if_replacing(&self, kind: AttachOutputFrameKind) -> Option<usize> {
@@ -875,6 +888,14 @@ fn checked_spool_end_offset(offset: u64, len: usize) -> io::Result<u64> {
     offset
         .checked_add(len)
         .ok_or_else(|| io::Error::other("attach output spool offset overflowed"))
+}
+
+fn spool_compact_threshold(max_bytes: u64) -> u64 {
+    (max_bytes / 4).max(1)
+}
+
+fn spool_physical_limit(max_bytes: u64) -> u64 {
+    max_bytes.saturating_add(spool_compact_threshold(max_bytes))
 }
 
 fn cleanup_orphaned_attach_output_spools() {

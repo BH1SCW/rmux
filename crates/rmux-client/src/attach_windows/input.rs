@@ -142,6 +142,7 @@ impl ConsoleInputReader {
 const SGR_BTN_LEFT: u16 = 0;
 const SGR_BTN_MIDDLE: u16 = 1;
 const SGR_BTN_RIGHT: u16 = 2;
+const SGR_BTN_NONE: u16 = 3;
 const SGR_WHEEL_UP: u16 = 64;
 const SGR_WHEEL_DOWN: u16 = 65;
 const SGR_WHEEL_LEFT: u16 = 66;
@@ -201,6 +202,12 @@ fn encode_mouse_event(event: MOUSE_EVENT_RECORD, last_button_state: &mut u32) ->
                     'M',
                 )];
             }
+            return vec![format_sgr_mouse(
+                SGR_BTN_NONE | SGR_DRAG_FLAG | modifiers,
+                x,
+                y,
+                'M',
+            )];
         }
         return Vec::new();
     }
@@ -1154,9 +1161,12 @@ mod tests {
     }
 
     #[test]
-    fn mouse_idle_move_without_button_is_ignored() {
+    fn mouse_idle_move_without_button_encodes_sgr_hover_motion() {
         let mut last = 0;
         let event = mouse_event(0, MOUSE_MOVED, 0, 5, 5);
-        assert_eq!(encode_mouse(event, &mut last), None);
+        assert_eq!(
+            encode_mouse(event, &mut last).as_deref(),
+            Some("\x1b[<35;6;6M")
+        );
     }
 }

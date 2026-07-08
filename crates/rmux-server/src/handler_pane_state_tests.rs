@@ -7,11 +7,12 @@ use super::RequestHandler;
 use crate::pane_state_journal::{PaneStateChange, PANE_STATE_JOURNAL_CAPACITY};
 use rmux_core::{events::SubscriptionLimits, PaneId};
 use rmux_proto::{
-    KillSessionRequest, KillWindowRequest, NewSessionRequest, NewWindowRequest,
-    OptionScopeSelector, PaneKillRequest, PaneOptionSetRequest, PaneStateClosedReason,
-    PaneStateCursorRequest, PaneStateEventDto, PaneTarget, PaneTargetRef, Request, Response,
-    RmuxError, SelectPaneRequest, SessionName, SetOptionByNameRequest, SetOptionMode,
-    SourceFileRequest, SubscribePaneStateRequest, TerminalSize, WindowTarget,
+    ErrorResponse, KillSessionRequest, KillWindowRequest, LinkWindowRequest, MoveWindowRequest,
+    MoveWindowTarget, NewSessionRequest, NewWindowRequest, OptionScopeSelector, PaneKillRequest,
+    PaneOptionSetRequest, PaneStateClosedReason, PaneStateCursorRequest, PaneStateEventDto,
+    PaneTarget, PaneTargetRef, Request, Response, RmuxError, SelectPaneRequest, SessionName,
+    SetOptionByNameRequest, SetOptionMode, SourceFileRequest, SubscribePaneStateRequest,
+    TerminalSize, UnlinkWindowRequest, WindowTarget,
 };
 
 fn session_name(value: &str) -> SessionName {
@@ -45,6 +46,40 @@ async fn create_session_with_pane(
             .expect("initial pane exists")
     };
     (session, target, pane_id)
+}
+
+async fn create_window_with_pane(
+    handler: &RequestHandler,
+    session: &SessionName,
+    window_index: u32,
+) -> (PaneTarget, PaneId) {
+    let response = handler
+        .handle(Request::NewWindow(Box::new(NewWindowRequest {
+            target: session.clone(),
+            name: None,
+            detached: true,
+            environment: None,
+            command: None,
+            start_directory: None,
+            target_window_index: Some(window_index),
+            insert_at_target: false,
+            process_command: None,
+        })))
+        .await;
+    assert!(matches!(response, Response::NewWindow(_)), "{response:?}");
+
+    let target = PaneTarget::with_window(session.clone(), window_index, 0);
+    let pane_id = {
+        let state = handler.state.lock().await;
+        state
+            .sessions
+            .session(session)
+            .and_then(|session| session.window_at(window_index))
+            .and_then(|window| window.pane(0))
+            .map(|pane| pane.id())
+            .expect("created window pane exists")
+    };
+    (target, pane_id)
 }
 
 async fn subscribe(
@@ -232,44 +267,111 @@ async fn pane_state_cursor_lag_returns_rebased_snapshot() {
 #[tokio::test]
 async fn pane_state_closed_reason_variants_are_delivered_before_end_of_stream() {
     let handler = RequestHandler::new();
-    let (_session, target, pane_id) = create_session_with_pane(&handler, "pane-state-closed").await;
-    let subscription_id = subscribe(&handler, 93, target, false, false).await;
-
-    for reason in [
-        PaneStateClosedReason::Exited,
-        PaneStateClosedReason::DiedKept,
-        PaneStateClosedReason::Killed,
+    for (index, reason) in [
+        ("exited", PaneStateClosedReason::Exited),
+        ("died-kept", PaneStateClosedReason::DiedKept),
+        ("killed", PaneStateClosedReason::Killed),
     ] {
+        let (_session, target, pane_id) =
+            create_session_with_pane(&handler, &format!("pane-state-closed-{index}")).await;
+        let subscription_id = subscribe(&handler, 93, target, false, false).await;
         handler.record_pane_state_change(pane_id, Some(1), PaneStateChange::Closed { reason });
-    }
 
-    match read_cursor(&handler, 93, subscription_id, 0).await {
+        match read_cursor(&handler, 93, subscription_id, 0).await {
+            Response::PaneStateCursor(response) => {
+                assert_eq!(response.events.len(), 1);
+                assert!(matches!(
+                    response.events.as_slice(),
+                    [PaneStateEventDto::Closed {
+                        reason: event_reason,
+                        ..
+                    }] if *event_reason == reason
+                ));
+            }
+            response => panic!("pane-state cursor failed: {response:?}"),
+        }
+
+        match read_cursor(&handler, 93, subscription_id, 1).await {
+            Response::Error(error) => assert!(matches!(
+                error.error,
+                RmuxError::Server(message) if message == "subscription not found"
+            )),
+            response => panic!("closed subscription should be forgotten, got {response:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn duplicate_closed_for_same_pane_is_suppressed_until_reopened() {
+    let handler = RequestHandler::new();
+    let (_session, target, pane_id) =
+        create_session_with_pane(&handler, "pane-state-duplicate-closed").await;
+    let subscription_id = subscribe(&handler, 99, target.clone(), false, false).await;
+
+    handler.record_pane_state_change(
+        pane_id,
+        Some(1),
+        PaneStateChange::Closed {
+            reason: PaneStateClosedReason::DiedKept,
+        },
+    );
+    handler.record_pane_state_change(
+        pane_id,
+        None,
+        PaneStateChange::Closed {
+            reason: PaneStateClosedReason::Killed,
+        },
+    );
+
+    match read_cursor(&handler, 99, subscription_id, 0).await {
         Response::PaneStateCursor(response) => {
-            let reasons = response
-                .events
-                .iter()
-                .map(|event| match event {
-                    PaneStateEventDto::Closed { reason, .. } => *reason,
-                    event => panic!("expected closed event, got {event:?}"),
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(
-                reasons,
-                vec![
-                    PaneStateClosedReason::Exited,
-                    PaneStateClosedReason::DiedKept,
-                    PaneStateClosedReason::Killed,
-                ]
-            );
+            assert_eq!(response.events.len(), 1);
+            assert!(matches!(
+                response.events.as_slice(),
+                [PaneStateEventDto::Closed {
+                    reason: PaneStateClosedReason::DiedKept,
+                    ..
+                }]
+            ));
         }
         response => panic!("pane-state cursor failed: {response:?}"),
     }
 
-    match read_cursor(&handler, 93, subscription_id, 3).await {
-        Response::Error(error) => assert!(
-            matches!(error.error, RmuxError::Server(message) if message == "subscription not found")
-        ),
-        response => panic!("closed subscription should be forgotten, got {response:?}"),
+    handler.reopen_pane_state(pane_id);
+    let after_reopen_revision = handler
+        .pane_state_journal
+        .lock()
+        .expect("pane-state journal lock should not be poisoned")
+        .current_revision();
+    let reopened_subscription_id = subscribe(&handler, 100, target, false, false).await;
+    handler.record_pane_state_change(
+        pane_id,
+        Some(2),
+        PaneStateChange::Closed {
+            reason: PaneStateClosedReason::Killed,
+        },
+    );
+
+    match read_cursor(
+        &handler,
+        100,
+        reopened_subscription_id,
+        after_reopen_revision,
+    )
+    .await
+    {
+        Response::PaneStateCursor(response) => {
+            assert_eq!(response.events.len(), 1);
+            assert!(matches!(
+                response.events.as_slice(),
+                [PaneStateEventDto::Closed {
+                    pane_id: event_pane_id,
+                    reason: PaneStateClosedReason::Killed,
+                    ..
+                }] if *event_pane_id == pane_id
+            ));
+        }
+        response => panic!("pane-state cursor failed: {response:?}"),
     }
 }
 
@@ -388,6 +490,45 @@ async fn pane_option_set_sdk_origin_emits_pane_state_option_event() {
             new_value,
             ..
         } if event_pane_id == pane_id && name == "@d2.sdk" && new_value == "sdk"
+    ));
+}
+
+#[tokio::test]
+async fn pane_option_set_sdk_origin_records_option_event_when_resize_fails() {
+    let handler = RequestHandler::new();
+    let (session, target, pane_id) =
+        create_session_with_pane(&handler, "pane-state-sdk-option-resize-error").await;
+    let subscription_id = subscribe(&handler, 984, target.clone(), false, true).await;
+    {
+        let mut state = handler.state.lock().await;
+        state.fail_next_resize_for_test();
+    }
+
+    let response = handler
+        .handle(Request::PaneOptionSet(PaneOptionSetRequest {
+            target: PaneTargetRef::by_id(session, pane_id),
+            name: "pane-border-status".to_owned(),
+            value: Some("top".to_owned()),
+            mode: SetOptionMode::Replace,
+            unset: false,
+        }))
+        .await;
+    assert!(
+        matches!(response, Response::Error(ErrorResponse { error: RmuxError::Server(ref message) }) if message == "injected pane terminal resize failure"),
+        "{response:?}"
+    );
+
+    let event =
+        expect_single_pane_state_event(read_cursor(&handler, 984, subscription_id, 0).await);
+    assert!(matches!(
+        event,
+        PaneStateEventDto::OptionSet {
+            pane_id: event_pane_id,
+            name,
+            old_value: None,
+            new_value,
+            ..
+        } if event_pane_id == pane_id && name == "pane-border-status" && new_value == "top"
     ));
 }
 
@@ -605,32 +746,7 @@ async fn kill_window_emits_closed_for_pane_state_subscribers() {
     let handler = RequestHandler::new();
     let (session, _initial_target, _initial_pane_id) =
         create_session_with_pane(&handler, "pane-state-kill-window").await;
-    let response = handler
-        .handle(Request::NewWindow(Box::new(NewWindowRequest {
-            target: session.clone(),
-            name: None,
-            detached: true,
-            environment: None,
-            command: None,
-            start_directory: None,
-            target_window_index: None,
-            insert_at_target: false,
-            process_command: None,
-        })))
-        .await;
-    assert!(matches!(response, Response::NewWindow(_)), "{response:?}");
-
-    let target = PaneTarget::with_window(session.clone(), 1, 0);
-    let pane_id = {
-        let state = handler.state.lock().await;
-        state
-            .sessions
-            .session(&session)
-            .and_then(|session| session.window_at(1))
-            .and_then(|window| window.pane(0))
-            .map(|pane| pane.id())
-            .expect("second window pane exists")
-    };
+    let (target, pane_id) = create_window_with_pane(&handler, &session, 1).await;
     let subscription_id = subscribe(&handler, 96, target, false, false).await;
 
     let response = handler
@@ -642,6 +758,78 @@ async fn kill_window_emits_closed_for_pane_state_subscribers() {
     assert!(matches!(response, Response::KillWindow(_)), "{response:?}");
 
     assert_closed_event(&handler, 96, subscription_id, pane_id).await;
+}
+
+#[tokio::test]
+async fn link_window_replacement_emits_closed_for_replaced_pane_state_subscribers() {
+    let handler = RequestHandler::new();
+    let (alpha, _alpha_target, _alpha_pane_id) =
+        create_session_with_pane(&handler, "pane-state-link-source").await;
+    let (beta, beta_target, beta_pane_id) =
+        create_session_with_pane(&handler, "pane-state-link-dest").await;
+    let subscription_id = subscribe(&handler, 101, beta_target, false, false).await;
+
+    let response = handler
+        .handle(Request::LinkWindow(LinkWindowRequest {
+            source: WindowTarget::with_window(alpha, 0),
+            target: WindowTarget::with_window(beta, 0),
+            after: false,
+            before: false,
+            kill_destination: true,
+            detached: true,
+        }))
+        .await;
+    assert!(matches!(response, Response::LinkWindow(_)), "{response:?}");
+
+    assert_closed_event(&handler, 101, subscription_id, beta_pane_id).await;
+}
+
+#[tokio::test]
+async fn move_window_replacement_emits_closed_for_replaced_pane_state_subscribers() {
+    let handler = RequestHandler::new();
+    let (alpha, _alpha_target, _alpha_pane_id) =
+        create_session_with_pane(&handler, "pane-state-move-source").await;
+    let (_source_target, _source_pane_id) = create_window_with_pane(&handler, &alpha, 1).await;
+    let (beta, beta_target, beta_pane_id) =
+        create_session_with_pane(&handler, "pane-state-move-dest").await;
+    let subscription_id = subscribe(&handler, 102, beta_target, false, false).await;
+
+    let response = handler
+        .handle(Request::MoveWindow(MoveWindowRequest {
+            source: Some(WindowTarget::with_window(alpha, 1)),
+            target: MoveWindowTarget::Window(WindowTarget::with_window(beta, 0)),
+            renumber: false,
+            kill_destination: true,
+            detached: true,
+            after: false,
+            before: false,
+        }))
+        .await;
+    assert!(matches!(response, Response::MoveWindow(_)), "{response:?}");
+
+    assert_closed_event(&handler, 102, subscription_id, beta_pane_id).await;
+}
+
+#[tokio::test]
+async fn unlink_window_kill_if_last_emits_closed_for_removed_pane_state_subscribers() {
+    let handler = RequestHandler::new();
+    let (session, _initial_target, _initial_pane_id) =
+        create_session_with_pane(&handler, "pane-state-unlink-last").await;
+    let (target, pane_id) = create_window_with_pane(&handler, &session, 1).await;
+    let subscription_id = subscribe(&handler, 103, target, false, false).await;
+
+    let response = handler
+        .handle(Request::UnlinkWindow(UnlinkWindowRequest {
+            target: WindowTarget::with_window(session, 1),
+            kill_if_last: true,
+        }))
+        .await;
+    assert!(
+        matches!(response, Response::UnlinkWindow(_)),
+        "{response:?}"
+    );
+
+    assert_closed_event(&handler, 103, subscription_id, pane_id).await;
 }
 
 #[tokio::test]

@@ -205,19 +205,41 @@ async fn list_panes_activity_sort_lists_newest_activity_first() {
             .expect("second pane exists")
     };
 
-    sleep(Duration::from_secs(1)).await;
-    handler
-        .handle_pane_alert_event(PaneAlertEvent {
-            session_name: session.clone(),
-            pane_id: second_pane_id,
-            bell_count: 0,
-            title_changed: false,
-            title_change: None,
-            clipboard_set: false,
-            queue_activity_alert: false,
-            generation: None,
-        })
-        .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        handler
+            .handle_pane_alert_event(PaneAlertEvent {
+                session_name: session.clone(),
+                pane_id: second_pane_id,
+                bell_count: 0,
+                title_changed: false,
+                title_change: None,
+                clipboard_set: false,
+                queue_activity_alert: false,
+                generation: None,
+            })
+            .await;
+        let (first_activity, second_activity) = {
+            let state = handler.state.lock().await;
+            let window = state
+                .sessions
+                .session(&session)
+                .and_then(|session| session.window_at(0))
+                .expect("window exists");
+            (
+                window.pane(0).expect("first pane exists").activity_at(),
+                window.pane(1).expect("second pane exists").activity_at(),
+            )
+        };
+        if second_activity > first_activity {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for pane activity to advance; first={first_activity}, second={second_activity}"
+        );
+        sleep(Duration::from_millis(25)).await;
+    }
 
     let stdout = list_stdout(
         handler

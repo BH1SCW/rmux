@@ -9,9 +9,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 
-const LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(180);
+const LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(600);
+const ACCESS_DENIED_RETRY_TIMEOUT: Duration = Duration::from_secs(2);
 const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const LNK1104_RETRY_LIMIT: usize = 3;
+const PROCESS_BINARY_STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 #[allow(dead_code)]
 const PRIVATE_TARGET_DIR: &str = "rmux-windows-smoke-build";
 #[allow(dead_code)]
@@ -22,8 +24,9 @@ pub(crate) struct WindowsCargoBuildGuard {
     path: PathBuf,
 }
 
-pub(crate) fn acquire() -> io::Result<WindowsCargoBuildGuard> {
-    let path = std::env::temp_dir().join("rmux-windows-cargo-build.lock");
+pub(crate) fn acquire(parent_target_dir: &Path) -> io::Result<WindowsCargoBuildGuard> {
+    fs::create_dir_all(parent_target_dir)?;
+    let path = parent_target_dir.join("rmux-windows-cargo-build.lock");
     let started = Instant::now();
     loop {
         let mut options = fs::OpenOptions::new();
@@ -38,19 +41,30 @@ pub(crate) fn acquire() -> io::Result<WindowsCargoBuildGuard> {
                     path,
                 });
             }
-            Err(error) if is_lock_contention(&error) => {
-                if started.elapsed() >= LOCK_WAIT_TIMEOUT {
+            Err(error) => {
+                let Some(retry_timeout) = lock_retry_timeout(&error) else {
+                    return Err(error);
+                };
+                if started.elapsed() >= retry_timeout {
+                    if is_share_violation(&error) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!(
+                                "timed out waiting for Windows cargo build lock '{}'",
+                                path.display()
+                            ),
+                        ));
+                    }
                     return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
+                        error.kind(),
                         format!(
-                            "timed out waiting for Windows cargo build lock '{}'",
-                            path.display()
+                            "failed to acquire Windows cargo build lock '{}': {error}",
+                            path.display(),
                         ),
                     ));
                 }
                 thread::sleep(LOCK_POLL_INTERVAL);
             }
-            Err(error) => return Err(error),
         }
     }
 }
@@ -67,6 +81,7 @@ pub(crate) fn copy_binary_for_current_process(
 ) -> io::Result<PathBuf> {
     let destination_dir = parent_target_dir.join("debug").join(PROCESS_BINARY_DIR);
     fs::create_dir_all(&destination_dir)?;
+    cleanup_stale_process_binaries(&destination_dir);
 
     let suffix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -111,8 +126,43 @@ pub(crate) fn emit_command_output(output: &process::Output) -> io::Result<()> {
     Ok(())
 }
 
-fn is_lock_contention(error: &io::Error) -> bool {
-    matches!(error.raw_os_error(), Some(32 | 33)) || error.kind() == io::ErrorKind::PermissionDenied
+fn lock_retry_timeout(error: &io::Error) -> Option<Duration> {
+    match error.raw_os_error() {
+        Some(32 | 33) => Some(LOCK_WAIT_TIMEOUT),
+        Some(5) => Some(ACCESS_DENIED_RETRY_TIMEOUT),
+        _ => None,
+    }
+}
+
+fn is_share_violation(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(32 | 33))
+}
+
+fn cleanup_stale_process_binaries(destination_dir: &Path) {
+    let Ok(entries) = fs::read_dir(destination_dir) else {
+        return;
+    };
+    let current_process_prefix = format!("rmux-{}-", process::id());
+    let stale_cutoff = SystemTime::now()
+        .checked_sub(PROCESS_BINARY_STALE_AFTER)
+        .unwrap_or(UNIX_EPOCH);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !file_name.starts_with("rmux-") || !file_name.ends_with(".exe") {
+            continue;
+        }
+        let same_process_copy = file_name.starts_with(&current_process_prefix);
+        let old_enough = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| modified <= stale_cutoff);
+        if same_process_copy || old_enough {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 fn output_contains_lnk1104(output: &process::Output) -> bool {

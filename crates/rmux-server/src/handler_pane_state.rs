@@ -58,7 +58,7 @@ impl RequestHandler {
                 entry.insert((generation, state));
             }
             std::collections::hash_map::Entry::Occupied(mut entry)
-                if entry.get().0 != generation =>
+                if generation > entry.get().0 =>
             {
                 entry.insert((generation, state));
             }
@@ -286,15 +286,19 @@ impl RequestHandler {
         let closes_pane = matches!(change, PaneStateChange::Closed { .. });
         {
             let mut journal = self.lock_pane_state_journal();
-            journal.push(pane_id, generation, change);
-            if closes_pane {
-                journal.mark_pane_closed(pane_id);
+            if closes_pane && !journal.mark_pane_closed(pane_id) {
+                return;
             }
+            journal.push(pane_id, generation, change);
         }
         if closes_pane {
             self.remove_foreground_state_cache(pane_id);
         }
         self.pane_state_notify.notify_waiters();
+    }
+
+    pub(in crate::handler) fn reopen_pane_state(&self, pane_id: PaneId) {
+        self.lock_pane_state_journal().reopen_pane(pane_id);
     }
 
     pub(in crate::handler) fn record_panes_closed_as_killed(&self, pane_ids: &[PaneId]) {
@@ -637,6 +641,23 @@ mod tests {
             foreground_change_from_previous(Some(previous), 3, &new_state),
             Some(old_state)
         );
+    }
+
+    #[test]
+    fn stale_foreground_seed_does_not_replace_newer_generation() {
+        let handler = RequestHandler::new();
+        let pane_id = PaneId::new(8);
+        let old_state = foreground_state(10, "cmd", "C:/old");
+        let new_state = foreground_state(10, "cmd", "C:/new");
+        let latest_state = foreground_state(10, "cmd", "C:/latest");
+
+        handler.seed_foreground_state_cache(pane_id, 5, new_state.clone());
+        handler.seed_foreground_state_cache(pane_id, 4, old_state);
+        let previous = handler
+            .replace_foreground_state_cache(pane_id, 5, latest_state)
+            .expect("newer baseline should survive stale seed");
+
+        assert_eq!(previous, (5, new_state));
     }
 
     #[test]

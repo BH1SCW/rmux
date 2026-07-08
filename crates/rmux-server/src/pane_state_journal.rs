@@ -1,6 +1,6 @@
 //! Revisioned pane-state event journal for SDK streams.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use rmux_core::events::{SubscriptionLimitError, SubscriptionLimits};
 use rmux_core::PaneId;
@@ -128,6 +128,7 @@ pub(crate) struct PaneStateJournal {
     records: VecDeque<PaneStateRecord>,
     evicted_revisions: HashMap<PaneId, EvictedPaneStateRevisions>,
     subscriptions: HashMap<PaneStateSubscriptionId, PaneStateSubscription>,
+    closed_panes: HashSet<PaneId>,
 }
 
 impl Default for PaneStateJournal {
@@ -150,6 +151,7 @@ impl PaneStateJournal {
             records: VecDeque::new(),
             evicted_revisions: HashMap::new(),
             subscriptions: HashMap::new(),
+            closed_panes: HashSet::new(),
         }
     }
 
@@ -195,7 +197,9 @@ impl PaneStateJournal {
         let connection_count = self
             .subscriptions
             .values()
-            .filter(|subscription| subscription.connection_id == connection_id)
+            .filter(|subscription| {
+                subscription.connection_id == connection_id && !subscription.closed
+            })
             .count();
         if connection_count >= self.limits.max_per_connection() {
             return Err(SubscriptionLimitError::PerConnection {
@@ -206,7 +210,7 @@ impl PaneStateJournal {
         let pane_count = self
             .subscriptions
             .values()
-            .filter(|subscription| subscription.pane_id == pane_id)
+            .filter(|subscription| subscription.pane_id == pane_id && !subscription.closed)
             .count();
         if pane_count >= self.limits.max_per_pane() {
             return Err(SubscriptionLimitError::PerPane {
@@ -261,12 +265,18 @@ impl PaneStateJournal {
         self.subscriptions.remove(&subscription_id).is_some()
     }
 
-    pub(crate) fn mark_pane_closed(&mut self, pane_id: PaneId) {
+    pub(crate) fn mark_pane_closed(&mut self, pane_id: PaneId) -> bool {
+        let newly_closed = self.closed_panes.insert(pane_id);
         for subscription in self.subscriptions.values_mut() {
             if subscription.pane_id == pane_id {
                 subscription.closed = true;
             }
         }
+        newly_closed
+    }
+
+    pub(crate) fn reopen_pane(&mut self, pane_id: PaneId) {
+        self.closed_panes.remove(&pane_id);
     }
 
     pub(crate) fn foreground_subscription_count(&self) -> usize {
@@ -695,6 +705,35 @@ mod tests {
             journal.read_after(7, subscription, 1, 16, &mut Vec::new()),
             Err("subscription not found")
         );
+    }
+
+    #[test]
+    fn closed_subscriptions_do_not_count_against_limits() {
+        let mut journal = PaneStateJournal::with_limits(
+            8,
+            SubscriptionLimits::new(1, 1, 16, std::time::Duration::from_secs(60)),
+        );
+        let include = PaneStateInclude {
+            title: false,
+            options: false,
+            foreground: true,
+        };
+        let first = journal
+            .subscribe(7, pane_id(1), include)
+            .expect("first subscription fits the limit");
+        journal.push(
+            pane_id(1),
+            Some(9),
+            PaneStateChange::Closed {
+                reason: PaneStateClosedReason::Killed,
+            },
+        );
+        assert!(journal.mark_pane_closed(pane_id(1)));
+
+        let second = journal
+            .subscribe(7, pane_id(1), include)
+            .expect("closed subscription must not consume connection or pane quota");
+        assert_ne!(second, first);
     }
 
     #[test]
