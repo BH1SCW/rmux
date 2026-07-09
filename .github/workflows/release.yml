@@ -233,7 +233,9 @@ jobs:
           $ErrorActionPreference = "Stop"
           $bin = "target/$env:TARGET/$env:PROFILE_DIR/$env:BINARY"
           & $bin -V
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $bin list-commands | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Windows attach and daemon regression tests
         if: runner.os == 'Windows'
