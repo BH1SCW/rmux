@@ -74,6 +74,7 @@ if ($StaticMatrixSpec) {
         "fzf",
         '$Direct.Returned -eq $Attach.Returned -and $Direct.Returned -eq $Send.Returned',
         '$Results.Count -eq 0',
+        'Windows Ctrl matrix executed no cases (all skipped)',
         'Where-Object { $_.Verdict -eq "NO GO" }',
         "Windows Ctrl matrix found"
     )
@@ -935,6 +936,11 @@ if ($skipped.Count -gt 0) {
 
 if ($Results.Count -eq 0) {
     throw "Windows Ctrl matrix produced no cases"
+}
+
+$executed = @($Results | Where-Object { $_.Verdict -ne "SKIP" })
+if ($executed.Count -eq 0) {
+    throw "Windows Ctrl matrix executed no cases (all skipped); see $md"
 }
 
 $failed = @($Results | Where-Object { $_.Verdict -eq "NO GO" })

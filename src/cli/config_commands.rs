@@ -373,9 +373,11 @@ mod tests {
     }
 
     #[test]
-    fn set_option_unset_pane_overrides_implies_unset_and_window_scope() {
+    fn set_option_unset_pane_overrides_implies_unset_at_session_scope() {
+        // Oracle probe 2026-07-09: plain `set -U` unsets the session copy
+        // only; the pane-override sweep applies only when -w selects a
+        // window scope.
         let session = SessionName::new("alpha").expect("valid session");
-        let window = WindowTarget::with_window(session, 0);
         let resolved = resolve_set_option_args(
             SetOptionCommandKind::SetOption,
             SetOptionArgs {
@@ -396,7 +398,7 @@ mod tests {
         )
         .expect("set-option -U resolves without requiring a value");
 
-        assert_eq!(resolved.scope, OptionScopeSelector::Window(window));
+        assert_eq!(resolved.scope, OptionScopeSelector::Session(session));
         assert!(resolved.unset);
         assert!(resolved.unset_pane_overrides);
         assert_eq!(resolved.value, None);

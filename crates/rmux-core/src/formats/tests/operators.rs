@@ -161,6 +161,38 @@ fn bang_prefix_is_not_a_boolean_modifier() {
 }
 
 #[test]
+fn expression_double_percent_is_a_modulo_alias_like_linux_tmux() {
+    // The Linux glibc oracle evaluates both '%' and '%%' as modulo; the
+    // darwin oracle's BSD strftime doubles '%%' into '%' before the format
+    // parser, so both oracles agree the doubled spelling must evaluate.
+    assert_eq!(render_template("#{e|%%|:5,2}", &StaticWindowValues), "1");
+    assert_eq!(
+        render_template("#{e|%%|f:5,2}", &StaticWindowValues),
+        "1.00"
+    );
+}
+
+#[test]
+fn expression_float_nan_results_render_deterministically() {
+    // Every NaN producer must render "-nan" (Linux deployment oracle), not
+    // the platform-dependent hardware NaN sign.
+    assert_eq!(render_template("#{e|m|f:5,0}", &StaticWindowValues), "-nan");
+    assert_eq!(
+        render_template("#{e|m|f:inf,2}", &StaticWindowValues),
+        "-nan"
+    );
+    assert_eq!(render_template("#{e|/|f:0,0}", &StaticWindowValues), "-nan");
+    assert_eq!(
+        render_template("#{e|-|f:inf,inf}", &StaticWindowValues),
+        "-nan"
+    );
+    assert_eq!(
+        render_template("#{e|*|f:inf,0}", &StaticWindowValues),
+        "-nan"
+    );
+}
+
+#[test]
 fn expression_arithmetic_defaults_to_integer_output() {
     assert_eq!(render_template("#{e|+|:2,3}", &StaticWindowValues), "5");
     assert_eq!(render_template("#{e|-|:2,3}", &StaticWindowValues), "-1");

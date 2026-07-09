@@ -81,7 +81,13 @@ impl Window {
             self.apply_layout_tree();
         }
         self.renumber_panes_by_position(pane_id, previous_active_pane_id);
-        self.mark_pane_active(self.active_pane);
+        // tmux bumps active_point only when the active pane actually
+        // changes (window_set_active_pane): a detached split keeps the
+        // previous pane active without re-stamping it, which is what makes
+        // `list-panes -O activity` inert until a real selection happens.
+        if self.active_pane().map(Pane::id) != previous_active_pane_id {
+            self.mark_pane_active(self.active_pane);
+        }
         self.active_pane
     }
 

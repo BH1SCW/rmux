@@ -168,7 +168,6 @@ struct SetOptionScopeRequest<'a> {
     server: bool,
     window: bool,
     pane: bool,
-    unset_pane_overrides: bool,
     target: Option<&'a TargetSpec>,
 }
 
@@ -181,7 +180,6 @@ impl<'a> SetOptionScopeRequest<'a> {
             server: args.server,
             window: args.window,
             pane: args.pane,
-            unset_pane_overrides: args.unset_pane_overrides,
             target: args.target.as_ref(),
         }
     }
@@ -199,7 +197,7 @@ fn resolve_set_option_scope(
         .is_some_and(|base| base.starts_with('@'));
     let supports_scope =
         |scope: &OptionScopeSelector| option_name_supports_scope(request.option, scope);
-    let window = request.window || request.unset_pane_overrides || force_window;
+    let window = request.window || force_window;
 
     if request.pane
         && !request.server
@@ -272,11 +270,11 @@ fn resolve_set_option_scope(
         }
     }
 
-    if request.global && request.pane && !request.unset_pane_overrides && !force_window {
+    if request.global && request.pane && !force_window {
         return Ok(OptionScopeSelector::WindowGlobal.into());
     }
 
-    if request.pane && !request.unset_pane_overrides {
+    if request.pane {
         let target = match request.target {
             Some(target) => resolver.resolve_target(target, ResolveTargetType::Pane)?,
             None => Target::Pane(resolver.current_pane(request.command.command_name())?),

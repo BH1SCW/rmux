@@ -44,9 +44,9 @@ fn numeric_operation(operator: &str, left: &str, right: &str) -> Option<f64> {
         "-" => left - right,
         "*" => left * right,
         "/" => left / right,
-        "m" | "%" => {
+        "m" | "%" | "%%" => {
             if right == 0.0 {
-                negative_nan()
+                f64::NAN
             } else {
                 left % right
             }
@@ -56,7 +56,7 @@ fn numeric_operation(operator: &str, left: &str, right: &str) -> Option<f64> {
 }
 
 fn integer_operation(operator: &str, left: &str, right: &str) -> Option<String> {
-    if !matches!(operator, "+" | "-" | "*" | "/" | "m" | "%") {
+    if !matches!(operator, "+" | "-" | "*" | "/" | "m" | "%" | "%%") {
         return None;
     }
 
@@ -67,7 +67,11 @@ fn integer_operation(operator: &str, left: &str, right: &str) -> Option<String> 
         "-" => left - right,
         "*" => left * right,
         "/" => left / right,
-        "m" | "%" => left % right,
+        // Both spellings reach the operator on glibc; on the darwin oracle
+        // BSD strftime consumes a lone '%' upstream and doubles '%%' into
+        // '%', so accepting both matches the Linux oracle end-to-end and the
+        // darwin oracle's post-strftime behavior.
+        "m" | "%" | "%%" => left % right,
         _ => return None,
     };
     Some(integer_result(value))
@@ -96,11 +100,7 @@ fn arithmetic_operand(value: &str) -> Option<f64> {
 }
 
 fn comparison_operand(value: &str) -> Option<f64> {
-    let value = parse_number(value)?;
-    if value.is_finite() && value > i64::MIN as f64 && value < i64::MAX as f64 {
-        return Some((value as i64) as f64);
-    }
-    Some(i64::MIN as f64)
+    arithmetic_operand(value)
 }
 
 fn parse_number(value: &str) -> Option<f64> {
@@ -181,14 +181,11 @@ fn bool_string(value: bool) -> String {
 
 fn format_float_value(value: f64, precision: usize) -> String {
     if value.is_nan() {
-        if value.is_sign_negative() {
-            return "-nan".to_owned();
-        }
-        return "nan".to_owned();
+        // All NaN results render as "-nan": the Linux x86_64 deployment
+        // oracle prints "-nan" (glibc + SSE quiet-NaN sign), and normalizing
+        // every NaN producer (modulo-by-zero, inf-inf, 0/0, ...) keeps RMUX
+        // output identical across CPUs, unlike raw hardware NaN signs.
+        return "-nan".to_owned();
     }
     format!("{value:.precision$}")
-}
-
-fn negative_nan() -> f64 {
-    f64::from_bits(0xfff8_0000_0000_0000)
 }
