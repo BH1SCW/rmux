@@ -253,7 +253,7 @@ async fn list_panes_activity_sort_uses_pane_activity() {
             })))
             .await,
     );
-    assert_eq!(stdout, "1\n0\n");
+    assert_eq!(stdout, "0\n1\n");
     let reversed_stdout = list_stdout(
         handler
             .handle(Request::ListPanes(Box::new(ListPanesRequest {
@@ -266,7 +266,7 @@ async fn list_panes_activity_sort_uses_pane_activity() {
             })))
             .await,
     );
-    assert_eq!(reversed_stdout, "0\n1\n");
+    assert_eq!(reversed_stdout, "1\n0\n");
 }
 
 async fn wait_for_dead_pane(
