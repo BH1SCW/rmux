@@ -67,22 +67,23 @@ fn set_option_unset_scope_matrix_matches_tmux() -> Result<(), Box<dyn Error>> {
         ])?;
         Ok(())
     };
-    let values = |harness: &CrossPlatformHarness| -> Result<(String, String, String), Box<dyn Error>> {
-        Ok((
-            harness
-                .stdout(["show-options", "-qv", "-t", "alpha", "@agent.state"])?
-                .trim_end()
-                .to_owned(),
-            harness
-                .stdout(["show-options", "-wqv", "-t", "alpha:0", "@agent.state"])?
-                .trim_end()
-                .to_owned(),
-            harness
-                .stdout(["show-options", "-pqv", "-t", "alpha:0.0", "@agent.state"])?
-                .trim_end()
-                .to_owned(),
-        ))
-    };
+    let values =
+        |harness: &CrossPlatformHarness| -> Result<(String, String, String), Box<dyn Error>> {
+            Ok((
+                harness
+                    .stdout(["show-options", "-qv", "-t", "alpha", "@agent.state"])?
+                    .trim_end()
+                    .to_owned(),
+                harness
+                    .stdout(["show-options", "-wqv", "-t", "alpha:0", "@agent.state"])?
+                    .trim_end()
+                    .to_owned(),
+                harness
+                    .stdout(["show-options", "-pqv", "-t", "alpha:0.0", "@agent.state"])?
+                    .trim_end()
+                    .to_owned(),
+            ))
+        };
 
     set_all(&harness)?;
     harness.success(["set-option", "-U", "-t", "alpha", "@agent.state"])?;
