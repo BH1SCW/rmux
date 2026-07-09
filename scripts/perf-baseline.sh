@@ -1,6 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Mirror of perf-bench.sh: hashed host fingerprint so the gate can enforce the
+# comparator only on the machine that recorded the baseline.
+rmux_perf_host_fingerprint() {
+    if [ -n "${RMUX_PERF_HOST_FINGERPRINT:-}" ]; then
+        printf '%s' "$RMUX_PERF_HOST_FINGERPRINT"
+        return
+    fi
+    local identity
+    if [ -r /etc/machine-id ]; then
+        identity="machine-id:$(cat /etc/machine-id)"
+    else
+        identity="hostname:$(hostname)"
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+        printf '%s' "$identity" | sha256sum | cut -c1-16
+    else
+        printf '%s' "$identity" | shasum -a 256 | cut -c1-16
+    fi
+}
+
 iterations=30
 line_count=10000
 binary=""
@@ -191,6 +211,7 @@ tmux_version="$(command_or_unknown unavailable tmux -V)"
 platform="$(uname -s | tr '[:upper:]' '[:lower:]')"
 kernel="$(uname -r)"
 machine="$(uname -m)"
+host_fingerprint="$(rmux_perf_host_fingerprint)"
 cpu_governor="unknown"
 if [ -r /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]; then
     cpu_governor="$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor)"
@@ -228,8 +249,8 @@ target_json_line() {
     printf '  "timestamp": %s,\n' "$(json_string "$(date -u +%Y-%m-%dT%H:%M:%SZ)")"
     printf '  "git": {"branch":%s,"commit":%s,"describe":%s},\n' \
         "$(json_string "$git_branch")" "$(json_string "$git_commit")" "$(json_string "$git_describe")"
-    printf '  "environment": {"platform":%s,"kernel":%s,"machine":%s,"rustc":%s,"rustc_verbose":%s,"toolchain":%s,"allocator":%s,"cpu_governor":%s},\n' \
-        "$(json_string "$platform")" "$(json_string "$kernel")" "$(json_string "$machine")" \
+    printf '  "environment": {"platform":%s,"kernel":%s,"machine":%s,"host_fingerprint":%s,"rustc":%s,"rustc_verbose":%s,"toolchain":%s,"allocator":%s,"cpu_governor":%s},\n' \
+        "$(json_string "$platform")" "$(json_string "$kernel")" "$(json_string "$machine")" "$(json_string "$host_fingerprint")" \
         "$(json_string "$rustc_version")" "$(json_string "$rustc_verbose")" \
         "$(json_string "$toolchain")" "$(json_string "$allocator")" "$(json_string "$cpu_governor")"
     printf '  "versions": {"rmux":%s,"tmux":%s,"rustc":%s},\n' \

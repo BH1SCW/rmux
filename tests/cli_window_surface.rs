@@ -210,6 +210,84 @@ fn detached_splits_leave_activity_order_and_last_pane_untouched_like_tmux(
 }
 
 #[test]
+fn pane_transfers_and_zoomed_detached_splits_keep_tmux_activity_semantics(
+) -> Result<(), Box<dyn Error>> {
+    // Oracle probes 2026-07-10 (pinned tmux 3.7b): a non-detached join-pane
+    // stamps the moved pane's active_point (it sorts last in
+    // `list-panes -O activity`), a non-detached cross-window swap-pane
+    // stamps the arriving pane in both windows, and `split-window -d -Z`
+    // zooms the window around the still-active pane without changing the
+    // active pane, fabricating a last pane, or advancing any active_point.
+    let _guard = window_surface_guard();
+    let harness = CliHarness::new("pane-transfer-activity-semantics")?;
+    let _daemon = harness.start_hidden_daemon()?;
+
+    let activity = |target: &str| -> Result<Vec<String>, Box<dyn Error>> {
+        let output = harness.run(&[
+            "list-panes",
+            "-t",
+            target,
+            "-O",
+            "activity",
+            "-F",
+            "#{pane_index}",
+        ])?;
+        assert_eq!(output.status.code(), Some(0));
+        assert!(stderr(&output).is_empty());
+        Ok(stdout(&output).lines().map(str::to_owned).collect())
+    };
+
+    // Non-detached join-pane stamps the moved pane.
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
+    assert_success(&harness.run(&["new-window", "-d", "-t", "alpha:1"])?);
+    assert_success(&harness.run(&["split-window", "-d", "-t", "alpha:0.0"])?);
+    assert_success(&harness.run(&["join-pane", "-s", "alpha:1.0", "-t", "alpha:0.0"])?);
+    assert_eq!(activity("alpha:0")?, ["0", "2", "1"]);
+    let active = harness.run(&["display-message", "-t", "alpha:0", "-p", "#{pane_index}"])?;
+    assert_eq!(stdout(&active).trim_end(), "1");
+
+    // Non-detached cross-window swap-pane stamps the arriving pane on both
+    // sides.
+    assert_success(&harness.run(&["new-session", "-d", "-s", "beta"])?);
+    assert_success(&harness.run(&["new-window", "-d", "-t", "beta:1"])?);
+    assert_success(&harness.run(&["split-window", "-d", "-t", "beta:0.0"])?);
+    assert_success(&harness.run(&["split-window", "-d", "-t", "beta:1.0"])?);
+    assert_success(&harness.run(&["select-pane", "-t", "beta:0.1"])?);
+    assert_success(&harness.run(&["select-pane", "-t", "beta:0.0"])?);
+    assert_success(&harness.run(&["swap-pane", "-s", "beta:0.1", "-t", "beta:1.1"])?);
+    assert_eq!(activity("beta:0")?, ["0", "1"]);
+    assert_eq!(activity("beta:1")?, ["0", "1"]);
+    let active = harness.run(&["display-message", "-t", "beta:0", "-p", "#{pane_index}"])?;
+    assert_eq!(stdout(&active).trim_end(), "1");
+    let active = harness.run(&["display-message", "-t", "beta:1", "-p", "#{pane_index}"])?;
+    assert_eq!(stdout(&active).trim_end(), "1");
+
+    // split -d -Z zooms around the still-active pane with no activation
+    // side effects (the preserve_zoom anchor used to re-select its target).
+    assert_success(&harness.run(&["new-session", "-d", "-s", "gamma"])?);
+    assert_success(&harness.run(&["split-window", "-d", "-t", "gamma:0.0"])?);
+    assert_success(&harness.run(&["split-window", "-d", "-Z", "-t", "gamma:0.1"])?);
+    let zoomed = harness.run(&[
+        "display-message",
+        "-t",
+        "gamma:0",
+        "-p",
+        "#{window_zoomed_flag} #{pane_index}",
+    ])?;
+    assert_eq!(stdout(&zoomed).trim_end(), "1 0");
+    assert_eq!(activity("gamma:0")?, ["0", "1", "2"]);
+    let last_pane = harness.run(&["select-pane", "-l", "-t", "gamma:0.0"])?;
+    assert_eq!(last_pane.status.code(), Some(1));
+    assert!(
+        stderr(&last_pane).contains("no last pane"),
+        "zoomed detached split must not create a last pane, got: {}",
+        stderr(&last_pane)
+    );
+
+    Ok(())
+}
+
+#[test]
 fn new_window_detached_keeps_session_target_commands_on_the_current_window(
 ) -> Result<(), Box<dyn Error>> {
     let _guard = window_surface_guard();

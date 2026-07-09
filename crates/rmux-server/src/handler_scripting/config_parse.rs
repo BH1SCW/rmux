@@ -270,10 +270,13 @@ impl SetOptionFlags {
                 'F' => self.format = true,
                 'o' => self.only_if_unset = true,
                 'u' => self.unset = true,
+                // -U is an unset modifier, not a scope selector: plain
+                // `set -U` targets the session copy (oracle 2026-07-09) and
+                // -p/-w keep their own precedence when combined with it, so
+                // clusters such as -qU or -gU must not coerce window scope.
                 'U' => {
                     self.unset_pane_overrides = true;
                     self.unset = true;
-                    self.select_window();
                 }
                 _ => return Err(unsupported_flag(command_name, &format!("-{flag}"))),
             }

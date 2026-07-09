@@ -3,6 +3,27 @@ set -euo pipefail
 
 export LC_ALL=C
 
+# Stable, non-identifying host fingerprint so perf comparisons only enforce
+# against a baseline recorded on the same machine (RMUX_PERF_HOST_FINGERPRINT
+# overrides for tests). Hashed so no hostname or machine id lands in git.
+rmux_perf_host_fingerprint() {
+    if [ -n "${RMUX_PERF_HOST_FINGERPRINT:-}" ]; then
+        printf '%s' "$RMUX_PERF_HOST_FINGERPRINT"
+        return
+    fi
+    local identity
+    if [ -r /etc/machine-id ]; then
+        identity="machine-id:$(cat /etc/machine-id)"
+    else
+        identity="hostname:$(hostname)"
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+        printf '%s' "$identity" | sha256sum | cut -c1-16
+    else
+        printf '%s' "$identity" | shasum -a 256 | cut -c1-16
+    fi
+}
+
 iterations=30
 line_count=10000
 binary=""
@@ -525,6 +546,8 @@ markdown_path="$output_dir/unix-$timestamp.txt"
     printf '  "schema": 1,\n'
     printf '  "timestamp": "%s",\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     printf '  "platform": "%s",\n' "$(uname -s | tr '[:upper:]' '[:lower:]')"
+    printf '  "machine": "%s",\n' "$(uname -m)"
+    printf '  "host_fingerprint": "%s",\n' "$(rmux_perf_host_fingerprint)"
     printf '  "binary": "%s",\n' "$binary"
     printf '  "iterations": %s,\n' "$iterations"
     printf '  "line_count": %s,\n' "$line_count"

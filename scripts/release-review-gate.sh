@@ -123,23 +123,58 @@ else
   run_step "perf baseline JSON" \
     bash -c 'test -s "$1" && python3 -m json.tool "$1" >/dev/null' _ "$perf_baseline"
   run_step "perf baseline Lot 9 coverage" python3 scripts/check-perf-baseline.py "$perf_baseline"
-  if [ -z "$perf_current" ]; then
-    if [ "${RMUX_PERF_AUTO_CURRENT:-0}" != "1" ]; then
-      die "RMUX_PERF_CURRENT_JSON is required; set RMUX_PERF_AUTO_CURRENT=1 only for local regenerated-current runs"
-    fi
-    perf_current_dir="$target_dir/perf-current"
-    perf_current_log="$target_dir/perf-current.log"
-    mkdir -p "$perf_current_dir"
-    run_step "perf current benchmark" \
-      bash -c 'set -o pipefail; scripts/perf-bench.sh --output-dir "$1" | tee "$2"' _ \
-        "$perf_current_dir" "$perf_current_log"
-    perf_current="$(awk -F= '/^json=/{print $2}' "$perf_current_log" | tail -n1)"
-    [ -n "$perf_current" ] || die "current perf benchmark did not report a JSON path"
+  # Timings only compare meaningfully on the machine that recorded the
+  # baseline: enforce there, and report an explicit skip on any other host
+  # (GitHub hosted runners included) instead of failing on cross-machine
+  # noise or silently passing on it.
+  baseline_fingerprint="$(python3 -c '
+import json, sys
+payload = json.load(open(sys.argv[1]))
+environment = payload.get("environment") or {}
+print(environment.get("host_fingerprint") or "")
+' "$perf_baseline")"
+  if [ -n "${RMUX_PERF_HOST_FINGERPRINT:-}" ]; then
+    current_fingerprint="$RMUX_PERF_HOST_FINGERPRINT"
+  elif [ -r /etc/machine-id ]; then
+    current_fingerprint="$(printf 'machine-id:%s' "$(cat /etc/machine-id)" | sha256sum | cut -c1-16)"
+  elif command -v sha256sum >/dev/null 2>&1; then
+    current_fingerprint="$(printf 'hostname:%s' "$(hostname)" | sha256sum | cut -c1-16)"
+  else
+    current_fingerprint="$(printf 'hostname:%s' "$(hostname)" | shasum -a 256 | cut -c1-16)"
   fi
-  run_step "perf comparator" \
-    python3 scripts/perf-diff.py "$perf_baseline" "$perf_current" \
-      --fail-on-regression \
-      --json-out "$target_dir/perf-current-diff.json"
+  if [ -z "$baseline_fingerprint" ]; then
+    if [ "$gate_platform" = linux ]; then
+      die "linux perf baseline $perf_baseline has no environment.host_fingerprint; re-record it with the updated scripts/perf-baseline.sh on the linux release machine"
+    fi
+    printf 'perf-comparator=skipped-legacy-%s-baseline-without-host-fingerprint enforcement=same-machine-baseline see=RELEASING.md\n' "$gate_platform"
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then
+      printf '::warning::release-review perf comparator skipped: %s baseline lacks a host fingerprint; re-record it with scripts/perf-baseline.sh on the %s release machine (see RELEASING.md)\n' "$gate_platform" "$gate_platform"
+    fi
+  elif [ "$baseline_fingerprint" != "$current_fingerprint" ]; then
+    printf 'perf-comparator=skipped-host-mismatch baseline-host=%s current-host=%s enforcement=release-machine-only see=RELEASING.md\n' \
+      "$baseline_fingerprint" "$current_fingerprint"
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then
+      printf '::warning::release-review perf comparator skipped: this host did not record the %s baseline; perf regressions are enforced on the release machine before tagging (see RELEASING.md)\n' "$gate_platform"
+    fi
+  else
+    if [ -z "$perf_current" ]; then
+      if [ "${RMUX_PERF_AUTO_CURRENT:-0}" != "1" ]; then
+        die "RMUX_PERF_CURRENT_JSON is required; set RMUX_PERF_AUTO_CURRENT=1 only for local regenerated-current runs"
+      fi
+      perf_current_dir="$target_dir/perf-current"
+      perf_current_log="$target_dir/perf-current.log"
+      mkdir -p "$perf_current_dir"
+      run_step "perf current benchmark" \
+        bash -c 'set -o pipefail; scripts/perf-bench.sh --output-dir "$1" | tee "$2"' _ \
+          "$perf_current_dir" "$perf_current_log"
+      perf_current="$(awk -F= '/^json=/{print $2}' "$perf_current_log" | tail -n1)"
+      [ -n "$perf_current" ] || die "current perf benchmark did not report a JSON path"
+    fi
+    run_step "perf comparator" \
+      python3 scripts/perf-diff.py "$perf_baseline" "$perf_current" \
+        --fail-on-regression \
+        --json-out "$target_dir/perf-current-diff.json"
+  fi
 fi
 run_step "worktree hygiene" scripts/check-worktree-hygiene.sh
 run_step "platform neutrality" scripts/check-platform-neutrality.sh

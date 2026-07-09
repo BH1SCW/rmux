@@ -2707,6 +2707,56 @@ fn set_option_unset_scope_matrix_matches_tmux() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn set_option_unset_clusters_queued_match_tmux() -> Result<(), Box<dyn Error>> {
+    // Oracle probe 2026-07-10 (pinned tmux 3.7b): -U combined with a
+    // non-scope flag in one cluster on the queued path must behave exactly
+    // like the split-token CLI form — `run-shell -C "set -qU"` unsets the
+    // session copy only, and `run-shell -C "set -gU"` unsets the global copy
+    // only. The scripting cluster parser used to coerce window scope for
+    // any cluster containing 'U'.
+    let harness = CliHarness::new("set-option-unset-clusters-queued")?;
+    let mut daemon = harness.start_hidden_daemon()?;
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
+
+    assert_success(&harness.run(&["set-option", "-t", "alpha", "@x", "sv"])?);
+    assert_success(&harness.run(&["set-option", "-w", "-t", "alpha:0", "@x", "wv"])?);
+    assert_success(&harness.run(&["set-option", "-p", "-t", "alpha:0.0", "@x", "pv"])?);
+    assert_success(&harness.run(&["run-shell", "-C", "set-option -qU -t alpha:0.0 @x"])?);
+    let session = harness.run(&["show-options", "-qv", "-t", "alpha", "@x"])?;
+    let window = harness.run(&["show-options", "-wqv", "-t", "alpha:0", "@x"])?;
+    let pane = harness.run(&["show-options", "-pqv", "-t", "alpha:0.0", "@x"])?;
+    assert_eq!(
+        (
+            stdout(&session).trim_end(),
+            stdout(&window).trim_end(),
+            stdout(&pane).trim_end(),
+        ),
+        ("", "wv", "pv"),
+        "queued -qU unsets the session copy only"
+    );
+
+    assert_success(&harness.run(&["set-option", "-g", "@y", "gv"])?);
+    assert_success(&harness.run(&["set-option", "-t", "alpha", "@y", "sv"])?);
+    assert_success(&harness.run(&["set-option", "-w", "-t", "alpha:0", "@y", "wv"])?);
+    assert_success(&harness.run(&["run-shell", "-C", "set-option -gU @y"])?);
+    let global = harness.run(&["show-options", "-gqv", "@y"])?;
+    let session = harness.run(&["show-options", "-qv", "-t", "alpha", "@y"])?;
+    let window = harness.run(&["show-options", "-wqv", "-t", "alpha:0", "@y"])?;
+    assert_eq!(
+        (
+            stdout(&global).trim_end(),
+            stdout(&session).trim_end(),
+            stdout(&window).trim_end(),
+        ),
+        ("", "sv", "wv"),
+        "queued -gU unsets the global copy only"
+    );
+
+    terminate_child(daemon.child_mut())?;
+    Ok(())
+}
+
+#[test]
 fn set_option_explicit_scopes_coerce_known_options_to_natural_table() -> Result<(), Box<dyn Error>>
 {
     let harness = CliHarness::new("set-option-explicit-scope-known-natural")?;
