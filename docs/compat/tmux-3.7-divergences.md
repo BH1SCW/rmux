@@ -365,3 +365,22 @@ Test/fixture: `tests/fixtures/tmux_3_7_round4_evidence.md` records pty probes:
 Inventory impact: attach sequencing compatibility may be advertised for exit
 status and final state, but not for terminal-exit banner bytes on queued attach
 until banner rendering is implemented.
+
+### C-D49: undefined integer expression arithmetic is deterministic
+
+tmux 3.7b evaluates integer expression arithmetic through C conversions from
+floating-point intermediates to `long long`. Non-finite or out-of-range
+intermediates, and integer divide or modulo by zero, are undefined by C and
+can diverge by CPU. RMUX keeps `%` and `m` as modulo aliases, but normalizes
+these undefined integer results to the Linux x86_64 sentinel
+`-9223372036854775808` so release behavior is deterministic across platforms.
+
+Test/fixture: `crates/rmux-core/src/formats/tests/operators.rs` and
+`tests/display_message.rs` cover `%`/`m` aliasing plus the sentinel cases for
+integer divide-by-zero, modulo-by-zero, non-finite operands, and out-of-range
+operands.
+
+Inventory impact: format rendering remains advertised, but compatibility
+claims for expression arithmetic must describe these undefined cases as RMUX's
+deterministic Linux-oracle behavior rather than byte-identical tmux behavior on
+every CPU.

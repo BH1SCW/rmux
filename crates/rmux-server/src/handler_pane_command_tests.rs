@@ -181,7 +181,7 @@ async fn wait_for_pipe_child_count_to_return_to(baseline: usize) {
 }
 
 #[tokio::test]
-async fn list_panes_activity_sort_is_inert_like_tmux() {
+async fn list_panes_activity_sort_uses_pane_activity() {
     let handler = RequestHandler::new();
     let session = session_name("list-panes-activity-sort");
     create_session(&handler, &session).await;
@@ -253,7 +253,7 @@ async fn list_panes_activity_sort_is_inert_like_tmux() {
             })))
             .await,
     );
-    assert_eq!(stdout, "0\n1\n");
+    assert_eq!(stdout, "1\n0\n");
     let reversed_stdout = list_stdout(
         handler
             .handle(Request::ListPanes(Box::new(ListPanesRequest {

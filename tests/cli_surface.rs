@@ -2638,6 +2638,49 @@ fn show_options_global_pane_combination_matches_tmux_scope_precedence() -> Resul
 }
 
 #[test]
+fn set_option_unset_pane_overrides_clears_window_and_pane_user_options(
+) -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("set-option-unset-pane-overrides")?;
+    let mut daemon = harness.start_hidden_daemon()?;
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
+
+    assert_success(&harness.run(&[
+        "set-option",
+        "-w",
+        "-t",
+        "alpha:0",
+        "@agent.state",
+        "window",
+    ])?);
+    assert_success(&harness.run(&[
+        "set-option",
+        "-p",
+        "-t",
+        "alpha:0.0",
+        "@agent.state",
+        "pane",
+    ])?);
+
+    let pane_before = harness.run(&["show-options", "-pqv", "-t", "alpha:0.0", "@agent.state"])?;
+    assert_eq!(stdout(&pane_before), "pane\n");
+
+    assert_success(&harness.run(&["set-option", "-U", "-t", "alpha:0.0", "@agent.state"])?);
+
+    let window_after = harness.run(&["show-options", "-wqv", "-t", "alpha:0", "@agent.state"])?;
+    assert_eq!(window_after.status.code(), Some(0));
+    assert!(stdout(&window_after).is_empty());
+    assert!(stderr(&window_after).is_empty());
+
+    let pane_after = harness.run(&["show-options", "-pqv", "-t", "alpha:0.0", "@agent.state"])?;
+    assert_eq!(pane_after.status.code(), Some(0));
+    assert!(stdout(&pane_after).is_empty());
+    assert!(stderr(&pane_after).is_empty());
+
+    terminate_child(daemon.child_mut())?;
+    Ok(())
+}
+
+#[test]
 fn set_option_explicit_scopes_coerce_known_options_to_natural_table() -> Result<(), Box<dyn Error>>
 {
     let harness = CliHarness::new("set-option-explicit-scope-known-natural")?;
