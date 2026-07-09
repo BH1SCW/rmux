@@ -39,15 +39,14 @@ fn display_message_queued_path_preserves_windows_quoting_and_dollar_anchor(
 
 #[test]
 fn set_option_unset_scope_matrix_matches_tmux() -> Result<(), Box<dyn Error>> {
-    // Oracle probe 2026-07-09 (pinned tmux 3.7b, same matrix as the unix
-    // cli_surface pin): with @agent.state set at session, window, and pane
-    // scopes, plain `set -U` unsets the session copy only; `set -pU` unsets
-    // the pane copy only; `set -wU` unsets the window copy and clears the
-    // window's pane overrides.
+    // Windows twin of cli_surface::set_option_unset_scope_matrix_matches_tmux.
+    // Oracle probe 2026-07-09 (pinned tmux 3.7b): with @agent.state set at
+    // session, window, and pane scopes, plain `set -U` unsets the session
+    // copy only; `set -pU` unsets the pane copy only; `set -wU` unsets the
+    // window copy and clears the window's pane overrides.
     let harness = CrossPlatformHarness::new("windows-set-option-unset-scope-matrix")?;
 
     harness.success(["new-session", "-d", "-s", "alpha"])?;
-
     let set_all = |harness: &CrossPlatformHarness| -> Result<(), Box<dyn Error>> {
         harness.success(["set-option", "-t", "alpha", "@agent.state", "session"])?;
         harness.success([
@@ -70,15 +69,19 @@ fn set_option_unset_scope_matrix_matches_tmux() -> Result<(), Box<dyn Error>> {
     };
     let values =
         |harness: &CrossPlatformHarness| -> Result<(String, String, String), Box<dyn Error>> {
-            let session = harness.stdout(["show-options", "-qv", "-t", "alpha", "@agent.state"])?;
-            let window =
-                harness.stdout(["show-options", "-wqv", "-t", "alpha:0", "@agent.state"])?;
-            let pane =
-                harness.stdout(["show-options", "-pqv", "-t", "alpha:0.0", "@agent.state"])?;
             Ok((
-                session.trim_end().to_owned(),
-                window.trim_end().to_owned(),
-                pane.trim_end().to_owned(),
+                harness
+                    .stdout(["show-options", "-qv", "-t", "alpha", "@agent.state"])?
+                    .trim_end()
+                    .to_owned(),
+                harness
+                    .stdout(["show-options", "-wqv", "-t", "alpha:0", "@agent.state"])?
+                    .trim_end()
+                    .to_owned(),
+                harness
+                    .stdout(["show-options", "-pqv", "-t", "alpha:0.0", "@agent.state"])?
+                    .trim_end()
+                    .to_owned(),
             ))
         };
 
