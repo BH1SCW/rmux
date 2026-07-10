@@ -2,9 +2,7 @@ use std::time::Duration;
 
 use rmux_core::events::{OutputCursorItem, PaneOutputSubscriptionKey};
 use rmux_core::LifecycleEvent;
-use rmux_proto::{
-    OptionName, PaneStateClosedReason, PaneTarget, RmuxError, SessionId, Target, WindowTarget,
-};
+use rmux_proto::{OptionName, PaneStateClosedReason, PaneTarget, RmuxError, Target, WindowTarget};
 
 use super::super::{
     prepare_lifecycle_event, scripting_support::format_context_for_target, RequestHandler,
@@ -42,7 +40,6 @@ enum PaneExitPlan {
     RemoveSession {
         runtime_session_name: rmux_proto::SessionName,
         session_name: rmux_proto::SessionName,
-        session_id: SessionId,
         target: PaneTarget,
         removed_pane_ids: Vec<rmux_core::PaneId>,
         pane_event: super::super::QueuedLifecycleEvent,
@@ -106,7 +103,7 @@ impl RequestHandler {
         })
     }
 
-    async fn handle_pane_exit_event(&self, event: PaneExitEvent) {
+    pub(in crate::handler) async fn handle_pane_exit_event(&self, event: PaneExitEvent) {
         let mut attempts = 0;
         let plan = loop {
             let plan = {
@@ -241,10 +238,21 @@ impl RequestHandler {
                                     "failed to remove exited pane runtime state: {error}"
                                 );
                             }
+                            self.record_pane_state_change(
+                                event.pane_id,
+                                event.generation,
+                                PaneStateChange::Closed {
+                                    reason: PaneStateClosedReason::Exited,
+                                },
+                            );
+                            self.prune_web_panes(&[event.pane_id]);
+                            self.prune_web_session(Some((
+                                target.session_name().clone(),
+                                removed_session.id(),
+                            )));
                             Some(PaneExitPlan::RemoveSession {
                                 runtime_session_name,
                                 session_name: target.session_name().clone(),
-                                session_id: removed_session.id(),
                                 target,
                                 removed_pane_ids: vec![event.pane_id],
                                 pane_event,
@@ -265,6 +273,14 @@ impl RequestHandler {
                                     } else {
                                         let _ = state.hooks.remove_pane(&target);
                                     }
+                                    self.record_pane_state_change(
+                                        event.pane_id,
+                                        event.generation,
+                                        PaneStateChange::Closed {
+                                            reason: PaneStateClosedReason::Exited,
+                                        },
+                                    );
+                                    self.prune_web_panes(&result.removed_pane_ids);
                                     Some(PaneExitPlan::RemovePane {
                                         runtime_session_name,
                                         session_name: target.session_name().clone(),
@@ -301,6 +317,8 @@ impl RequestHandler {
                 None => return,
             }
         };
+
+        self.pause_after_pane_exit_commit().await;
 
         match plan {
             PaneExitPlan::Ignore => {}
@@ -374,13 +392,6 @@ impl RequestHandler {
                 self.forget_pane_snapshot_coalescers(&removed_pane_ids);
                 self.cleanup_exited_pane_output_subscription(&runtime_session_name, event.pane_id)
                     .await;
-                self.record_pane_state_change(
-                    event.pane_id,
-                    event.generation,
-                    PaneStateChange::Closed {
-                        reason: PaneStateClosedReason::Exited,
-                    },
-                );
                 self.emit_prepared(pane_event);
                 if let Some(window_event) = window_event {
                     self.emit_prepared(window_event);
@@ -401,7 +412,6 @@ impl RequestHandler {
             PaneExitPlan::RemoveSession {
                 runtime_session_name,
                 session_name,
-                session_id,
                 target,
                 removed_pane_ids,
                 pane_event,
@@ -409,7 +419,6 @@ impl RequestHandler {
                 session_event,
                 output,
             } => {
-                self.prune_web_session(Some((session_name.clone(), session_id)));
                 self.retain_removed_pane_output(
                     &runtime_session_name,
                     event.pane_id,
@@ -423,13 +432,6 @@ impl RequestHandler {
                 self.forget_pane_snapshot_coalescers(&removed_pane_ids);
                 self.cleanup_exited_pane_output_subscription(&runtime_session_name, event.pane_id)
                     .await;
-                self.record_pane_state_change(
-                    event.pane_id,
-                    event.generation,
-                    PaneStateChange::Closed {
-                        reason: PaneStateClosedReason::Exited,
-                    },
-                );
                 self.exit_attached_session(&session_name).await;
                 self.cancel_session_silence_timers(&session_name).await;
                 self.emit_prepared(pane_event);

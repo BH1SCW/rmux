@@ -305,7 +305,9 @@ impl RequestHandler {
             active_attach.attached_count(&request.target)
         };
         #[cfg(windows)]
-        if format_references_pane_pid(request.format.as_deref()) {
+        if format_references_pane_pid(request.format.as_deref())
+            || format_references_pane_pid(request.filter.as_deref())
+        {
             self.wait_for_windows_deferred_list_pane_pids(
                 &request.target,
                 request.target_window_index,
@@ -426,7 +428,8 @@ fn target_has_starting_pane(state: &HandlerState, target: &Target) -> bool {
             target.session_name(),
             Some(target.window_index()),
         ),
-        Target::Pane(target) => state.pane_is_starting_in_window(
+        Target::Pane(target) => pane_pid_is_pending(
+            state,
             target.session_name(),
             target.window_index(),
             target.pane_index(),
@@ -439,7 +442,7 @@ fn list_session_scope_has_starting_active_pane(state: &HandlerState) -> bool {
     state.sessions.iter().any(|(session_name, session)| {
         let window_index = session.active_window_index();
         session.window().active_pane().is_some_and(|pane| {
-            state.pane_is_starting_in_window(session_name, window_index, pane.index())
+            pane_pid_is_pending(state, session_name, window_index, pane.index())
         })
     })
 }
@@ -448,9 +451,10 @@ fn list_session_scope_has_starting_active_pane(state: &HandlerState) -> bool {
 fn state_has_starting_pane(state: &HandlerState) -> bool {
     state.sessions.iter().any(|(session_name, session)| {
         session.windows().iter().any(|(window_index, window)| {
-            window.panes().iter().any(|pane| {
-                state.pane_is_starting_in_window(session_name, *window_index, pane.index())
-            })
+            window
+                .panes()
+                .iter()
+                .any(|pane| pane_pid_is_pending(state, session_name, *window_index, pane.index()))
         })
     })
 }
@@ -471,10 +475,24 @@ fn list_pane_scope_has_starting_pane(
             target_window_index.is_none_or(|target| target == **window_index)
         })
         .any(|(window_index, window)| {
-            window.panes().iter().any(|pane| {
-                state.pane_is_starting_in_window(session_name, *window_index, pane.index())
-            })
+            window
+                .panes()
+                .iter()
+                .any(|pane| pane_pid_is_pending(state, session_name, *window_index, pane.index()))
         })
+}
+
+#[cfg(windows)]
+fn pane_pid_is_pending(
+    state: &HandlerState,
+    session_name: &rmux_proto::SessionName,
+    window_index: u32,
+    pane_index: u32,
+) -> bool {
+    state.pane_is_starting_in_window(session_name, window_index, pane_index)
+        && state
+            .pane_pid_in_window(session_name, window_index, pane_index)
+            .is_err()
 }
 
 fn display_message_client_is_control_only(error: &RmuxError) -> bool {

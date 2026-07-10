@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::RequestHandler;
+use crate::pane_io::PaneExitEvent;
 use crate::pane_state_journal::{PaneStateChange, PANE_STATE_JOURNAL_CAPACITY};
 use rmux_core::PaneId;
 use rmux_proto::{
@@ -117,6 +118,47 @@ fn move_request(source: WindowTarget, target: WindowTarget) -> Request {
         after: false,
         before: false,
     })
+}
+
+#[tokio::test]
+async fn natural_exit_journals_closed_before_the_removed_pane_becomes_observable() {
+    let handler = Arc::new(RequestHandler::new());
+    let session = create_session(&handler, "a01-natural-exit").await;
+    handler.wait_for_initial_panes_for_test().await;
+    let target = PaneTarget::with_window(session.clone(), 0, 0);
+    let (subscription_id, revision, pane_id) =
+        subscribe(&handler, 1000, target.clone(), false).await;
+    {
+        let mut state = handler.state.lock().await;
+        state
+            .mark_pane_dead_without_exit_details(&target)
+            .expect("mark pane naturally exited");
+    }
+    let pause = handler.install_pane_exit_commit_pause();
+    let exit_handler = Arc::clone(&handler);
+    let exiting = tokio::spawn(async move {
+        exit_handler
+            .handle_pane_exit_event(PaneExitEvent::eof_published(session, pane_id, None))
+            .await;
+    });
+    tokio::time::timeout(Duration::from_secs(1), pause.reached.notified())
+        .await
+        .expect("natural exit reaches post-commit pause");
+
+    match read_cursor(&handler, 1000, subscription_id, revision).await {
+        Response::PaneStateCursor(response) => assert!(matches!(
+            response.events.as_slice(),
+            [PaneStateEventDto::Closed {
+                pane_id: event_pane_id,
+                reason: PaneStateClosedReason::Exited,
+                ..
+            }] if *event_pane_id == pane_id
+        )),
+        response => panic!("natural exit must expose Closed at removal commit: {response:?}"),
+    }
+
+    pause.release.notify_one();
+    exiting.await.expect("natural exit task joins");
 }
 
 #[tokio::test]

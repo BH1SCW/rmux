@@ -10,8 +10,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use super::super::action::{run_attach_action, AttachActionExecutor};
-use super::super::lock_state::AttachLockState;
 use super::*;
+use crate::attach_lock_state::AttachLockState;
 
 #[tokio::test]
 async fn lock_request_runs_action_and_sends_unlock() -> Result<(), Box<dyn std::error::Error>> {

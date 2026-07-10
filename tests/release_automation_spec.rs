@@ -130,7 +130,8 @@ fn release_workflows_bind_perf_and_do_not_mask_snap_or_ctrl_failures() {
         .take(12)
         .any(|line| line.contains("continue-on-error")));
     assert!(release.contains("if-no-files-found: error"));
-    assert!(release.contains("RMUX_WINDOWS_CTRL_MATRIX_EVIDENCE_JSON"));
+    assert!(release.contains("rmux-windows-interactive"));
+    assert!(!release.contains("RMUX_WINDOWS_CTRL_MATRIX_EVIDENCE_JSON"));
     assert!(release.contains("\"-Rmux\", $releaseBin"));
     assert!(
         release.contains("$packageHelper = \"target/$env:TARGET/$env:PROFILE_DIR/rmux-full.exe\"")
@@ -145,6 +146,23 @@ fn release_workflows_bind_perf_and_do_not_mask_snap_or_ctrl_failures() {
     assert!(release.contains("needs.source-gates.outputs.is_prerelease != 'true'"));
     assert!(release.contains("release_args+=(--prerelease)"));
     assert!(release.contains("RPM-GPG-KEY-rmux-repository"));
+    assert_eq!(
+        release.matches("uses: actions/checkout@").count(),
+        6,
+        "every release source checkout must remain covered by this identity assertion"
+    );
+    assert_eq!(release.matches("ref: ${{ github.sha }}").count(), 1);
+    assert_eq!(release.matches("ref: ${{ env.SOURCE_GIT_SHA }}").count(), 5);
+    assert_eq!(
+        release
+            .matches("- name: Verify immutable source checkout")
+            .count(),
+        5
+    );
+    assert!(
+        !release.contains("ref: ${{ env.RELEASE_REF }}"),
+        "mutable release tags must never be used as checkout identities"
+    );
 }
 
 #[test]
@@ -345,7 +363,7 @@ fn rpm_repository_publishes_both_package_and_repodata_key_urls() {
     let gpg = tools.join("gpg");
     fs::write(
         &gpg,
-        "#!/bin/sh\nset -eu\nout=\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = --output ]; then out=$2; shift 2; else shift; fi\ndone\n[ -n \"$out\" ]\nprintf signature > \"$out\"\n",
+        "#!/bin/sh\nset -eu\ncase \" $* \" in\n  *\" --with-colons --fingerprint \"*)\n    last=\n    for arg in \"$@\"; do last=$arg; done\n    case $last in package-key) fpr=PACKAGEFINGERPRINT ;; repository-key) fpr=REPOSITORYFINGERPRINT ;; *) exit 1 ;; esac\n    printf 'fpr:::::::::%s:\\n' \"$fpr\"\n    exit 0\n    ;;\nesac\nout=\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = --output ]; then out=$2; shift 2; else shift; fi\ndone\n[ -n \"$out\" ]\nprintf signature > \"$out\"\n",
     )
     .expect("write fake gpg");
     make_executable(&gpg);
@@ -383,6 +401,34 @@ fn rpm_repository_publishes_both_package_and_repodata_key_urls() {
     ));
     assert!(config.contains("gpgcheck=1"));
     assert!(config.contains("repo_gpgcheck=1"));
+    fs::remove_dir_all(root).expect("remove temp directory");
+}
+
+#[test]
+#[cfg(unix)]
+fn rpm_repository_rejects_reusing_the_package_signing_key() {
+    let root = temp_dir("rpm-repo-same-key");
+    let input = root.join("input");
+    let output = root.join("output");
+    fs::create_dir_all(&input).expect("create RPM input directory");
+    fs::write(input.join("rmux-0.9.0-1.x86_64.rpm"), b"rpm").expect("write fake RPM");
+
+    let result = Command::new(repo_root().join("scripts/generate-rpm-repository.sh"))
+        .args(["--input-dir"])
+        .arg(&input)
+        .args(["--output-dir"])
+        .arg(&output)
+        .args([
+            "--rpm-signing-key",
+            "same-key",
+            "--repo-signing-key",
+            "same-key",
+        ])
+        .current_dir(repo_root())
+        .output()
+        .expect("run RPM repository generator");
+    assert!(!result.status.success());
+    assert!(stderr(&result).contains("signing keys must be distinct"));
     fs::remove_dir_all(root).expect("remove temp directory");
 }
 

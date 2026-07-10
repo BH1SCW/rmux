@@ -29,12 +29,12 @@ use windows_sys::Win32::System::Threading::{
 use crate::ClientError;
 
 use super::action::{AttachAction, AttachActionOutcome};
-use super::lock_state::AttachLockState;
 use super::metrics::AttachMetricsRecorder;
 use super::screen::{
     contains_subslice, AttachScreenTracker, AttachStopDetector, ALT_SCREEN_EXIT_FALLBACK,
     DETACHED_BANNER_PREFIX, EXITED_BANNER,
 };
+use crate::attach_lock_state::AttachLockState;
 
 const ATTACH_OUTPUT_QUEUE_CAPACITY: usize = 64;
 const ATTACH_OUTPUT_PENDING_MAX_BYTES: usize = 4 * 1024 * 1024;

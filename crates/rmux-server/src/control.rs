@@ -5,7 +5,7 @@ use crate::daemon::ShutdownHandle;
 #[cfg(any(unix, windows))]
 use crate::handler::RequestHandler;
 #[cfg(any(unix, windows))]
-use rmux_core::command_parser::{ParsedCommand, ParsedCommands};
+use rmux_core::command_parser::{CommandArgument, ParsedCommand, ParsedCommands};
 #[cfg(any(unix, windows))]
 use rmux_ipc::LocalStream;
 use rmux_proto::SessionName;
@@ -705,10 +705,15 @@ impl Drop for ActiveControlCommand {
 
 #[cfg(any(unix, windows))]
 fn control_commands_abort_on_eof(commands: &ParsedCommands) -> bool {
-    let [command] = commands.commands() else {
-        return false;
-    };
+    commands.commands().iter().any(command_aborts_on_eof)
+}
+
+#[cfg(any(unix, windows))]
+fn command_aborts_on_eof(command: &ParsedCommand) -> bool {
     wait_for_command_aborts_on_eof(command)
+        || command.arguments().iter().any(|argument| {
+            matches!(argument, CommandArgument::Commands(commands) if control_commands_abort_on_eof(commands))
+        })
 }
 
 #[cfg(any(unix, windows))]
@@ -801,10 +806,9 @@ fn consume_control_eof_marker(
     queued_lines: &mut VecDeque<String>,
     queued_input_bytes: &mut usize,
 ) -> bool {
-    let Some(marker_index) = queued_lines
-        .iter()
-        .position(|line| line == CONTROL_STDIN_EOF_MARKER)
-    else {
+    let Some(marker_index) = queued_lines.iter().position(|line| {
+        line == CONTROL_STDIN_EOF_MARKER || line.ends_with(CONTROL_STDIN_EOF_MARKER)
+    }) else {
         return false;
     };
 

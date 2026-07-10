@@ -1,5 +1,5 @@
 use rmux_core::{
-    command_parser::{CommandParseError, ParsedCommand, ParsedCommands},
+    command_parser::{CommandArgument, CommandParseError, ParsedCommand, ParsedCommands},
     command_queue::CommandQueue,
     LifecycleEvent, PaneGeometry, ENVIRON_HIDDEN,
 };
@@ -105,6 +105,8 @@ use self::targets::{
 use super::target_support::requester_environment_pane_id;
 
 const SOURCE_FILE_NESTING_LIMIT: usize = 50;
+pub(in crate::handler) const CONTROL_QUEUE_INSERTED_COMMAND_LIMIT: usize = 1024;
+pub(in crate::handler) const CONTROL_QUEUE_STDOUT_LIMIT: usize = 4 * 1024 * 1024;
 
 impl RequestHandler {
     #[cfg(test)]
@@ -257,8 +259,9 @@ impl RequestHandler {
         let mut source_file_errors = Vec::new();
         let mut execution_errors = Vec::new();
         let mut exit_status = None;
+        let mut inserted_command_count = 0_usize;
 
-        while let Some(item) = queue.pop_front() {
+        'command_queue: while let Some(item) = queue.pop_front() {
             let item_context = contexts
                 .pop_front()
                 .expect("queue item context must stay aligned");
@@ -272,7 +275,12 @@ impl RequestHandler {
                     source_file_error,
                     exit_status: action_exit_status,
                 }) => {
-                    stdout.extend_from_slice(output.stdout());
+                    if let Err(error) = append_queue_stdout(&mut stdout, output.stdout(), mode) {
+                        execution_errors.push(error.clone());
+                        errors.push(error);
+                        exit_status = Some(1);
+                        break 'command_queue;
+                    }
                     if let Some(status) = action_exit_status {
                         exit_status = Some(status);
                     }
@@ -311,7 +319,13 @@ impl RequestHandler {
                     exit_status: action_exit_status,
                 }) => {
                     if let Some(output) = output {
-                        stdout.extend_from_slice(output.stdout());
+                        if let Err(error) = append_queue_stdout(&mut stdout, output.stdout(), mode)
+                        {
+                            execution_errors.push(error.clone());
+                            errors.push(error);
+                            exit_status = Some(1);
+                            break 'command_queue;
+                        }
                     }
                     if let Some(status) = action_exit_status {
                         exit_status = Some(status);
@@ -324,6 +338,22 @@ impl RequestHandler {
                         execution_errors.push(error.clone());
                         errors.push(error);
                     }
+                    let inserted = batches.iter().fold(0_usize, |count, (commands, _)| {
+                        count.saturating_add(parsed_command_count(commands))
+                    });
+                    let next_inserted_count = inserted_command_count.saturating_add(inserted);
+                    if mode == QueueMode::Control
+                        && next_inserted_count > CONTROL_QUEUE_INSERTED_COMMAND_LIMIT
+                    {
+                        let error = RmuxError::Server(format!(
+                            "control command queue inserted too many commands: {next_inserted_count} (maximum {CONTROL_QUEUE_INSERTED_COMMAND_LIMIT})"
+                        ));
+                        execution_errors.push(error.clone());
+                        errors.push(error);
+                        exit_status = Some(1);
+                        break 'command_queue;
+                    }
+                    inserted_command_count = next_inserted_count;
                     for (commands, context) in batches.into_iter().rev() {
                         if let Err(error) = self
                             .apply_parse_time_assignments(requester_pid, &commands)
@@ -761,6 +791,38 @@ fn adjusted_mouse_y_value(event: &AttachedMouseEvent, y: u16) -> u16 {
         Some(0) if y >= event.status_lines => y.saturating_sub(event.status_lines),
         _ => y,
     }
+}
+
+fn append_queue_stdout(
+    stdout: &mut Vec<u8>,
+    bytes: &[u8],
+    mode: QueueMode,
+) -> Result<(), RmuxError> {
+    let next_len = stdout.len().saturating_add(bytes.len());
+    if mode == QueueMode::Control && next_len > CONTROL_QUEUE_STDOUT_LIMIT {
+        return Err(RmuxError::Server(format!(
+            "control command stdout exceeds {CONTROL_QUEUE_STDOUT_LIMIT} bytes"
+        )));
+    }
+    stdout.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn parsed_command_count(commands: &ParsedCommands) -> usize {
+    commands.commands().iter().fold(0_usize, |count, command| {
+        command
+            .arguments()
+            .iter()
+            .fold(
+                count.saturating_add(1),
+                |nested_count, argument| match argument {
+                    CommandArgument::Commands(nested) => {
+                        nested_count.saturating_add(parsed_command_count(nested))
+                    }
+                    CommandArgument::String(_) => nested_count,
+                },
+            )
+    })
 }
 
 fn aggregate_rmux_errors(errors: Vec<RmuxError>) -> Option<RmuxError> {
