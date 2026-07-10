@@ -656,7 +656,11 @@ async fn pane_alert_event_sets_bell_and_activity_flags_and_emits_alert_hooks() {
 #[tokio::test]
 async fn pane_alert_callback_can_be_invoked_from_reader_thread() {
     let handler = RequestHandler::new();
-    let session = create_session(&handler, "alerts-reader-thread").await;
+    // Keep the real pane reader quiescent so this test observes only the
+    // callback invoked below. In particular, an interactive Windows shell can
+    // publish an initial title/activity event concurrently and consume the
+    // one-shot activity alert before the synthetic reader-thread event runs.
+    let session = create_quiet_session(&handler, "alerts-reader-thread").await;
     set_option(
         &handler,
         ScopeSelector::Window(WindowTarget::with_window(session.clone(), 0)),
