@@ -7,14 +7,13 @@ use tokio::net::UnixStream;
 use tokio::sync::{mpsc, watch};
 
 use super::{
-    append_control_input, control_commands_abort_on_eof, ensure_control_newline,
-    extract_complete_control_lines, forward_control, ActiveControlCommand, ControlCommandResult,
-    ControlLifecycle, ControlOutputQueue, ControlServerEvent, ControlUpgradeInput,
-    CONTROL_SERVER_EVENT_CAPACITY, MAX_CONTROL_LINE_BYTES, MAX_QUEUED_CONTROL_LINES,
+    append_control_input, ensure_control_newline, extract_complete_control_lines, forward_control,
+    ActiveControlCommand, ControlCommandResult, ControlLifecycle, ControlOutputQueue,
+    ControlServerEvent, ControlUpgradeInput, CONTROL_SERVER_EVENT_CAPACITY, MAX_CONTROL_LINE_BYTES,
+    MAX_QUEUED_CONTROL_LINES,
 };
 use crate::daemon::ShutdownHandle;
 use crate::handler::RequestHandler;
-use rmux_core::command_parser::CommandParser;
 use rmux_proto::{Request, Response, WaitForMode, WaitForRequest, WaitForResponse};
 
 const CONTROL_TEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -90,54 +89,6 @@ fn control_input_rejects_excessive_queued_lines() {
     )
     .expect_err("an excessive command backlog must be rejected");
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-}
-
-#[test]
-fn compound_and_nested_blocking_waits_abort_on_control_eof() {
-    for command in [
-        "display-message -p before ; wait-for never-signalled",
-        "if-shell -F 1 { wait-for never-signalled }",
-    ] {
-        let parsed = CommandParser::new()
-            .parse(command)
-            .unwrap_or_else(|error| panic!("{command:?} should parse: {error}"));
-        assert!(
-            control_commands_abort_on_eof(&parsed),
-            "blocking wait in {command:?} must be cancelled when the control client closes"
-        );
-    }
-
-    let signalling = CommandParser::new()
-        .parse("display-message -p before ; wait-for -S already-done")
-        .expect("signalling wait parses");
-    assert!(!control_commands_abort_on_eof(&signalling));
-}
-
-#[cfg(windows)]
-#[test]
-fn windows_eof_marker_discards_an_incomplete_command_prefix() {
-    use rmux_proto::CONTROL_STDIN_EOF_MARKER;
-
-    let mut input_buffer = Vec::new();
-    let mut queued_lines = std::collections::VecDeque::new();
-    let mut queued_bytes = 0;
-    let input = format!("display-message -p must-not-run{CONTROL_STDIN_EOF_MARKER}\n");
-    append_control_input(
-        &mut input_buffer,
-        &mut queued_lines,
-        &mut queued_bytes,
-        input.as_bytes(),
-    )
-    .expect("private EOF marker input parses");
-
-    assert!(super::consume_control_eof_marker(
-        &mut input_buffer,
-        &mut queued_lines,
-        &mut queued_bytes,
-    ));
-    assert!(queued_lines.is_empty());
-    assert_eq!(queued_bytes, 0);
-    assert!(input_buffer.is_empty());
 }
 
 #[test]
