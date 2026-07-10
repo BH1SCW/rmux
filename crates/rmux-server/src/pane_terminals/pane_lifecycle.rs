@@ -484,9 +484,6 @@ impl HandlerState {
         };
         debug_assert_eq!(committed_outcome, preview_outcome);
         let removed_pane_ids = committed_outcome.removed_pane_ids().to_vec();
-        for pane_id in committed_outcome.removed_pane_ids() {
-            self.clear_marked_pane_if_id(*pane_id);
-        }
 
         #[cfg(windows)]
         let terminal_pane_ids = committed_outcome
@@ -521,12 +518,16 @@ impl HandlerState {
         if let Err(error) = self.resize_terminals(&session_name) {
             self.restore_session_and_panes_after_resize_error(
                 &session_name,
+                &runtime_session_name,
                 previous_session,
                 removed_terminals,
                 removed_outputs,
                 &error,
             )?;
             return Err(error);
+        }
+        for pane_id in committed_outcome.removed_pane_ids() {
+            self.clear_marked_pane_if_id(*pane_id);
         }
         #[cfg(windows)]
         for pane_id in committed_outcome.removed_pane_ids() {

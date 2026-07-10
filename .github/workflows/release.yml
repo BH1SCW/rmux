@@ -76,7 +76,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
         with:
-          toolchain: stable
+          toolchain: "1.96.1"
           components: clippy, rustfmt
 
       - name: Fetch locked dependencies
@@ -212,7 +212,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
         with:
-          toolchain: stable
+          toolchain: "1.96.1"
           components: clippy
           targets: ${{ matrix.target }}
 
@@ -768,10 +768,14 @@ jobs:
         shell: bash
         run: |
           tag="$RELEASE_REF"
+          scripts/verify-release-tag-protection.sh "$GITHUB_REPOSITORY"
+          scripts/verify-release-ref.sh "$GITHUB_REPOSITORY" "$tag" "$SOURCE_GIT_SHA"
           if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             release_args=(
               "$tag"
               --repo "$GITHUB_REPOSITORY"
+              --verify-tag
+              --target "$SOURCE_GIT_SHA"
               --title "$tag"
               --draft
               --notes "RMUX $PACKAGE_VERSION binary release identity $RELEASE_VERSION."
@@ -795,7 +799,11 @@ jobs:
             echo "No release assets found" >&2
             exit 1
           fi
+          scripts/verify-release-tag-protection.sh "$GITHUB_REPOSITORY"
+          scripts/verify-release-ref.sh "$GITHUB_REPOSITORY" "$tag" "$SOURCE_GIT_SHA"
           gh release upload "$tag" --repo "$GITHUB_REPOSITORY" "${assets[@]}" --clobber
+          scripts/verify-release-tag-protection.sh "$GITHUB_REPOSITORY"
+          scripts/verify-release-ref.sh "$GITHUB_REPOSITORY" "$tag" "$SOURCE_GIT_SHA"
 
       - name: Deploy Linux package repositories
         if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_external_package_publish) && needs.source-gates.outputs.is_prerelease != 'true' }}
@@ -805,6 +813,8 @@ jobs:
           RMUX_PACKAGE_REPO: Helvesec/rmux-packages
           RMUX_PACKAGE_REPO_BRANCH: main
         run: |
+          scripts/verify-release-tag-protection.sh "$GITHUB_REPOSITORY"
+          scripts/verify-release-ref.sh "$GITHUB_REPOSITORY" "$RELEASE_REF" "$SOURCE_GIT_SHA"
           : "${RMUX_PACKAGE_REPO_TOKEN:?missing RMUX_PACKAGE_REPO_TOKEN}"
           : "${RMUX_PACKAGE_REPO:?missing RMUX_PACKAGE_REPO}"
           : "${RMUX_PACKAGE_REPO_BRANCH:?missing RMUX_PACKAGE_REPO_BRANCH}"
@@ -878,7 +888,16 @@ jobs:
       - name: Publish GitHub release
         if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_external_package_publish) }}
         shell: bash
-        run: gh release edit "$RELEASE_REF" --repo "$GITHUB_REPOSITORY" --draft=false
+        run: |
+          scripts/verify-release-tag-protection.sh "$GITHUB_REPOSITORY"
+          scripts/verify-release-ref.sh "$GITHUB_REPOSITORY" "$RELEASE_REF" "$SOURCE_GIT_SHA"
+          gh release edit "$RELEASE_REF" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --target "$SOURCE_GIT_SHA" \
+            --draft=false
+          scripts/verify-release-tag-protection.sh "$GITHUB_REPOSITORY"
+          scripts/verify-release-ref.sh "$GITHUB_REPOSITORY" "$RELEASE_REF" "$SOURCE_GIT_SHA"
 
   publish-snap:
     name: Publish Snap ${{ matrix.snap-arch }} candidate

@@ -378,6 +378,8 @@ async fn forward_attach_emits_stop_sequence_when_processing_errors() {
     let outer_terminal =
         OuterTerminal::resolve(&OptionStore::default(), OuterTerminalContext::default());
     let expected_stop = outer_terminal.attach_stop_sequence();
+    let pane_output = pane_output_channel();
+    let (pane_output_start_sequence, pane_output) = pane_output.subscribe_live_from_now();
     let target = AttachTarget {
         session_name: SessionName::new("alpha").expect("valid session name"),
         input_target: PaneTarget::with_window(
@@ -386,8 +388,8 @@ async fn forward_attach_emits_stop_sequence_when_processing_errors() {
             0,
         ),
         pane_master: Some(pane_master),
-        pane_output: pane_output_channel(),
-        pane_output_start_sequence: 0,
+        pane_output,
+        pane_output_start_sequence,
         render_frame: Vec::new(),
         outer_terminal,
         cursor_style: 0,
@@ -633,12 +635,13 @@ fn test_attach_target_with_protocols(
 ) -> AttachTarget {
     let pty = PtyPair::open().expect("open pty pair");
     let pane_master = pty.into_master();
+    let (pane_output_start_sequence, pane_output) = pane_output.subscribe_live_from_now();
     AttachTarget {
         session_name: session_name.clone(),
         input_target: PaneTarget::with_window(session_name.clone(), 0, 0),
         pane_master: Some(pane_master),
         pane_output,
-        pane_output_start_sequence: 0,
+        pane_output_start_sequence,
         render_frame: render_frame.to_vec(),
         outer_terminal: OuterTerminal::resolve(
             &OptionStore::default(),
@@ -1307,12 +1310,14 @@ async fn forward_attach_emits_overlay_control_frames() {
 
     let pty = PtyPair::open().expect("open pty pair");
     let pane_master = pty.into_master();
+    let pane_output = pane_output_channel();
+    let (pane_output_start_sequence, pane_output) = pane_output.subscribe_live_from_now();
     let target = AttachTarget {
         session_name: session_name.clone(),
         input_target: PaneTarget::with_window(session_name.clone(), 0, 0),
         pane_master: Some(pane_master),
-        pane_output: pane_output_channel(),
-        pane_output_start_sequence: 0,
+        pane_output,
+        pane_output_start_sequence,
         render_frame: Vec::new(),
         outer_terminal: OuterTerminal::resolve(
             &OptionStore::default(),

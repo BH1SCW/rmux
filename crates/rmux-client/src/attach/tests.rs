@@ -27,6 +27,12 @@ use super::{
 
 static RESIZE_WATCHER_SIGNAL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+fn attach_stop_payload() -> Vec<u8> {
+    let mut payload = fallback_attach_stop_sequence("xterm-256color");
+    payload.extend_from_slice(b"[detached (from session alpha)]\r\n");
+    payload
+}
+
 #[test]
 fn terminal_size_from_fd_ignores_zero_sized_terminals() -> Result<(), Box<dyn std::error::Error>> {
     let pair = PtyPair::open_with_size(rmux_pty::TerminalSize::new(80, 24))?;
@@ -295,6 +301,61 @@ fn output_loop_errors_when_server_hangs_up_before_attach_stop(
 }
 
 #[test]
+fn output_loop_treats_literal_exit_banners_as_pane_data() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (client_stream, mut server_stream) = UnixStream::pair()?;
+    let output = SharedOutput::default();
+    let captured = output.clone();
+    let closed = Arc::new(AtomicBool::new(false));
+    let locked = Arc::new(AttachLockState::default());
+    let (action_tx, _action_rx) = mpsc::channel();
+    let screen_tracker = AttachScreenTracker::default();
+    let output_thread = std::thread::spawn(move || {
+        output_loop(
+            client_stream,
+            Vec::new(),
+            output,
+            closed,
+            locked,
+            screen_tracker,
+            action_tx,
+        )
+    });
+
+    for bytes in [
+        b"[exited]\r\n".as_slice(),
+        b"[detached (from session ordinary-pane-output)]\r\n",
+        b"still-attached\n",
+    ] {
+        server_stream.write_all(&encode_attach_message(&AttachMessage::Data(
+            bytes.to_vec(),
+        ))?)?;
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !output_thread.is_finished(),
+        "banner-shaped pane output must not terminate attach"
+    );
+
+    server_stream.write_all(&encode_attach_message(&AttachMessage::Data(
+        attach_stop_payload(),
+    ))?)?;
+    server_stream.shutdown(std::net::Shutdown::Write)?;
+    output_thread
+        .join()
+        .map_err(|_| "output loop thread panicked")??;
+
+    let rendered = captured.into_bytes()?;
+    assert!(rendered
+        .windows(b"[exited]\r\n".len())
+        .any(|part| part == b"[exited]\r\n"));
+    assert!(rendered
+        .windows(b"still-attached\n".len())
+        .any(|part| part == b"still-attached\n"));
+    Ok(())
+}
+
+#[test]
 fn output_loop_flushes_pending_render_before_accepting_next_frame(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (client_stream, mut server_stream) = UnixStream::pair()?;
@@ -312,7 +373,7 @@ fn output_loop_flushes_pending_render_before_accepting_next_frame(
         b"render-two\n".to_vec(),
     ))?)?;
     server_stream.write_all(&encode_attach_message(&AttachMessage::Data(
-        b"[detached (from session alpha)]\r\n".to_vec(),
+        attach_stop_payload(),
     ))?)?;
     server_stream.shutdown(std::net::Shutdown::Write)?;
 
@@ -359,7 +420,7 @@ fn output_loop_replaces_pending_render_after_first_paint() -> Result<(), Box<dyn
         b"latest\n".to_vec(),
     ))?)?;
     server_stream.write_all(&encode_attach_message(&AttachMessage::Data(
-        b"[detached (from session alpha)]\r\n".to_vec(),
+        attach_stop_payload(),
     ))?)?;
     server_stream.shutdown(std::net::Shutdown::Write)?;
 
@@ -414,7 +475,7 @@ fn output_loop_waits_briefly_to_coalesce_render_frames() -> Result<(), Box<dyn s
     ))?);
     server_stream.write_all(&replacement_burst)?;
     server_stream.write_all(&encode_attach_message(&AttachMessage::Data(
-        b"[detached (from session alpha)]\r\n".to_vec(),
+        attach_stop_payload(),
     ))?)?;
     server_stream.shutdown(std::net::Shutdown::Write)?;
     output_thread
@@ -468,7 +529,7 @@ fn output_loop_flushes_render_before_idle_gap_when_stream_stays_busy(
     }
 
     server_stream.write_all(&encode_attach_message(&AttachMessage::Data(
-        b"[detached (from session alpha)]\r\n".to_vec(),
+        attach_stop_payload(),
     ))?)?;
     server_stream.shutdown(std::net::Shutdown::Write)?;
     output_thread
@@ -518,10 +579,8 @@ fn output_loop_keeps_original_render_deadline_across_replacements(
             std::thread::sleep(Duration::from_millis(2));
         }
         writer_done_for_thread.store(true, Ordering::SeqCst);
-        let detach = encode_attach_message(&AttachMessage::Data(
-            b"[detached (from session alpha)]\r\n".to_vec(),
-        ))
-        .expect("detach frame should encode");
+        let detach = encode_attach_message(&AttachMessage::Data(attach_stop_payload()))
+            .expect("detach frame should encode");
         server_stream.write_all(&detach)?;
         server_stream.shutdown(std::net::Shutdown::Write)
     });

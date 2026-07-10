@@ -443,18 +443,7 @@ where
                     &mut pending_render,
                     &mut pending_render_started_at,
                 )?;
-                if matches!(
-                    handle_attach_data_payload(
-                        &mut output,
-                        &locked,
-                        &closed,
-                        &mut stop_detector,
-                        bytes,
-                    )?,
-                    AttachDataPayloadOutcome::Stop
-                ) {
-                    return Ok(());
-                }
+                handle_attach_data_payload(&mut output, &locked, &mut stop_detector, bytes)?;
             }
 
             let Some(message) = decoder.next_message().map_err(ClientError::from)? else {
@@ -467,18 +456,7 @@ where
                         &mut pending_render,
                         &mut pending_render_started_at,
                     )?;
-                    if matches!(
-                        handle_attach_data_payload(
-                            &mut output,
-                            &locked,
-                            &closed,
-                            &mut stop_detector,
-                            &bytes,
-                        )?,
-                        AttachDataPayloadOutcome::Stop
-                    ) {
-                        return Ok(());
-                    }
+                    handle_attach_data_payload(&mut output, &locked, &mut stop_detector, &bytes)?;
                 }
                 AttachMessage::Render(bytes) => {
                     if locked.is_locked() {
@@ -650,18 +628,12 @@ where
                 else {
                     break;
                 };
-                if matches!(
-                    handle_attach_data_payload(
-                        &mut output,
-                        &locked,
-                        &closed,
-                        &mut stop_detector,
-                        frame.payload(),
-                    )?,
-                    AttachDataPayloadOutcome::Stop
-                ) {
-                    return Ok(());
-                }
+                handle_attach_data_payload(
+                    &mut output,
+                    &locked,
+                    &mut stop_detector,
+                    frame.payload(),
+                )?;
                 consumed += frame.frame_len();
             }
         }
@@ -671,33 +643,22 @@ where
     }
 }
 
-enum AttachDataPayloadOutcome {
-    Continue,
-    Stop,
-}
-
 fn handle_attach_data_payload<Output>(
     output: &mut Output,
     locked: &Arc<AttachLockState>,
-    closed: &Arc<AtomicBool>,
     stop_detector: &mut AttachStopDetector,
     bytes: &[u8],
-) -> std::result::Result<AttachDataPayloadOutcome, ClientError>
+) -> std::result::Result<(), ClientError>
 where
     Output: Write,
 {
-    let observation = stop_detector.observe(bytes);
-    let attach_done = observation.attach_done();
+    stop_detector.observe(bytes);
     if locked.is_locked() {
-        return Ok(AttachDataPayloadOutcome::Continue);
+        return Ok(());
     }
     output.write_all(bytes).map_err(ClientError::Io)?;
     output.flush().map_err(ClientError::Io)?;
-    if attach_done {
-        closed.store(true, Ordering::SeqCst);
-        return Ok(AttachDataPayloadOutcome::Stop);
-    }
-    Ok(AttachDataPayloadOutcome::Continue)
+    Ok(())
 }
 
 fn pending_render_expired(started_at: Option<Instant>) -> bool {

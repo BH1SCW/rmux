@@ -106,9 +106,18 @@ impl RequestHandler {
                 Ok(pane_id) => pane_id,
                 Err(error) => return Response::Error(ErrorResponse { error }),
             };
+            let generation = state
+                .pane_lifecycle(pane_id)
+                .map(|lifecycle| lifecycle.generation)
+                .unwrap_or_else(|| state.pane_output_generation(target.session_name(), pane_id));
             let mut journal = self.lock_pane_state_journal();
             let revision = journal.current_revision();
-            let subscription_id = match journal.subscribe(connection_id, pane_id, include) {
+            let subscription_id = match journal.subscribe_at_generation(
+                connection_id,
+                pane_id,
+                include,
+                Some(generation),
+            ) {
                 Ok(subscription_id) => subscription_id,
                 Err(error) => {
                     return Response::Error(ErrorResponse {
@@ -504,15 +513,36 @@ impl RequestHandler {
                     .ok_or_else(|| RmuxError::Server("subscription not found".to_owned()))?;
                 (info, journal.current_revision())
             };
+            let closed_snapshot_revision = info
+                .closed
+                .then(|| info.closed_revision.unwrap_or(revision).saturating_sub(1));
 
             match pane_target_for_pane_id(&state, info.pane_id) {
+                Some(_)
+                    if info.closed
+                        && info.generation.is_some()
+                        && info.generation
+                            != state
+                                .pane_lifecycle(info.pane_id)
+                                .map(|lifecycle| lifecycle.generation) =>
+                {
+                    (
+                        PaneStateSnapshot {
+                            revision: closed_snapshot_revision.unwrap_or(revision),
+                            title: info.include.title.then(String::new),
+                            options: Vec::new(),
+                            foreground: None,
+                        },
+                        None,
+                    )
+                }
                 Some(target) => {
                     let (mut snapshot, foreground_seed) = pane_state_snapshot_locked(
                         &state,
                         &target,
                         info.pane_id,
                         info.include,
-                        revision,
+                        closed_snapshot_revision.unwrap_or(revision),
                     )?;
                     if info.closed {
                         snapshot.foreground = None;
@@ -523,7 +553,7 @@ impl RequestHandler {
                 }
                 None if info.closed => (
                     PaneStateSnapshot {
-                        revision,
+                        revision: closed_snapshot_revision.unwrap_or(revision),
                         title: info.include.title.then(String::new),
                         options: Vec::new(),
                         foreground: None,

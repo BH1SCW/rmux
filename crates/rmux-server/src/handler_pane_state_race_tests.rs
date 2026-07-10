@@ -8,9 +8,9 @@ use rmux_core::PaneId;
 use rmux_proto::{
     LinkWindowRequest, MoveWindowRequest, MoveWindowTarget, NewSessionRequest, NewWindowRequest,
     PaneKillRequest, PaneOptionSetRequest, PaneStateClosedReason, PaneStateCursorRequest,
-    PaneStateEventDto, PaneStateSubscriptionId, PaneTarget, PaneTargetRef, Request, Response,
-    SessionName, SetOptionMode, SubscribePaneStateRequest, TerminalSize, UnlinkWindowRequest,
-    WindowTarget,
+    PaneStateEventDto, PaneStateSubscriptionId, PaneTarget, PaneTargetRef, Request,
+    RespawnPaneRequest, Response, SessionName, SetOptionMode, SubscribePaneStateRequest,
+    TerminalSize, UnlinkWindowRequest, WindowTarget,
 };
 
 fn session_name(value: &str) -> SessionName {
@@ -392,8 +392,12 @@ async fn kill_during_lag_rebase_returns_current_snapshot_then_terminal_closed() 
     let lag = lag_cursor.await.expect("lag cursor task joins");
     let snapshot_revision = match lag {
         Response::PaneStateLag(response) => {
-            assert_eq!(response.snapshot.revision, closed_revision);
-            assert!(response.snapshot.revision >= response.resume_revision);
+            assert_eq!(
+                response.snapshot.revision,
+                closed_revision.saturating_sub(1),
+                "a closed subscription must rebase before its terminal event"
+            );
+            assert!(response.snapshot.revision < closed_revision);
             response.snapshot.revision
         }
         response => panic!("kill during lag must not return pane-not-found: {response:?}"),
@@ -401,6 +405,77 @@ async fn kill_during_lag_rebase_returns_current_snapshot_then_terminal_closed() 
     assert_killed_closed(
         read_cursor(&handler, 1031, lag_subscription, snapshot_revision).await,
         watched_pane_id,
+    );
+}
+
+#[tokio::test]
+async fn respawn_during_lag_rebase_does_not_snapshot_the_new_generation() {
+    let handler = Arc::new(RequestHandler::new());
+    let session = create_session(&handler, "a04-respawn-during-lag").await;
+    handler.wait_for_initial_panes_for_test().await;
+    let target = PaneTarget::with_window(session, 0, 0);
+    let (subscription, initial_revision, pane_id) =
+        subscribe(&handler, 1033, target.clone(), true).await;
+
+    for index in 0..=PANE_STATE_JOURNAL_CAPACITY {
+        handler.record_pane_state_change(
+            pane_id,
+            Some(1),
+            PaneStateChange::TitleChanged {
+                old: index.to_string(),
+                new: (index + 1).to_string(),
+            },
+        );
+    }
+    let respawned = handler
+        .handle(Request::RespawnPane(Box::new(RespawnPaneRequest {
+            target: target.clone(),
+            kill: true,
+            start_directory: None,
+            environment: None,
+            command: None,
+            process_command: None,
+        })))
+        .await;
+    assert!(
+        matches!(respawned, Response::RespawnPane(_)),
+        "{respawned:?}"
+    );
+    let closed_revision = handler
+        .pane_state_journal
+        .lock()
+        .expect("pane-state journal lock")
+        .current_revision();
+
+    let changed = handler
+        .handle(Request::PaneOptionSet(PaneOptionSetRequest {
+            target: PaneTargetRef::slot(target),
+            name: "@new-generation".to_owned(),
+            value: Some("must-not-leak".to_owned()),
+            mode: SetOptionMode::Replace,
+            unset: false,
+        }))
+        .await;
+    assert!(matches!(changed, Response::PaneOptionSet(_)), "{changed:?}");
+
+    let snapshot_revision = match read_cursor(&handler, 1033, subscription, initial_revision).await
+    {
+        Response::PaneStateLag(response) => {
+            assert_eq!(
+                response.snapshot.revision,
+                closed_revision.saturating_sub(1)
+            );
+            assert!(
+                response.snapshot.options.is_empty(),
+                "lag snapshot must not expose options from the respawned generation"
+            );
+            response.snapshot.revision
+        }
+        response => panic!("expected lag rebase, got {response:?}"),
+    };
+    assert_killed_closed(
+        read_cursor(&handler, 1033, subscription, snapshot_revision).await,
+        pane_id,
     );
 }
 

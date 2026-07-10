@@ -5,8 +5,8 @@ use rmux_core::{
 };
 use rmux_proto::request::Request;
 use rmux_proto::{
-    CommandOutput, PaneTarget, ResizePaneAdjustment, ResizePaneRequest, Response, RmuxError,
-    ScopeSelector, Target,
+    CommandOutput, DisplayMessageRequest, PaneTarget, ResizePaneAdjustment, ResizePaneRequest,
+    Response, RmuxError, ScopeSelector, Target,
 };
 use std::collections::VecDeque;
 
@@ -481,6 +481,10 @@ impl RequestHandler {
                 exit_status: None,
             }),
             QueueInvocation::Request(request) => {
+                let explicit_target_run_shell = match &request {
+                    Request::RunShell(request) => request.target.clone(),
+                    _ => None,
+                };
                 let request = apply_queue_context_to_request(request, context);
                 let request = crate::server_access::apply_access_policy(request, can_write)?;
                 let request_for_hooks = request.clone();
@@ -491,6 +495,14 @@ impl RequestHandler {
                     context.client_name.clone(),
                 ))
                 .await;
+                let targeted_output_delivered = if let Some(target) =
+                    explicit_target_run_shell.as_ref()
+                {
+                    self.deliver_targeted_run_shell_output(requester_pid, target, &outcome.response)
+                        .await
+                } else {
+                    false
+                };
                 let inline_hook_names = inline_hooks
                     .iter()
                     .map(|pending| pending.hook)
@@ -505,7 +517,7 @@ impl RequestHandler {
                     &inline_hook_names,
                 )
                 .await;
-                match mode {
+                let action = match mode {
                     QueueMode::Detached => queue_action_from_response(outcome.response),
                     QueueMode::Control => {
                         self.control_queue_action_from_outcome(
@@ -515,6 +527,11 @@ impl RequestHandler {
                         )
                         .await
                     }
+                };
+                if targeted_output_delivered {
+                    action.map(QueueCommandAction::without_output)
+                } else {
+                    action
                 }
             }
             QueueInvocation::StartServer => Ok(QueueCommandAction::Normal {
@@ -584,6 +601,39 @@ impl RequestHandler {
         }
 
         result.map_err(|error| source_file_context_error(error, &command_for_hooks, context))
+    }
+
+    async fn deliver_targeted_run_shell_output(
+        &self,
+        requester_pid: u32,
+        target: &PaneTarget,
+        response: &Response,
+    ) -> bool {
+        let Response::RunShell(response) = response else {
+            return false;
+        };
+        let Some(output) = response.command_output() else {
+            return true;
+        };
+        let message = String::from_utf8_lossy(output.stdout())
+            .trim_end_matches(['\r', '\n'])
+            .replace('#', "##");
+        if message.is_empty() {
+            return true;
+        }
+        matches!(
+            self.handle_display_message(
+                requester_pid,
+                DisplayMessageRequest {
+                    target: Some(Target::Pane(target.clone())),
+                    print: false,
+                    message: Some(message),
+                    empty_target_context: false,
+                },
+            )
+            .await,
+            Response::DisplayMessage(_)
+        )
     }
 
     async fn apply_parse_time_assignments(
