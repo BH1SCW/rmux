@@ -1338,7 +1338,7 @@ async fn pane_exit_callback_can_be_invoked_from_reader_thread() {
 #[tokio::test]
 async fn pane_alert_event_updates_automatic_window_name_without_disabling_auto_rename() {
     let handler = RequestHandler::new();
-    let session = create_session(&handler, "alerts-name").await;
+    let session = create_quiet_session(&handler, "alerts-name").await;
     set_option(
         &handler,
         ScopeSelector::Window(WindowTarget::with_window(session.clone(), 0)),
@@ -1393,7 +1393,7 @@ async fn pane_alert_event_updates_automatic_window_name_without_disabling_auto_r
 #[tokio::test]
 async fn pane_alert_event_respects_automatic_rename_off() {
     let handler = RequestHandler::new();
-    let session = create_session(&handler, "alerts-name-off").await;
+    let session = create_quiet_session(&handler, "alerts-name-off").await;
     let target = WindowTarget::with_window(session.clone(), 0);
     set_option(
         &handler,
@@ -1444,7 +1444,7 @@ async fn pane_alert_event_respects_automatic_rename_off() {
 #[tokio::test]
 async fn pane_alert_event_updates_grouped_session_window_names() {
     let handler = RequestHandler::new();
-    let alpha = create_session(&handler, "alerts-group-alpha").await;
+    let alpha = create_quiet_session(&handler, "alerts-group-alpha").await;
     let beta = session_name("alerts-group-beta");
     let response = handler
         .handle(Request::NewSessionExt(Box::new(NewSessionExtRequest {
