@@ -12,6 +12,8 @@ use rmux_proto::{
     SourceFileResponse, Target,
 };
 
+#[cfg(windows)]
+use super::super::pane_support::format_references_pane_pid;
 use super::super::target_support::{
     pane_id_target, requester_environment_context, requester_environment_pane_id,
 };
@@ -655,6 +657,10 @@ impl RequestHandler {
         target: Option<&PaneTarget>,
         current_file: Option<&str>,
     ) -> Result<String, RmuxError> {
+        #[cfg(windows)]
+        if format_references_pane_pid(Some(path)) {
+            self.wait_for_windows_deferred_all_pane_pids().await;
+        }
         let attached_count = if let Some(target) = target {
             self.attached_count(target.session_name()).await
         } else {

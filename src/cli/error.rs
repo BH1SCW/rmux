@@ -17,6 +17,7 @@ pub(crate) struct ExitFailure {
 enum ExitFailureKind {
     Generic,
     AmbiguousTarget,
+    ServerAbsent,
     UnsupportedWireVersion,
 }
 
@@ -35,6 +36,10 @@ impl ExitFailure {
 
     pub(super) fn is_ambiguous_target(&self) -> bool {
         self.kind == ExitFailureKind::AmbiguousTarget
+    }
+
+    pub(super) fn is_server_absent(&self) -> bool {
+        self.kind == ExitFailureKind::ServerAbsent
     }
 
     pub(crate) fn new(exit_code: i32, message: impl Into<String>) -> Self {
@@ -89,7 +94,7 @@ impl ExitFailure {
 
     pub(super) fn from_client_connect(socket_path: &Path, error: ClientError) -> Self {
         if let Some(message) = tmux_client_connect_error_message(socket_path, &error) {
-            return Self::new(1, message);
+            return Self::new_with_kind(1, message, ExitFailureKind::ServerAbsent);
         }
 
         Self::from_client(error)

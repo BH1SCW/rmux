@@ -571,7 +571,7 @@ impl Connection {
     }
 
     async fn write_response(&mut self, response: &Response) -> io::Result<()> {
-        let frame = encode_frame(response).map_err(io::Error::other)?;
+        let frame = encode_response_frame(response).map_err(io::Error::other)?;
         self.stream.write_all(&frame).await
     }
 
@@ -581,18 +581,45 @@ impl Connection {
     }
 }
 
+fn encode_response_frame(response: &Response) -> Result<Vec<u8>, rmux_proto::RmuxError> {
+    match encode_frame(response) {
+        Ok(frame) => Ok(frame),
+        Err(error @ rmux_proto::RmuxError::FrameTooLarge { .. }) => {
+            // A handler must not turn one oversized, otherwise valid RPC
+            // result into an unexplained transport disconnect. Keep the
+            // stream synchronized and surface the typed codec failure.
+            encode_frame(&Response::Error(ErrorResponse { error }))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::server_access::AccessMode;
     use rmux_proto::{
-        AttachSessionRequest, CancelSdkWaitResponse, DaemonStatusRequest, ErrorResponse,
-        HandshakeRequest, ListSessionsRequest, NewSessionRequest, PaneOutputSubscriptionStart,
-        PaneTarget, RenameSessionRequest, RmuxError, SdkWaitForOutputRequest,
-        SdkWaitForOutputResponse, SdkWaitId, SdkWaitOutcome, SdkWaitOwnerId, SessionName,
-        ShutdownIfIdleRequest, ShutdownIfIdleResponse, TerminalSize, WaitForMode, WaitForRequest,
-        WaitForResponse, RMUX_WIRE_VERSION,
+        decode_frame, AttachSessionRequest, CancelSdkWaitResponse, DaemonStatusRequest,
+        ErrorResponse, HandshakeRequest, ListSessionsRequest, NewSessionRequest,
+        PaneOutputSubscriptionStart, PaneTarget, RenameSessionRequest, RmuxError,
+        SdkWaitForOutputRequest, SdkWaitForOutputResponse, SdkWaitId, SdkWaitOutcome,
+        SdkWaitOwnerId, SessionName, ShutdownIfIdleRequest, ShutdownIfIdleResponse, TerminalSize,
+        WaitForMode, WaitForRequest, WaitForResponse, RMUX_WIRE_VERSION,
     };
+
+    #[test]
+    fn oversized_response_is_replaced_by_a_framed_error() {
+        let response = Response::Error(ErrorResponse {
+            error: RmuxError::Server("x".repeat(rmux_proto::DEFAULT_MAX_DETACHED_FRAME_LENGTH)),
+        });
+        let frame = encode_response_frame(&response).expect("fallback error encodes");
+        assert!(matches!(
+            decode_frame::<Response>(&frame).expect("fallback frame decodes"),
+            Response::Error(ErrorResponse {
+                error: RmuxError::FrameTooLarge { .. }
+            })
+        ));
+    }
 
     #[tokio::test]
     async fn client_disconnect_cancels_plain_waiter() -> io::Result<()> {

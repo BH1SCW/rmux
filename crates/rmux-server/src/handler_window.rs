@@ -53,6 +53,11 @@ impl RequestHandler {
         requester_pid: u32,
         request: rmux_proto::NewWindowRequest,
     ) -> Response {
+        #[cfg(windows)]
+        let wait_for_deferred_pane_pid = !request.detached
+            || request.start_directory.as_ref().is_some_and(|path| {
+                format_references_pane_pid(Some(path.as_os_str().to_string_lossy().as_ref()))
+            });
         let session_name = request.target;
         let environment_overrides = request.environment;
         let start_directory = request.start_directory;
@@ -65,7 +70,7 @@ impl RequestHandler {
         let spawn_environment = client_spawn_environment(client_environment.as_ref());
         let attached_count = self.attached_count(&session_name).await;
         #[cfg(windows)]
-        if !request.detached {
+        if wait_for_deferred_pane_pid {
             self.wait_for_windows_deferred_all_pane_pids().await;
         }
         let response = {

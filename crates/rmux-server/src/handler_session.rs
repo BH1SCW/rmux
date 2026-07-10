@@ -216,6 +216,13 @@ impl RequestHandler {
         };
         let group_target = request.group_target;
         let working_directory = request.working_directory;
+        #[cfg(windows)]
+        if working_directory
+            .as_ref()
+            .is_some_and(|path| format_references_pane_pid(Some(path.as_str())))
+        {
+            self.wait_for_windows_deferred_all_pane_pids().await;
+        }
         let requester_cwd_pane_id = if working_directory
             .as_ref()
             .is_some_and(|path| path.contains("#{"))

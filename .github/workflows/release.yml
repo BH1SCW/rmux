@@ -127,6 +127,7 @@ jobs:
           RMUX_FROZEN_TMUX: ${{ runner.temp }}/rmux-oracle/tmux
           RMUX_REQUIRE_TMUX: "1"
           RMUX_PERF_AUTO_CURRENT: "1"
+          RMUX_PERF_GATE_MODE: portable-budget
           RMUX_PERF_EXPECTED_GIT_SHA: ${{ github.sha }}
           RMUX_PERF_EXPECTED_PLATFORM: linux
           RMUX_PERF_EXPECTED_PROVENANCE: github-actions:${{ github.repository }}:${{ github.workflow }}:${{ github.job }}:${{ github.run_id }}:${{ github.run_attempt }}
@@ -301,7 +302,55 @@ jobs:
           Run "./scripts/assert-cargo-filter-nonempty.ps1" @("1", "--", "test", "-p", "rmux-client", "--locked", "output_backpressure_keeps_local_input_and_resize_live")
           Run "cargo" @("test", "-p", "rmux-client", "--locked", "output_backpressure_keeps_local_input_and_resize_live", "--", "--test-threads=1")
           Run "./scripts/windows_ctrl_matrix.ps1" @("-StaticMatrixSpec")
+          $releaseBin = "target/$env:TARGET/$env:PROFILE_DIR/$env:BINARY"
+          $packageHelper = "target/$env:TARGET/$env:PROFILE_DIR/rmux-full.exe"
+          $runtimeHelper = "target/$env:TARGET/$env:PROFILE_DIR/libexec/rmux/rmux.exe"
+          $releaseDaemon = "target/$env:TARGET/$env:PROFILE_DIR/rmux-daemon.exe"
+          Copy-Item -LiteralPath $releaseBin -Destination $packageHelper -Force
+          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $runtimeHelper) | Out-Null
+          Copy-Item -LiteralPath $releaseBin -Destination $runtimeHelper -Force
+          $testRustFlags = $env:RUSTFLAGS
+          try {
+            Remove-Item Env:\RUSTFLAGS -ErrorAction SilentlyContinue
+            Run "cargo" @(
+              "build", "--package", "rmux", "--locked",
+              "--profile", $env:BUILD_PROFILE,
+              "--target", $env:TARGET,
+              "--bin", "rmux-daemon"
+            )
+            Run "cargo" @(
+              "build", "--package", "rmux", "--locked",
+              "--profile", $env:BUILD_PROFILE,
+              "--target", $env:TARGET,
+              "--features", "tiny-cli",
+              "--bin", "rmux"
+            )
+          } finally {
+            $env:RUSTFLAGS = $testRustFlags
+          }
+          $actualGitSha = (& git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actualGitSha -ne $env:RMUX_EXPECTED_GIT_SHA) {
+            throw "release binary manifest Git SHA does not match the checked-out release"
+          }
+          $releaseManifestPath = "target/windows-ctrl-matrix/release-binaries.json"
+          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $releaseManifestPath) | Out-Null
+          $releaseManifest = [ordered]@{
+            schema = 1
+            kind = "rmux-windows-release-binaries"
+            git_commit = $actualGitSha
+            target = $env:TARGET
+            configuration = $env:BUILD_PROFILE
+            binary_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $releaseBin).Hash.ToLowerInvariant()
+            helper_binary_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $packageHelper).Hash.ToLowerInvariant()
+            daemon_binary_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $releaseDaemon).Hash.ToLowerInvariant()
+          }
+          [System.IO.File]::WriteAllText(
+            $releaseManifestPath,
+            ($releaseManifest | ConvertTo-Json -Depth 3),
+            [System.Text.UTF8Encoding]::new($false)
+          )
           $ctrlArgs = @(
+            "-Rmux", $releaseBin,
             "-PortableSmokeOnly",
             "-OutDir", "target/windows-ctrl-matrix",
             "-ExpectedGitSha", $env:RMUX_EXPECTED_GIT_SHA
@@ -384,7 +433,9 @@ jobs:
             -Configuration "$env:BUILD_PROFILE" `
             -Target "$env:TARGET" `
             -OutputDir dist `
-            -PlatformLabel "$env:PLATFORM_LABEL"
+            -PlatformLabel "$env:PLATFORM_LABEL" `
+            -ReuseReleaseBinaries `
+            -ReleaseBinaryManifest "target/windows-ctrl-matrix/release-binaries.json"
           $archive = Get-ChildItem -Path dist -Filter "rmux-*.zip" | Select-Object -First 1
           if ($null -eq $archive) {
             throw "Windows package archive was not generated"
@@ -681,10 +732,13 @@ jobs:
             --input-dir release-assets \
             --output-dir target/package-repositories/rpm \
             --baseurl https://packages.rmux.io/rpm \
+            --gpg-key-url https://packages.rmux.io/rpm/RPM-GPG-KEY-rmux \
+            --repo-gpg-key-url https://packages.rmux.io/rpm/RPM-GPG-KEY-rmux-repository \
             --rpm-signing-key "$RMUX_RPM_GPG_KEY" \
             --repo-signing-key "$rpm_repo_key"
           gpg --armor --export "$RMUX_APT_GPG_KEY" > target/package-repositories/debian/rmux.asc
           gpg --armor --export "$RMUX_RPM_GPG_KEY" > target/package-repositories/rpm/RPM-GPG-KEY-rmux
+          gpg --armor --export "$rpm_repo_key" > target/package-repositories/rpm/RPM-GPG-KEY-rmux-repository
           test -f target/package-repositories/debian/rmux.asc
           test -f target/package-repositories/debian/dists/stable/Release
           test -f target/package-repositories/debian/dists/stable/InRelease
@@ -692,6 +746,7 @@ jobs:
           test -f target/package-repositories/debian/dists/stable/main/binary-amd64/Packages.gz
           test -f target/package-repositories/debian/dists/stable/main/binary-arm64/Packages.gz
           test -f target/package-repositories/rpm/RPM-GPG-KEY-rmux
+          test -f target/package-repositories/rpm/RPM-GPG-KEY-rmux-repository
           test -f target/package-repositories/rpm/repodata/repomd.xml
           test -f target/package-repositories/rpm/repodata/repomd.xml.asc
           test -f target/package-repositories/rpm/rmux.repo

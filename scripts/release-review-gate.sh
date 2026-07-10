@@ -32,6 +32,7 @@ Environment:
                           Invocation identity stamped into a current perf artifact.
   RMUX_PERF_MAX_CURRENT_AGE_SECONDS
                           Maximum accepted current artifact age (default: 21600).
+  RMUX_PERF_GATE_MODE     owner-comparison (default) or portable-budget.
 USAGE
 }
 
@@ -45,6 +46,22 @@ run_step() {
   shift
   printf '\n[release-review] %s\n' "$label"
   "$@"
+}
+
+generate_perf_current() {
+  local fail_on_budget="$1"
+  local perf_current_dir="$target_dir/perf-current"
+  local perf_current_log="$target_dir/perf-current.log"
+  local perf_args=(--output-dir "$perf_current_dir")
+  if [ "$fail_on_budget" = 1 ]; then
+    perf_args+=(--fail-on-budget)
+  fi
+  mkdir -p "$perf_current_dir"
+  run_step "perf current benchmark" \
+    bash -c 'set -o pipefail; scripts/perf-bench.sh "${@:2}" | tee "$1"' _ \
+      "$perf_current_log" "${perf_args[@]}"
+  perf_current="$(awk -F= '/^json=/{print $2}' "$perf_current_log" | tail -n1)"
+  [ -n "$perf_current" ] || die "current perf benchmark did not report a JSON path"
 }
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -103,6 +120,7 @@ perf_expected_git_sha="${RMUX_PERF_EXPECTED_GIT_SHA:-$git_head}"
 perf_expected_platform="${RMUX_PERF_EXPECTED_PLATFORM:-$gate_platform}"
 perf_expected_provenance="${RMUX_PERF_EXPECTED_PROVENANCE:-local:$git_head}"
 perf_max_current_age="${RMUX_PERF_MAX_CURRENT_AGE_SECONDS:-21600}"
+perf_gate_mode="${RMUX_PERF_GATE_MODE:-owner-comparison}"
 package_version="$(awk '
   /^\[workspace\.package\]$/ { in_workspace = 1; next }
   /^\[/ { in_workspace = 0 }
@@ -111,6 +129,10 @@ package_version="$(awk '
 [ -n "$package_version" ] || die "unable to read workspace package version"
 case "$perf_max_current_age" in
   ''|*[!0-9]*|0) die "RMUX_PERF_MAX_CURRENT_AGE_SECONDS must be a positive integer" ;;
+esac
+case "$perf_gate_mode" in
+  owner-comparison|portable-budget) ;;
+  *) die "RMUX_PERF_GATE_MODE must be owner-comparison or portable-budget" ;;
 esac
 [ "$perf_expected_git_sha" = "$git_head" ] ||
   die "RMUX_PERF_EXPECTED_GIT_SHA=$perf_expected_git_sha does not match checkout $git_head"
@@ -137,6 +159,7 @@ run_step "feature inventory" \
   cargo run --locked --package xtask -- feature-inventory --check
 run_step "formatting" cargo fmt --all -- --check
 run_step "perf comparator self-test" python3 scripts/perf-diff.py --self-test
+run_step "perf current validator self-test" python3 scripts/check-perf-current.py --self-test
 darwin_perf_baseline="benches/perf/baselines/release-0.9.0.json"
 [ -f "$darwin_perf_baseline" ] ||
   die "missing required Darwin perf baseline at $darwin_perf_baseline"
@@ -154,9 +177,9 @@ else
     bash -c 'test -s "$1" && python3 -m json.tool "$1" >/dev/null' _ "$perf_baseline"
   run_step "perf baseline Lot 9 coverage" \
     python3 scripts/check-perf-baseline.py "$perf_baseline" --expected-platform "$gate_platform"
-  # Timings only compare meaningfully on the machine that recorded the
-  # baseline. A mandatory release gate cannot turn missing owner-host evidence
-  # into a green skip, so every provenance mismatch fails closed.
+  # Relative timings only compare meaningfully on the owner host. Hosted CI
+  # instead runs the explicit portable absolute-budget gate; it never spoofs
+  # the owner fingerprint or turns a host mismatch into a green skip.
   baseline_fingerprint="$(python3 -c '
 import json, sys
 payload = json.load(open(sys.argv[1]))
@@ -174,6 +197,23 @@ print(environment.get("host_fingerprint") or "")
   fi
   if [ -z "$baseline_fingerprint" ]; then
     die "$gate_platform perf baseline $perf_baseline has no environment.host_fingerprint; re-record it cleanly with scripts/perf-baseline.sh on the release machine"
+  elif [ "$perf_gate_mode" = portable-budget ]; then
+    if [ -z "$perf_current" ]; then
+      [ "${RMUX_PERF_AUTO_CURRENT:-0}" = 1 ] ||
+        die "portable-budget mode requires RMUX_PERF_CURRENT_JSON or RMUX_PERF_AUTO_CURRENT=1"
+      generate_perf_current 1
+    fi
+    run_step "portable perf artifact validation" \
+      python3 scripts/check-perf-current.py "$perf_current" \
+        --expected-current-commit "$perf_expected_git_sha" \
+        --expected-current-platform "$perf_expected_platform" \
+        --expected-current-machine "$gate_machine" \
+        --expected-current-host-fingerprint "$current_fingerprint" \
+        --expected-current-provenance "$perf_expected_provenance" \
+        --expected-current-binary-version "rmux $package_version" \
+        --max-current-age-seconds "$perf_max_current_age" \
+        --require-absolute-budgets
+    printf 'perf-gate=portable-budget enforcement=absolute-budgets\n'
   elif [ "$baseline_fingerprint" != "$current_fingerprint" ]; then
     die "perf baseline host fingerprint mismatch: baseline=$baseline_fingerprint current=$current_fingerprint; run this mandatory comparison on the baseline owner host"
   else
@@ -181,14 +221,7 @@ print(environment.get("host_fingerprint") or "")
       if [ "${RMUX_PERF_AUTO_CURRENT:-0}" != "1" ]; then
         die "RMUX_PERF_CURRENT_JSON is required; set RMUX_PERF_AUTO_CURRENT=1 only for local regenerated-current runs"
       fi
-      perf_current_dir="$target_dir/perf-current"
-      perf_current_log="$target_dir/perf-current.log"
-      mkdir -p "$perf_current_dir"
-      run_step "perf current benchmark" \
-        bash -c 'set -o pipefail; scripts/perf-bench.sh --output-dir "$1" | tee "$2"' _ \
-          "$perf_current_dir" "$perf_current_log"
-      perf_current="$(awk -F= '/^json=/{print $2}' "$perf_current_log" | tail -n1)"
-      [ -n "$perf_current" ] || die "current perf benchmark did not report a JSON path"
+      generate_perf_current 0
     fi
     run_step "perf comparator" \
       python3 scripts/perf-diff.py "$perf_baseline" "$perf_current" \

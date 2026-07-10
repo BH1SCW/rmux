@@ -11,7 +11,8 @@ async fn parsed_command_list_routes_start_server_and_named_inventory_lookups() {
              list-commands -F '#{command_list_name}|#{command_list_usage}' set-environment ; \
              list-commands -F '#{command_list_name}|#{command_list_usage}' show-environment ; \
              list-commands -F '#{command_list_name}|#{command_list_usage}' show-hooks ; \
-             list-commands -F '#{command_list_name}|#{command_list_usage}' switch-client",
+             list-commands -F '#{command_list_name}|#{command_list_usage}' switch-client ; \
+             list-commands -F '#{?command_list_alias,alias,none}' list-commands",
         )
         .expect("command list parses");
 
@@ -29,6 +30,7 @@ async fn parsed_command_list_routes_start_server_and_named_inventory_lookups() {
             "show-environment|[-hgs] [-t target-session] [variable]\n",
             "show-hooks|[-gpw] [-t target-pane] [hook]\n",
             "switch-client|[-ElnprZ] [-c target-client] [-t target-session] [-T key-table] [-O order]\n",
+            "alias\n",
         )
     );
 }

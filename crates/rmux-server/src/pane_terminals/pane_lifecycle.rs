@@ -614,20 +614,6 @@ impl HandlerState {
         if (pane_was_starting || pane_was_alive) && !kill {
             return Err(RmuxError::ProcessStillRunning);
         }
-        #[cfg(windows)]
-        if pane_was_starting {
-            let _ = self.cancel_starting_pane(&runtime_session_name, pane_id);
-            on_replaced_active_pane(
-                self,
-                &KilledPaneHookContext {
-                    target: target.clone(),
-                    pane_id: pane_id.as_u32(),
-                    window_id: window_id.as_u32(),
-                    window_name: window_name.clone(),
-                },
-            );
-        }
-
         let base_environment = self.session_base_environment_for_pane_target(&target);
         let profile = TerminalProfile::for_session_with_base_environment(
             &self.environment,
@@ -657,6 +643,24 @@ impl HandlerState {
             clone_terminal_for_output_reader(&mut terminal, &session_name, pane_id)?;
         #[cfg(windows)]
         let exit_watcher = clone_terminal_for_exit_watcher(&terminal, &session_name, pane_id)?;
+
+        #[cfg(windows)]
+        if pane_was_starting {
+            // Keep the deferred pane and its accepted input intact until every
+            // fallible profile/open/clone step for the replacement succeeds.
+            // A rejected respawn must leave the original pane able to finish
+            // startup and flush its queued input.
+            let _ = self.cancel_starting_pane(&runtime_session_name, pane_id);
+            on_replaced_active_pane(
+                self,
+                &KilledPaneHookContext {
+                    target: target.clone(),
+                    pane_id: pane_id.as_u32(),
+                    window_id: window_id.as_u32(),
+                    window_name: window_name.clone(),
+                },
+            );
+        }
 
         if let Some(pipe) = self.remove_pane_pipe(&runtime_session_name, pane_id) {
             pipe.stop();

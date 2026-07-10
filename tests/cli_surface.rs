@@ -411,6 +411,16 @@ fn list_commands_is_client_local_and_supports_formatting() -> Result<(), Box<dyn
     assert_eq!(stdout(&filtered).trim(), "list-commands=lscm");
     assert!(stderr(&filtered).is_empty());
 
+    let conditional = harness.run(&[
+        "list-commands",
+        "-F",
+        "#{?command_list_alias,alias,none}",
+        "list-commands",
+    ])?;
+    assert_eq!(conditional.status.code(), Some(0));
+    assert_eq!(stdout(&conditional).trim(), "alias");
+    assert!(stderr(&conditional).is_empty());
+
     let choose_alias = harness.run(&[
         "list-commands",
         "-F",

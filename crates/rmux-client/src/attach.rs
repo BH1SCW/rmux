@@ -351,6 +351,13 @@ where
             return Ok(());
         }
 
+        // The server can request a lock or suspend while this thread is
+        // asleep in poll. Recheck after the wakeup and before touching the
+        // shared terminal input so the lock command remains the sole reader.
+        if locked.load(Ordering::SeqCst) {
+            continue;
+        }
+
         let ready = fds[0].revents();
         if ready.is_empty() {
             continue;

@@ -115,14 +115,24 @@ fn dispatch_commands(
             && matches!(&command, Command::AttachSession(_))
             && attach_sequence_has_terminal_tail(&commands[index + 1..]);
         let queued_attach_active = queued_attach_session.is_some();
-        let mut command_exit_code = dispatch(
+        let dispatch_result = dispatch(
             command,
             socket_path,
             startup.clone(),
             client_terminal.clone(),
             queue_attach_sequence,
             &mut queued_attach_session,
-        )?;
+        );
+        let mut command_exit_code = match dispatch_result {
+            Ok(exit_code) => exit_code,
+            // tmux makes a queued kill-server terminal and successful when
+            // the server is already absent; a standalone kill-server still
+            // reports the connection error.
+            Err(error) if command_is_kill_server && queued_commands && error.is_server_absent() => {
+                0
+            }
+            Err(error) => return Err(error),
+        };
         if command_is_kill_server && queued_attach_active && command_exit_code == 0 {
             command_exit_code = 1;
         }
@@ -131,6 +141,13 @@ fn dispatch_commands(
         }
         if command_is_detach_client || command_is_kill_server {
             queued_attach_session = None;
+        }
+        if command_is_kill_server {
+            // tmux treats kill-server as terminal for the current command
+            // queue, even when there was no server before the invocation.
+            // Continuing would feed startup options to the tail and recreate
+            // the daemon that this command just stopped.
+            break;
         }
     }
     Ok(exit_code)

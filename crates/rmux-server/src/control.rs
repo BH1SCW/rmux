@@ -55,6 +55,8 @@ use subscriptions::{
 #[cfg(any(unix, windows))]
 const MAX_DEFERRED_CONTROL_NOTIFICATIONS: usize = 1024;
 #[cfg(any(unix, windows))]
+const MAX_DEFERRED_CONTROL_NOTIFICATION_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(any(unix, windows))]
 const CONTROL_PANE_EVENT_CAPACITY: usize = 256;
 #[cfg(any(unix, windows))]
 pub(crate) const CONTROL_SERVER_EVENT_CAPACITY: usize = 256;
@@ -179,6 +181,14 @@ pub(crate) async fn forward_control(
     let mut paused_panes = HashSet::new();
     let mut deferred_server_events = DeferredServerEvents::default();
     let mut input_closed = false;
+    #[cfg(windows)]
+    if consume_control_eof_marker(
+        &mut input_buffer,
+        &mut queued_lines,
+        &mut queued_input_bytes,
+    ) {
+        input_closed = true;
+    }
     let mut session_name: Option<SessionName> = handler.control_session_name(requester_pid).await;
     let mut flags: ControlClientFlags = handler
         .control_client_flags(requester_pid)
@@ -376,6 +386,14 @@ pub(crate) async fn forward_control(
                         &mut queued_input_bytes,
                         &read_buffer[..bytes_read],
                     )?;
+                    #[cfg(windows)]
+                    if consume_control_eof_marker(
+                        &mut input_buffer,
+                        &mut queued_lines,
+                        &mut queued_input_bytes,
+                    ) {
+                        input_closed = true;
+                    }
                 }
             }
             Some(event) = server_events.recv() => {
@@ -584,7 +602,7 @@ async fn handle_server_event(
 
 #[cfg(any(unix, windows))]
 async fn flush_deferred_server_events(context: &mut ServerEventContext<'_>) -> io::Result<bool> {
-    while let Some(line) = context.deferred.notifications.pop_front() {
+    while let Some(line) = context.deferred.pop_notification() {
         if handle_server_event(ControlServerEvent::Notification(line), context, false).await? {
             return Ok(true);
         }
@@ -628,6 +646,7 @@ struct ServerEventContext<'a> {
 #[cfg(any(unix, windows))]
 struct DeferredServerEvents {
     notifications: VecDeque<String>,
+    notification_bytes: usize,
     session_change: Option<Option<SessionName>>,
     exit_reason: Option<Option<String>>,
 }
@@ -638,12 +657,23 @@ impl DeferredServerEvents {
         if self.exit_reason.is_some() {
             return;
         }
-        if self.notifications.len() >= MAX_DEFERRED_CONTROL_NOTIFICATIONS {
+        let next_bytes = self.notification_bytes.saturating_add(line.len());
+        if self.notifications.len() >= MAX_DEFERRED_CONTROL_NOTIFICATIONS
+            || next_bytes > MAX_DEFERRED_CONTROL_NOTIFICATION_BYTES
+        {
             self.notifications.clear();
+            self.notification_bytes = 0;
             self.exit_reason = Some(Some("control notification queue exceeded".to_owned()));
             return;
         }
+        self.notification_bytes = next_bytes;
         self.notifications.push_back(line);
+    }
+
+    fn pop_notification(&mut self) -> Option<String> {
+        let line = self.notifications.pop_front()?;
+        self.notification_bytes = self.notification_bytes.saturating_sub(line.len());
+        Some(line)
     }
 
     fn defer_session_change(&mut self, next_session: Option<SessionName>) {
@@ -765,6 +795,29 @@ fn append_control_input(
     Ok(())
 }
 
+#[cfg(windows)]
+fn consume_control_eof_marker(
+    input_buffer: &mut Vec<u8>,
+    queued_lines: &mut VecDeque<String>,
+    queued_input_bytes: &mut usize,
+) -> bool {
+    let Some(marker_index) = queued_lines
+        .iter()
+        .position(|line| line == CONTROL_STDIN_EOF_MARKER)
+    else {
+        return false;
+    };
+
+    // The Windows client writes this private terminal marker immediately
+    // before closing its named-pipe writer. Observe it even while a blocking
+    // command is active; waiting for the normal command-dequeue path would
+    // deadlock because wait-for cancellation itself depends on input_closed.
+    queued_lines.truncate(marker_index);
+    *queued_input_bytes = queued_lines.iter().map(String::len).sum();
+    input_buffer.clear();
+    true
+}
+
 #[cfg(any(unix, windows))]
 fn unix_epoch_seconds() -> i64 {
     SystemTime::now()
@@ -775,7 +828,10 @@ fn unix_epoch_seconds() -> i64 {
 
 #[cfg(all(test, any(unix, windows)))]
 mod deferred_tests {
-    use super::{DeferredServerEvents, MAX_DEFERRED_CONTROL_NOTIFICATIONS};
+    use super::{
+        DeferredServerEvents, MAX_DEFERRED_CONTROL_NOTIFICATIONS,
+        MAX_DEFERRED_CONTROL_NOTIFICATION_BYTES,
+    };
 
     #[test]
     fn deferred_control_notifications_are_bounded() {
@@ -801,6 +857,30 @@ mod deferred_tests {
 
         deferred.defer_notification("%message after-overflow".to_owned());
         assert!(deferred.notifications.is_empty());
+    }
+
+    #[test]
+    fn deferred_control_notification_bytes_are_bounded_and_accounted_on_pop() {
+        let mut deferred = DeferredServerEvents::default();
+        let first = "x".repeat(MAX_DEFERRED_CONTROL_NOTIFICATION_BYTES / 2);
+        let second = "y".repeat(MAX_DEFERRED_CONTROL_NOTIFICATION_BYTES / 2);
+        deferred.defer_notification(first.clone());
+        deferred.defer_notification(second);
+        assert_eq!(
+            deferred.notification_bytes,
+            MAX_DEFERRED_CONTROL_NOTIFICATION_BYTES
+        );
+
+        assert_eq!(deferred.pop_notification(), Some(first));
+        assert_eq!(
+            deferred.notification_bytes,
+            MAX_DEFERRED_CONTROL_NOTIFICATION_BYTES / 2
+        );
+
+        deferred.defer_notification("z".repeat(MAX_DEFERRED_CONTROL_NOTIFICATION_BYTES / 2 + 1));
+        assert!(deferred.notifications.is_empty());
+        assert_eq!(deferred.notification_bytes, 0);
+        assert!(deferred.exit_reason.is_some());
     }
 }
 

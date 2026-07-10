@@ -87,6 +87,8 @@ impl RequestHandler {
 
         let socket_path = self.socket_path();
         let attached_count = self.attached_count(&target).await;
+        #[cfg(windows)]
+        self.wait_for_windows_deferred_all_pane_pids().await;
         let rendered_command = self
             .render_queued_new_window_command(
                 command.as_deref(),
@@ -100,8 +102,6 @@ impl RequestHandler {
             crate::legacy_command::from_legacy_command(rendered_command.as_deref());
         let client_environment = client_environment_snapshot(requester_pid);
         let spawn_environment = client_spawn_environment(client_environment.as_ref());
-        #[cfg(windows)]
-        self.wait_for_windows_deferred_all_pane_pids().await;
         let (response, inline_hooks) = capture_inline_hooks(async {
             let response = {
                 let mut state = self.state.lock().await;

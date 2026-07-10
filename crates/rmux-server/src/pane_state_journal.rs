@@ -6,10 +6,17 @@ use rmux_core::events::{SubscriptionLimitError, SubscriptionLimits};
 use rmux_core::PaneId;
 use rmux_proto::{
     ForegroundStateDto, PaneStateClosedReason, PaneStateEventDto, PaneStateSubscriptionId,
+    DEFAULT_MAX_DETACHED_FRAME_LENGTH,
 };
+
+#[path = "pane_state_journal/retention.rs"]
+mod retention;
+
+use retention::retained_record_bytes;
 
 pub(crate) const PANE_STATE_JOURNAL_CAPACITY: usize = 4096;
 pub(crate) const PANE_STATE_CURSOR_BATCH: usize = 256;
+pub(crate) const PANE_STATE_JOURNAL_BYTE_CAPACITY: usize = DEFAULT_MAX_DETACHED_FRAME_LENGTH / 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PaneStateInclude {
@@ -135,6 +142,8 @@ pub(crate) struct PaneStateSubscriptionInfo {
 #[derive(Debug)]
 pub(crate) struct PaneStateJournal {
     capacity: usize,
+    byte_capacity: usize,
+    retained_bytes: usize,
     next_revision: u64,
     next_subscription: u64,
     limits: SubscriptionLimits,
@@ -159,8 +168,18 @@ impl PaneStateJournal {
     }
 
     pub(crate) fn with_limits(capacity: usize, limits: SubscriptionLimits) -> Self {
+        Self::with_limits_and_byte_capacity(capacity, PANE_STATE_JOURNAL_BYTE_CAPACITY, limits)
+    }
+
+    fn with_limits_and_byte_capacity(
+        capacity: usize,
+        byte_capacity: usize,
+        limits: SubscriptionLimits,
+    ) -> Self {
         Self {
             capacity: capacity.max(1),
+            byte_capacity: byte_capacity.max(1),
+            retained_bytes: 0,
             next_revision: 0,
             next_subscription: 1,
             limits,
@@ -186,20 +205,28 @@ impl PaneStateJournal {
     ) -> u64 {
         self.next_revision = self.next_revision.saturating_add(1);
         let revision = self.next_revision;
-        self.records.push_back(PaneStateRecord {
+        let record = PaneStateRecord {
             revision,
             pane_id,
             generation,
             change,
-        });
+        };
+        self.retained_bytes = self
+            .retained_bytes
+            .saturating_add(retained_record_bytes(&record));
+        self.records.push_back(record);
         increment_count(&mut self.retained_record_counts, pane_id);
-        while self.records.len() > self.capacity {
+        while self.records.len() > self.capacity || self.retained_bytes > self.byte_capacity {
             if let Some(record) = self.records.pop_front() {
+                self.retained_bytes = self
+                    .retained_bytes
+                    .saturating_sub(retained_record_bytes(&record));
                 decrement_count(&mut self.retained_record_counts, record.pane_id);
                 self.record_eviction(&record);
                 self.prune_evicted_revision_for(record.pane_id);
             }
         }
+        debug_assert!(self.retained_bytes <= self.byte_capacity);
         revision
     }
 
@@ -686,6 +713,64 @@ mod tests {
         );
         journal.remember_pane_closed_event(pane_id, PaneStateClosedReason::Killed, revision);
         revision
+    }
+
+    #[test]
+    fn journal_byte_budget_evicts_oversized_records_and_preserves_cursor_progress() {
+        let watched = pane_id(41);
+        let mut journal =
+            PaneStateJournal::with_limits_and_byte_capacity(8, 512, SubscriptionLimits::default());
+        let subscription = journal
+            .subscribe(
+                7,
+                watched,
+                PaneStateInclude {
+                    title: true,
+                    options: false,
+                    foreground: false,
+                },
+            )
+            .expect("subscription fits");
+
+        let oversized_revision = journal.push(
+            watched,
+            Some(1),
+            PaneStateChange::TitleChanged {
+                old: "a".repeat(512),
+                new: "b".repeat(512),
+            },
+        );
+        assert_eq!(oversized_revision, 1);
+        assert!(journal.records.is_empty());
+        assert_eq!(journal.retained_bytes, 0);
+
+        let mut events = Vec::new();
+        assert_eq!(
+            journal
+                .read_after(7, subscription, 0, 8, &mut events)
+                .expect("lag is reported"),
+            PaneStateRead::Lag {
+                missed_from_revision: 0,
+                resume_revision: 1,
+            }
+        );
+        assert!(events.is_empty());
+
+        journal.push(
+            watched,
+            Some(1),
+            PaneStateChange::TitleChanged {
+                old: "b".to_owned(),
+                new: "c".to_owned(),
+            },
+        );
+        assert!(journal.retained_bytes <= journal.byte_capacity);
+        assert!(matches!(
+            journal
+                .read_after(7, subscription, 1, 8, &mut events)
+                .expect("cursor progresses after rebase"),
+            PaneStateRead::Ready { event_count: 1, .. }
+        ));
     }
 
     #[test]

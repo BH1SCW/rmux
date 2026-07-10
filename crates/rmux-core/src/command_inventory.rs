@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::fmt;
 
 use crate::command_parser::COMMAND_TABLE;
+use crate::formats::{render_template, FormatContext};
 
 #[path = "command_inventory/signatures.rs"]
 mod signatures;
@@ -153,53 +154,11 @@ fn is_rmux_extension(name: &str) -> bool {
 }
 
 fn render_list_commands_template(template: &str, name: &str, alias: &str, usage: &str) -> String {
-    let mut rendered = String::with_capacity(template.len());
-    let mut index = 0;
-    while index < template.len() {
-        let rest = &template[index..];
-        if rest.starts_with("##") {
-            rendered.push('#');
-            index += 2;
-            continue;
-        }
-        if rest.starts_with("#{") {
-            let value_start = index + 2;
-            let value_rest = &template[value_start..];
-            let Some(value_len) = value_rest.find('}') else {
-                return rendered;
-            };
-            let variable = &template[value_start..value_start + value_len];
-            if variable.contains("#{") && !variable.starts_with("?#{") {
-                return rendered;
-            }
-            rendered.push_str(list_commands_format_value(variable, name, alias, usage));
-            index = value_start + value_len + 1;
-            continue;
-        }
-
-        let next = rest
-            .chars()
-            .next()
-            .expect("index remains inside template while scanning");
-        rendered.push(next);
-        index += next.len_utf8();
-    }
-    rendered
-}
-
-fn list_commands_format_value<'a>(
-    variable: &str,
-    name: &'a str,
-    alias: &'a str,
-    usage: &'a str,
-) -> &'a str {
-    match variable {
-        "command_list_name" => name,
-        "command_list_alias" => alias,
-        "command_list_usage" => usage,
-        "command_name" | "command_alias" | "command_usage" => "",
-        _ => "",
-    }
+    let variables = FormatContext::new()
+        .with_named_value("command_list_name", name)
+        .with_named_value("command_list_alias", alias)
+        .with_named_value("command_list_usage", usage);
+    render_template(template, &variables)
 }
 
 fn list_command_usage(name: &str) -> &'static str {
@@ -277,6 +236,34 @@ mod tests {
                 Some("linkw"),
             ),
             "abc"
+        );
+    }
+
+    #[test]
+    fn formatted_list_commands_supports_tmux_conditionals_and_modifiers() {
+        assert_eq!(
+            render_list_commands_line(
+                Some("#{?command_list_alias,alias,none}"),
+                "list-commands",
+                Some("lscm"),
+            ),
+            "alias"
+        );
+        assert_eq!(
+            render_list_commands_line(
+                Some("#{=5:command_list_name}"),
+                "list-commands",
+                Some("lscm"),
+            ),
+            "list-"
+        );
+        assert_eq!(
+            render_list_commands_line(
+                Some("#{?#{==:#{command_list_name},list-commands},#{command_list_alias},no}",),
+                "list-commands",
+                Some("lscm"),
+            ),
+            "lscm"
         );
     }
 

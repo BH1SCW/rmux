@@ -113,6 +113,7 @@ fn release_workflows_bind_perf_and_do_not_mask_snap_or_ctrl_failures() {
             "RMUX_PERF_EXPECTED_PLATFORM: linux",
             "RMUX_PERF_EXPECTED_PROVENANCE:",
             "RMUX_PERF_MAX_CURRENT_AGE_SECONDS: \"21600\"",
+            "RMUX_PERF_GATE_MODE: portable-budget",
         ] {
             assert!(
                 workflow.contains(required),
@@ -130,8 +131,55 @@ fn release_workflows_bind_perf_and_do_not_mask_snap_or_ctrl_failures() {
         .any(|line| line.contains("continue-on-error")));
     assert!(release.contains("if-no-files-found: error"));
     assert!(release.contains("RMUX_WINDOWS_CTRL_MATRIX_EVIDENCE_JSON"));
+    assert!(release.contains("\"-Rmux\", $releaseBin"));
+    assert!(
+        release.contains("$packageHelper = \"target/$env:TARGET/$env:PROFILE_DIR/rmux-full.exe\"")
+    );
+    assert!(release.contains(
+        "$runtimeHelper = \"target/$env:TARGET/$env:PROFILE_DIR/libexec/rmux/rmux.exe\""
+    ));
+    assert!(release.contains("kind = \"rmux-windows-release-binaries\""));
+    assert!(release.contains("-ReuseReleaseBinaries"));
+    assert!(release.contains("-ReleaseBinaryManifest"));
+    assert!(release.contains("\"--features\", \"tiny-cli\""));
     assert!(release.contains("needs.source-gates.outputs.is_prerelease != 'true'"));
     assert!(release.contains("release_args+=(--prerelease)"));
+    assert!(release.contains("RPM-GPG-KEY-rmux-repository"));
+}
+
+#[test]
+fn windows_package_reuses_the_exact_ctrl_tested_release_binaries() {
+    let release = include_str!("../.github/workflows/release.yml");
+    let package = include_str!("../scripts/package-windows.ps1");
+
+    for required in [
+        "rmux-windows-release-binaries",
+        "binary_sha256",
+        "helper_binary_sha256",
+        "daemon_binary_sha256",
+        "-ReuseReleaseBinaries",
+        "-ReleaseBinaryManifest",
+    ] {
+        assert!(
+            release.contains(required) && package.contains(required),
+            "Windows release binary reuse lost {required}"
+        );
+    }
+    assert!(package.contains("-SkipBuild and -ReuseReleaseBinaries are mutually exclusive"));
+    assert!(package.contains("-ReuseReleaseBinaries requires a clean tracked worktree"));
+    assert!(package.contains("release binary manifest Git commit does not match HEAD"));
+    assert!(package.contains("-not $SkipBuild -and -not $ReuseReleaseBinaries"));
+
+    let package_step = release
+        .split("- name: Create Windows archive")
+        .nth(1)
+        .expect("Windows archive step");
+    let package_step = package_step
+        .split("- uses: actions/upload-artifact")
+        .next()
+        .expect("bounded Windows archive step");
+    assert!(package_step.contains("-ReuseReleaseBinaries"));
+    assert!(package_step.contains("target/windows-ctrl-matrix/release-binaries.json"));
 }
 
 #[test]
@@ -169,6 +217,8 @@ fn perf_current_and_darwin_baseline_validation_fail_closed_on_identity_drift() {
     assert!(baseline_check.contains("does not match expected"));
     assert!(gate.contains("missing required Darwin perf baseline"));
     assert!(gate.contains("run this mandatory comparison on the baseline owner host"));
+    assert!(gate.contains("perf-gate=portable-budget enforcement=absolute-budgets"));
+    assert!(gate.contains("scripts/check-perf-current.py"));
 }
 
 #[test]
@@ -269,6 +319,71 @@ fn rss_fd_detector_does_not_match_foreign_process_arguments() {
         .expect("run RSS/FD scanner self-test");
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(stdout(&output).contains("process scanner self-test passed"));
+}
+
+#[test]
+#[cfg(unix)]
+fn rpm_repository_publishes_both_package_and_repodata_key_urls() {
+    let root = temp_dir("rpm-repository-keys");
+    let tools = root.join("tools");
+    let input = root.join("input");
+    let output = root.join("output");
+    fs::create_dir_all(&tools).expect("create fake tool directory");
+    fs::create_dir_all(&input).expect("create RPM input directory");
+    fs::write(input.join("rmux-0.9.0-1.x86_64.rpm"), b"rpm").expect("write fake RPM");
+
+    let createrepo = tools.join("createrepo_c");
+    fs::write(
+        &createrepo,
+        "#!/bin/sh\nset -eu\nmkdir -p \"$1/repodata\"\nprintf metadata > \"$1/repodata/repomd.xml\"\n",
+    )
+    .expect("write fake createrepo");
+    make_executable(&createrepo);
+    let rpmsign = tools.join("rpmsign");
+    fs::write(&rpmsign, "#!/bin/sh\nexit 0\n").expect("write fake rpmsign");
+    make_executable(&rpmsign);
+    let gpg = tools.join("gpg");
+    fs::write(
+        &gpg,
+        "#!/bin/sh\nset -eu\nout=\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = --output ]; then out=$2; shift 2; else shift; fi\ndone\n[ -n \"$out\" ]\nprintf signature > \"$out\"\n",
+    )
+    .expect("write fake gpg");
+    make_executable(&gpg);
+
+    let path = format!(
+        "{}:{}",
+        tools.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let result = Command::new(repo_root().join("scripts/generate-rpm-repository.sh"))
+        .args(["--input-dir"])
+        .arg(&input)
+        .args(["--output-dir"])
+        .arg(&output)
+        .args([
+            "--baseurl",
+            "https://packages.example/rpm",
+            "--gpg-key-url",
+            "https://packages.example/rpm/package.asc",
+            "--repo-gpg-key-url",
+            "https://packages.example/rpm/repodata.asc",
+            "--rpm-signing-key",
+            "package-key",
+            "--repo-signing-key",
+            "repository-key",
+        ])
+        .env("PATH", path)
+        .current_dir(repo_root())
+        .output()
+        .expect("run RPM repository generator");
+    assert!(result.status.success(), "{}", stderr(&result));
+    let config = fs::read_to_string(output.join("rmux.repo")).expect("read generated repo file");
+    assert!(config.contains(
+        "gpgkey=https://packages.example/rpm/package.asc https://packages.example/rpm/repodata.asc"
+    ));
+    assert!(config.contains("gpgcheck=1"));
+    assert!(config.contains("repo_gpgcheck=1"));
+    fs::remove_dir_all(root).expect("remove temp directory");
 }
 
 #[cfg(unix)]
