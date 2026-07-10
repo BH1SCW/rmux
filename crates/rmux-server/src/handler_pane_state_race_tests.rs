@@ -125,6 +125,7 @@ async fn move_window_k_journals_the_destination_removed_at_commit_for_two_connec
     let source = create_session(&handler, "a01-move-source").await;
     let destination = create_session(&handler, "a01-move-destination").await;
     let interloper = create_session(&handler, "a01-move-interloper").await;
+    handler.wait_for_initial_panes_for_test().await;
     let destination_target = PaneTarget::with_window(destination.clone(), 0, 0);
     let (old_subscription, old_revision, old_pane_id) =
         subscribe(&handler, 1001, destination_target.clone(), false).await;
@@ -178,6 +179,7 @@ async fn link_window_journals_the_destination_removed_at_commit_for_two_connecti
     let source = create_session(&handler, "a01-link-source").await;
     let destination = create_session(&handler, "a01-link-destination").await;
     let interloper = create_session(&handler, "a01-link-interloper").await;
+    handler.wait_for_initial_panes_for_test().await;
     let destination_target = PaneTarget::with_window(destination.clone(), 0, 0);
     let (old_subscription, old_revision, old_pane_id) =
         subscribe(&handler, 1011, destination_target.clone(), false).await;
@@ -235,6 +237,7 @@ async fn unlink_window_journals_last_link_decided_at_commit_for_two_connections(
     let peer = create_session(&handler, "a01-unlink-peer").await;
     create_window(&handler, &owner, 1).await;
     create_window(&handler, &peer, 1).await;
+    handler.wait_for_initial_panes_for_test().await;
     let linked = handler
         .handle(Request::LinkWindow(LinkWindowRequest {
             source: WindowTarget::with_window(owner.clone(), 0),
@@ -300,6 +303,7 @@ async fn unlink_window_journals_last_link_decided_at_commit_for_two_connections(
 async fn kill_during_lag_rebase_returns_current_snapshot_then_terminal_closed() {
     let handler = Arc::new(RequestHandler::new());
     let session = create_session(&handler, "a03-kill-during-lag").await;
+    handler.wait_for_initial_panes_for_test().await;
     let target = PaneTarget::with_window(session.clone(), 0, 0);
     let (lag_subscription, lag_revision, watched_pane_id) =
         subscribe(&handler, 1031, target.clone(), false).await;
@@ -362,6 +366,7 @@ async fn kill_during_lag_rebase_returns_current_snapshot_then_terminal_closed() 
 async fn pane_option_mutation_and_journal_order_are_linearized() {
     let handler = Arc::new(RequestHandler::new());
     let session = create_session(&handler, "pane-option-linearized").await;
+    handler.wait_for_initial_panes_for_test().await;
     let target = PaneTarget::with_window(session.clone(), 0, 0);
     let (subscription, revision, pane_id) = subscribe(&handler, 1041, target.clone(), true).await;
 

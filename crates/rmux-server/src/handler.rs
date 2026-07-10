@@ -800,6 +800,12 @@ impl RequestHandler {
 
     #[cfg(not(test))]
     async fn pause_before_pane_option_journal(&self) {}
+
+    #[cfg(test)]
+    async fn wait_for_initial_panes_for_test(&self) {
+        #[cfg(windows)]
+        self.wait_for_windows_deferred_all_pane_pids().await;
+    }
 }
 
 #[cfg(test)]

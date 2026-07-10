@@ -493,6 +493,7 @@ async fn failed_respawn_window_preserves_the_old_layout_terminal_and_lifecycle()
     let handler = RequestHandler::new();
     let alpha = session_name("respawn-window-rollback");
     create_session(&handler, alpha.as_str()).await;
+    handler.wait_for_initial_panes_for_test().await;
     let (session_before, pane_id, lifecycle_before) = {
         let state = handler.state.lock().await;
         let session = state.sessions.session(&alpha).expect("session exists");

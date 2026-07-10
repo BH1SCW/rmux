@@ -231,11 +231,23 @@ where
     }
     .await;
 
-    let drain_result = output.finish();
+    let drain_result = finish_attach_output(output).await;
     match (attach_result, drain_result) {
         (_, Err(error)) => Err(error),
         (result, Ok(())) => result,
     }
+}
+
+async fn finish_attach_output(
+    mut output: AttachOutputQueue,
+) -> std::result::Result<(), ClientError> {
+    tokio::task::spawn_blocking(move || output.finish())
+        .await
+        .map_err(|error| {
+            ClientError::Io(io::Error::other(format!(
+                "attach output drain task failed: {error}"
+            )))
+        })?
 }
 
 fn drain_attach_messages(

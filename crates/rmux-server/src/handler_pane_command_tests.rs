@@ -2007,6 +2007,7 @@ async fn cross_session_swap_rollback_restores_owner_and_session_pair() {
     create_session(&handler, &owner).await;
     create_grouped_session(&handler, &peer, &owner).await;
     create_session(&handler, &target).await;
+    handler.wait_for_initial_panes_for_test().await;
     let (owner_before, peer_before, target_before) = {
         let mut state = handler.state.lock().await;
         let snapshots = (
