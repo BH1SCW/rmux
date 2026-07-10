@@ -698,8 +698,7 @@ async fn pane_alert_callback_can_be_invoked_from_reader_thread() {
     .join()
     .expect("reader-thread alert callback should not panic outside the Tokio runtime");
 
-    let event = recv_lifecycle(&mut lifecycle).await;
-    assert_eq!(event.hook_name, HookName::AlertActivity);
+    recv_lifecycle_hook(&mut lifecycle, HookName::AlertActivity).await;
 }
 
 #[tokio::test]

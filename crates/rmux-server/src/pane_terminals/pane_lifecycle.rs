@@ -488,14 +488,31 @@ impl HandlerState {
             self.clear_marked_pane_if_id(*pane_id);
         }
 
-        let mut removed_terminals = match self
-            .terminals
-            .remove_pane_batch(&runtime_session_name, committed_outcome.removed_pane_ids())
-        {
-            Ok(removed_terminals) => removed_terminals,
-            Err(error) => {
-                self.replace_session(&session_name, previous_session)?;
-                return Err(error);
+        #[cfg(windows)]
+        let terminal_pane_ids = committed_outcome
+            .removed_pane_ids()
+            .iter()
+            .copied()
+            .filter(|pane_id| {
+                self.terminals
+                    .ensure_panes_exist(&runtime_session_name, &[*pane_id])
+                    .is_ok()
+            })
+            .collect::<Vec<_>>();
+        #[cfg(not(windows))]
+        let terminal_pane_ids = committed_outcome.removed_pane_ids().to_vec();
+        let mut removed_terminals = if terminal_pane_ids.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            match self
+                .terminals
+                .remove_pane_batch(&runtime_session_name, &terminal_pane_ids)
+            {
+                Ok(removed_terminals) => removed_terminals,
+                Err(error) => {
+                    self.replace_session(&session_name, previous_session)?;
+                    return Err(error);
+                }
             }
         };
         let mut removed_outputs =
@@ -510,6 +527,10 @@ impl HandlerState {
                 &error,
             )?;
             return Err(error);
+        }
+        #[cfg(windows)]
+        for pane_id in committed_outcome.removed_pane_ids() {
+            let _ = self.cancel_starting_pane(&runtime_session_name, *pane_id);
         }
         removed_outputs.abort_output_readers();
         terminate_removed_terminals(&mut removed_terminals);

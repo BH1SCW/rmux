@@ -845,34 +845,7 @@ impl RequestHandler {
     #[cfg(test)]
     async fn wait_for_initial_panes_for_test(&self) {
         #[cfg(windows)]
-        {
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
-            loop {
-                let still_starting = {
-                    let state = self.state.lock().await;
-                    let any_starting = state.sessions.iter().any(|(session_name, session)| {
-                        session.windows().iter().any(|(window_index, window)| {
-                            window.panes().iter().any(|pane| {
-                                state.pane_is_starting_in_window(
-                                    session_name,
-                                    *window_index,
-                                    pane.index(),
-                                )
-                            })
-                        })
-                    });
-                    any_starting
-                };
-                if !still_starting {
-                    break;
-                }
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "timed out waiting for initial pane startup markers"
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            }
-        }
+        self.wait_for_windows_deferred_all_panes_ready().await;
     }
 }
 
