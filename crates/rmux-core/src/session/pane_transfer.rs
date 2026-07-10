@@ -489,9 +489,14 @@ impl Session {
                 detached_last_after_removal_id,
             );
         } else {
+            let last_after_id = if active_before_id == moved_pane_id {
+                last_before_id
+            } else {
+                Some(active_before_id)
+            };
             window.renumber_panes_by_position_stamping(
                 moved_pane_id,
-                (active_before_id != moved_pane_id).then_some(active_before_id),
+                last_after_id,
                 Some(active_before_id),
             );
         }

@@ -160,7 +160,7 @@ fn display_message_should_use_tiny(args: &[OsString]) -> bool {
         };
         match arg {
             "--" => {
-                if args[index + 1..].is_empty() || !all_utf8(&args[index + 1..]) {
+                if args[index + 1..].len() != 1 || !all_utf8(&args[index + 1..]) {
                     return false;
                 }
                 message = true;
@@ -186,7 +186,7 @@ fn display_message_should_use_tiny(args: &[OsString]) -> bool {
             "-a" | "-I" | "-l" | "-N" | "-v" | "--json" | "-c" | "-d" => return false,
             value if value.starts_with('-') => return false,
             _ => {
-                if !all_utf8(&args[index..]) {
+                if args[index..].len() != 1 || !all_utf8(&args[index..]) {
                     return false;
                 }
                 message = true;
@@ -355,6 +355,7 @@ fn show_options_complex_forms_stay_on_full_helper_path() {
         [].as_slice(),
         ["-g", "status"].as_slice(),
         ["-g", "-v"].as_slice(),
+        ["-gH"].as_slice(),
         ["-w"].as_slice(),
     ] {
         assert!(parse_show_options(&os_args(args), false).is_none());
@@ -756,6 +757,8 @@ fn display_message_complex_forms_fall_back_to_helper() {
         ["-p", "-t", "%1", "#{pane_id}"].as_slice(),
         ["-p", "#{pane_id}", ";", "list-sessions"].as_slice(),
         ["-p", "echo;", "list-sessions"].as_slice(),
+        ["-p", "one", "two"].as_slice(),
+        ["-p", "--", "one", "two"].as_slice(),
     ] {
         assert!(
             parse_display_message(&os_args(args)).is_none(),

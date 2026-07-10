@@ -24,6 +24,14 @@ Options:
 Environment:
   RMUX_PERF_CURRENT_JSON  Required current-run perf JSON for release comparison.
   RMUX_PERF_AUTO_CURRENT  Set to 1 to generate current perf JSON locally.
+  RMUX_PERF_EXPECTED_GIT_SHA
+                          Commit that a current perf artifact must measure.
+  RMUX_PERF_EXPECTED_PLATFORM
+                          Platform that a current perf artifact must measure.
+  RMUX_PERF_EXPECTED_PROVENANCE
+                          Invocation identity stamped into a current perf artifact.
+  RMUX_PERF_MAX_CURRENT_AGE_SECONDS
+                          Maximum accepted current artifact age (default: 21600).
 USAGE
 }
 
@@ -83,12 +91,35 @@ done
 
 cd "$repo_root"
 gate_platform="$(uname -s | tr '[:upper:]' '[:lower:]')"
+gate_machine="$(uname -m | tr '[:upper:]' '[:lower:]')"
 if [ "$gate_platform" = "darwin" ]; then
   perf_baseline="benches/perf/baselines/release-0.9.0.json"
 else
   perf_baseline="benches/perf/baselines/release-0.9.0-${gate_platform}.json"
 fi
 perf_current="${RMUX_PERF_CURRENT_JSON:-}"
+git_head="$(git rev-parse HEAD)"
+perf_expected_git_sha="${RMUX_PERF_EXPECTED_GIT_SHA:-$git_head}"
+perf_expected_platform="${RMUX_PERF_EXPECTED_PLATFORM:-$gate_platform}"
+perf_expected_provenance="${RMUX_PERF_EXPECTED_PROVENANCE:-local:$git_head}"
+perf_max_current_age="${RMUX_PERF_MAX_CURRENT_AGE_SECONDS:-21600}"
+package_version="$(awk '
+  /^\[workspace\.package\]$/ { in_workspace = 1; next }
+  /^\[/ { in_workspace = 0 }
+  in_workspace && $1 == "version" { gsub(/"/, "", $3); print $3; exit }
+' Cargo.toml)"
+[ -n "$package_version" ] || die "unable to read workspace package version"
+case "$perf_max_current_age" in
+  ''|*[!0-9]*|0) die "RMUX_PERF_MAX_CURRENT_AGE_SECONDS must be a positive integer" ;;
+esac
+[ "$perf_expected_git_sha" = "$git_head" ] ||
+  die "RMUX_PERF_EXPECTED_GIT_SHA=$perf_expected_git_sha does not match checkout $git_head"
+[ "$perf_expected_platform" = "$gate_platform" ] ||
+  die "RMUX_PERF_EXPECTED_PLATFORM=$perf_expected_platform does not match host $gate_platform"
+[ -n "$perf_expected_provenance" ] || die "RMUX_PERF_EXPECTED_PROVENANCE must not be empty"
+export RMUX_PERF_EXPECTED_GIT_SHA="$perf_expected_git_sha"
+export RMUX_PERF_EXPECTED_PLATFORM="$perf_expected_platform"
+export RMUX_PERF_EXPECTED_PROVENANCE="$perf_expected_provenance"
 
 case "$target_dir" in
   /*) ;;
@@ -106,27 +137,26 @@ run_step "feature inventory" \
   cargo run --locked --package xtask -- feature-inventory --check
 run_step "formatting" cargo fmt --all -- --check
 run_step "perf comparator self-test" python3 scripts/perf-diff.py --self-test
+darwin_perf_baseline="benches/perf/baselines/release-0.9.0.json"
+[ -f "$darwin_perf_baseline" ] ||
+  die "missing required Darwin perf baseline at $darwin_perf_baseline"
+run_step "committed Darwin perf baseline" \
+  python3 scripts/check-perf-baseline.py "$darwin_perf_baseline" --expected-platform darwin
+linux_perf_baseline="benches/perf/baselines/release-0.9.0-linux.json"
+if [ -f "$linux_perf_baseline" ]; then
+  run_step "committed Linux perf baseline" \
+    python3 scripts/check-perf-baseline.py "$linux_perf_baseline" --expected-platform linux
+fi
 if [ ! -f "$perf_baseline" ]; then
-  # Perf comparison is only statistically meaningful against a baseline
-  # recorded on the same platform and machine class. Linux release gates fail
-  # closed without their committed baseline; other platforms without a baseline
-  # report an explicit, visible skip instead of comparing cross-machine noise.
-  if [ "$gate_platform" = linux ]; then
-    die "missing linux perf baseline at $perf_baseline; record one with scripts/perf-baseline.sh on the linux release machine before running the release gate"
-  fi
-  [ -z "$perf_current" ] || die "RMUX_PERF_CURRENT_JSON is set but no $gate_platform baseline exists at $perf_baseline; record one with scripts/perf-bench.sh on the $gate_platform release machine first"
-  printf 'perf-comparator=skipped-no-%s-baseline enforcement=same-platform-baseline see=RELEASING.md\n' "$gate_platform"
-  if [ -n "${GITHUB_ACTIONS:-}" ]; then
-    printf '::warning::release-review perf comparator skipped: no %s baseline is committed; perf regression enforcement requires a same-platform baseline (see RELEASING.md)\n' "$gate_platform"
-  fi
+  die "missing $gate_platform perf baseline at $perf_baseline; record one with scripts/perf-baseline.sh on the release machine before running the release gate"
 else
   run_step "perf baseline JSON" \
     bash -c 'test -s "$1" && python3 -m json.tool "$1" >/dev/null' _ "$perf_baseline"
-  run_step "perf baseline Lot 9 coverage" python3 scripts/check-perf-baseline.py "$perf_baseline"
+  run_step "perf baseline Lot 9 coverage" \
+    python3 scripts/check-perf-baseline.py "$perf_baseline" --expected-platform "$gate_platform"
   # Timings only compare meaningfully on the machine that recorded the
-  # baseline: enforce there, and report an explicit skip on any other host
-  # (GitHub hosted runners included) instead of failing on cross-machine
-  # noise or silently passing on it.
+  # baseline. A mandatory release gate cannot turn missing owner-host evidence
+  # into a green skip, so every provenance mismatch fails closed.
   baseline_fingerprint="$(python3 -c '
 import json, sys
 payload = json.load(open(sys.argv[1]))
@@ -143,19 +173,9 @@ print(environment.get("host_fingerprint") or "")
     current_fingerprint="$(printf 'hostname:%s' "$(hostname)" | shasum -a 256 | cut -c1-16)"
   fi
   if [ -z "$baseline_fingerprint" ]; then
-    if [ "$gate_platform" = linux ]; then
-      die "linux perf baseline $perf_baseline has no environment.host_fingerprint; re-record it with the updated scripts/perf-baseline.sh on the linux release machine"
-    fi
-    printf 'perf-comparator=skipped-legacy-%s-baseline-without-host-fingerprint enforcement=same-machine-baseline see=RELEASING.md\n' "$gate_platform"
-    if [ -n "${GITHUB_ACTIONS:-}" ]; then
-      printf '::warning::release-review perf comparator skipped: %s baseline lacks a host fingerprint; re-record it with scripts/perf-baseline.sh on the %s release machine (see RELEASING.md)\n' "$gate_platform" "$gate_platform"
-    fi
+    die "$gate_platform perf baseline $perf_baseline has no environment.host_fingerprint; re-record it cleanly with scripts/perf-baseline.sh on the release machine"
   elif [ "$baseline_fingerprint" != "$current_fingerprint" ]; then
-    printf 'perf-comparator=skipped-host-mismatch baseline-host=%s current-host=%s enforcement=release-machine-only see=RELEASING.md\n' \
-      "$baseline_fingerprint" "$current_fingerprint"
-    if [ -n "${GITHUB_ACTIONS:-}" ]; then
-      printf '::warning::release-review perf comparator skipped: this host did not record the %s baseline; perf regressions are enforced on the release machine before tagging (see RELEASING.md)\n' "$gate_platform"
-    fi
+    die "perf baseline host fingerprint mismatch: baseline=$baseline_fingerprint current=$current_fingerprint; run this mandatory comparison on the baseline owner host"
   else
     if [ -z "$perf_current" ]; then
       if [ "${RMUX_PERF_AUTO_CURRENT:-0}" != "1" ]; then
@@ -172,6 +192,13 @@ print(environment.get("host_fingerprint") or "")
     fi
     run_step "perf comparator" \
       python3 scripts/perf-diff.py "$perf_baseline" "$perf_current" \
+        --expected-current-commit "$perf_expected_git_sha" \
+        --expected-current-platform "$perf_expected_platform" \
+        --expected-current-machine "$gate_machine" \
+        --expected-current-host-fingerprint "$current_fingerprint" \
+        --expected-current-provenance "$perf_expected_provenance" \
+        --expected-current-binary-version "rmux $package_version" \
+        --max-current-age-seconds "$perf_max_current_age" \
         --fail-on-regression \
         --json-out "$target_dir/perf-current-diff.json"
   fi

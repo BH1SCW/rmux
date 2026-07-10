@@ -13,7 +13,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::{JoinError, JoinSet};
 use tracing::{debug, warn};
 
-use crate::control::{self, ControlLifecycle, ControlServerEvent};
+use crate::control::{self, ControlLifecycle, ControlServerEvent, ControlUpgradeInput};
 use crate::daemon::ShutdownHandle;
 use crate::handler::{
     attach_support::AttachRegistration, ControlRegistration, DetachedRequestGuard, PreparedSdkWait,
@@ -332,7 +332,11 @@ async fn serve_connection(
                     return result;
                 }
                 if let Some(control_upgrade) = outcome.control {
-                    let (server_event_tx, server_event_rx) = tokio::sync::mpsc::unbounded_channel::<ControlServerEvent>();
+                    let initial_command_count = control_upgrade.initial_command_count as usize;
+                    let (server_event_tx, server_event_rx) =
+                        tokio::sync::mpsc::channel::<ControlServerEvent>(
+                            control::CONTROL_SERVER_EVENT_CAPACITY,
+                        );
                     let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
                     let control_id = handler
                         .register_control_with_access(
@@ -354,7 +358,7 @@ async fn serve_connection(
                         stream,
                         Arc::clone(&handler),
                         requester.pid,
-                        buffered_bytes,
+                        ControlUpgradeInput::new(buffered_bytes, initial_command_count),
                         shutdown,
                         server_event_rx,
                         ControlLifecycle {

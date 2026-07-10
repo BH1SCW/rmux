@@ -267,7 +267,7 @@ $daemonBinaryBytes = (Get-Item -LiteralPath $daemonBinaryAbs).Length
 $gitCommit = GitOutput @("rev-parse", "HEAD")
 $gitStatus = GitOutput @("status", "--porcelain", "--untracked-files=no")
 $gitDirty = -not [string]::IsNullOrWhiteSpace($gitStatus)
-$releaseArtifact = (-not $SkipBuild) -and (-not $gitDirty)
+$releaseArtifact = ($Configuration -eq "release") -and (-not $SkipBuild) -and (-not $gitDirty)
 $generatedAtUtc = GitOutput @("show", "-s", "--format=%cI", "HEAD")
 
 $metadata = [ordered]@{

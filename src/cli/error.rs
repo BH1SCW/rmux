@@ -16,6 +16,7 @@ pub(crate) struct ExitFailure {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExitFailureKind {
     Generic,
+    AmbiguousTarget,
     UnsupportedWireVersion,
 }
 
@@ -32,8 +33,16 @@ impl ExitFailure {
         self.use_stderr
     }
 
+    pub(super) fn is_ambiguous_target(&self) -> bool {
+        self.kind == ExitFailureKind::AmbiguousTarget
+    }
+
     pub(crate) fn new(exit_code: i32, message: impl Into<String>) -> Self {
         Self::new_with_kind(exit_code, message, ExitFailureKind::Generic)
+    }
+
+    pub(super) fn ambiguous_target(message: impl Into<String>) -> Self {
+        Self::new_with_kind(1, message, ExitFailureKind::AmbiguousTarget)
     }
 
     fn new_with_kind(exit_code: i32, message: impl Into<String>, kind: ExitFailureKind) -> Self {

@@ -17,6 +17,9 @@ use crate::hook_compat::{
 };
 use crate::terminal::TerminalProfile;
 
+#[path = "handler_config/show_options.rs"]
+mod show_options;
+
 impl RequestHandler {
     pub(super) async fn handle_set_environment(
         &self,
@@ -202,6 +205,13 @@ impl RequestHandler {
             return Response::Error(ErrorResponse { error });
         }
 
+        if let Some(lines) = show_options::render_named_hook(&state, &request) {
+            return Response::ShowOptions(ShowOptionsResponse {
+                scope: request.scope,
+                output: command_output_from_lines(&lines),
+            });
+        }
+
         let mode = if request.include_inherited {
             rmux_core::ShowOptionsMode::ResolvedWithInheritanceMarkers
         } else if matches!(
@@ -221,7 +231,10 @@ impl RequestHandler {
             mode,
         ) {
             Ok(lines) => {
-                let lines = self.render_runtime_show_options_lines(&state, &request, lines);
+                let mut lines = self.render_runtime_show_options_lines(&state, &request, lines);
+                if request.include_hooks && request.name.is_none() {
+                    lines.extend(show_options::render_included_hooks(&state, &request));
+                }
                 Response::ShowOptions(ShowOptionsResponse {
                     scope: request.scope,
                     output: command_output_from_lines(&lines),

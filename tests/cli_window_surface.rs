@@ -617,13 +617,26 @@ fn new_window_kill_existing_replaces_only_window() -> Result<(), Box<dyn Error>>
 }
 
 #[test]
-fn new_window_select_existing_selects_matching_name() -> Result<(), Box<dyn Error>> {
+fn new_window_select_existing_matches_tmux_target_print_and_detach_semantics(
+) -> Result<(), Box<dyn Error>> {
     let _guard = window_surface_guard();
     let harness = CliHarness::new("new-window-select-existing")?;
     let mut daemon = harness.start_hidden_daemon()?;
 
     assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
     assert_success(&harness.run(&["new-window", "-d", "-t", "alpha", "-n", "reuse"])?);
+    let format_without_print = harness.run(&[
+        "new-window",
+        "-d",
+        "-t",
+        "alpha:3",
+        "-F",
+        "SHOULD-NOT-PRINT",
+        "-n",
+        "silent",
+    ])?;
+    assert_success(&format_without_print);
+    assert!(stdout(&format_without_print).is_empty());
     assert_success(&harness.run(&["select-window", "-t", "alpha:0"])?);
 
     let selected = harness.run(&[
@@ -639,10 +652,43 @@ fn new_window_select_existing_selects_matching_name() -> Result<(), Box<dyn Erro
     ])?;
 
     assert_eq!(selected.status.code(), Some(0));
-    assert_eq!(stdout(&selected), "1:reuse\n");
+    assert!(
+        stdout(&selected).is_empty(),
+        "tmux -S returns before -P output when it selects an existing window"
+    );
     assert!(stderr(&selected).is_empty());
     let active = harness.run(&["display-message", "-p", "-t", "alpha", "#{window_index}"])?;
     assert_eq!(stdout(&active), "1\n");
+
+    assert_success(&harness.run(&["select-window", "-t", "alpha:0"])?);
+    let detached = harness.run(&[
+        "new-window",
+        "-S",
+        "-d",
+        "-t",
+        "alpha:",
+        "-P",
+        "-n",
+        "reuse",
+    ])?;
+    assert_eq!(detached.status.code(), Some(0));
+    assert!(stdout(&detached).is_empty());
+    let active = harness.run(&["display-message", "-p", "-t", "alpha", "#{window_index}"])?;
+    assert_eq!(stdout(&active), "0\n");
+
+    let explicit_index =
+        harness.run(&["new-window", "-S", "-d", "-t", "alpha:1", "-n", "reuse"])?;
+    assert_eq!(explicit_index.status.code(), Some(1));
+    assert!(stderr(&explicit_index).contains("index 1 in use"));
+
+    assert_success(&harness.run(&["new-window", "-d", "-t", "alpha:2", "-n", "reuse"])?);
+    let ambiguous = harness.run(&["new-window", "-S", "-t", "alpha:", "-n", "reuse"])?;
+    assert_eq!(ambiguous.status.code(), Some(1));
+    assert!(
+        stderr(&ambiguous).contains("multiple windows named reuse"),
+        "stderr={:?}",
+        stderr(&ambiguous)
+    );
 
     terminate_child(daemon.child_mut())?;
     Ok(())
@@ -2264,6 +2310,19 @@ fn select_layout_accepts_mirrored_layout_names_like_tmux() -> Result<(), Box<dyn
         assert!(stdout(&output).is_empty(), "layout={layout}");
         assert!(stderr(&output).is_empty(), "layout={layout}");
     }
+
+    let config = harness.tmpdir().join("mirrored-layouts.conf");
+    fs::write(
+        &config,
+        "select-layout -t alpha:0 main-horizontal-mirrored\n\
+         select-layout -t alpha:0 main-vertical-mirrored\n",
+    )?;
+    assert_success(&harness.run(&["source-file", config.to_str().expect("utf-8 config path")])?);
+    assert_success(&harness.run(&[
+        "run-shell",
+        "-C",
+        "select-layout -t alpha:0 main-horizontal-mirrored",
+    ])?);
 
     terminate_child(daemon.child_mut())?;
     Ok(())
@@ -4219,6 +4278,48 @@ fn detach_client_requires_a_reachable_server() -> Result<(), Box<dyn Error>> {
     assert_eq!(output.status.code(), Some(1));
     assert!(stderr(&output).contains("no server running on "));
     assert!(stdout(&output).is_empty());
+    Ok(())
+}
+
+#[test]
+fn unique_session_prefixes_resolve_across_full_and_tiny_window_paths() -> Result<(), Box<dyn Error>>
+{
+    let _guard = window_surface_guard();
+    let harness = CliHarness::new("unique-session-prefixes")?;
+    let _daemon = harness.start_hidden_daemon()?;
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alphabet", "-n", "zero"])?);
+
+    assert_success(&harness.run(&["new-window", "-d", "-t", "alph", "-n", "one"])?);
+    let panes = harness.run(&[
+        "list-panes",
+        "-t",
+        "alph:0",
+        "-F",
+        "#{session_name}:#{window_index}.#{pane_index}",
+    ])?;
+    assert_eq!(panes.status.code(), Some(0));
+    assert_eq!(stdout(&panes), "alphabet:0.0\n");
+
+    assert_success(&harness.run(&["rename-window", "-t", "alph:0", "renamed"])?);
+    assert_success(&harness.run(&["select-window", "-t", "alph:1"])?);
+    let active = harness.run(&[
+        "display-message",
+        "-p",
+        "-t",
+        "alphabet",
+        "#{window_index}:#{window_name}",
+    ])?;
+    assert_eq!(active.status.code(), Some(0));
+    assert_eq!(stdout(&active), "1:one\n");
+
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alphanumeric"])?);
+    let ambiguous = harness.run(&["new-window", "-d", "-t", "al", "-n", "nope"])?;
+    assert_eq!(ambiguous.status.code(), Some(1));
+    assert!(
+        stderr(&ambiguous).contains("ambiguous"),
+        "{}",
+        stderr(&ambiguous)
+    );
     Ok(())
 }
 

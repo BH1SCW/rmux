@@ -104,7 +104,7 @@ impl RequestHandler {
                 |_, _| {},
             ) {
                 Ok(response) => {
-                    self.reopen_pane_state(pane_id);
+                    self.record_pane_respawn_boundary(pane_id);
                     (Response::RespawnPane(response), Some(pane_id))
                 }
                 Err(error) => (Response::Error(ErrorResponse { error }), None),
