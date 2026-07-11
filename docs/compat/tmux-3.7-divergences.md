@@ -441,9 +441,17 @@ bracketed; and a paste larger than one `ReadConsoleInputW` batch (32 records,
 end signal, so a mid-paste buffer drain can split one paste into adjacent
 bracketed regions.
 
+Because this can wrap burst-delivered typed text, the daemon strips
+bracketed-paste markers before feeding input to the command prompt on Windows
+(`handle_attached_prompt_input`): the prompt treats a paste as literal text, so
+without stripping the leading `ESC` of `ESC[200~` would cancel the prompt and the
+body would leak to the pane's shell.
+
 Test/fixture: `crates/rmux-client/src/attach_windows/input.rs` unit tests cover
 the multi-character burst, the single-character passthrough, the cross-batch
-continuation, the Control-chord exclusion, and embedded-marker stripping.
+continuation, the Control-chord exclusion, and embedded-marker stripping; the
+`tests/windows_prompt_overlay_chain.rs` command-prompt chain covers the prompt
+marker stripping.
 
 Inventory impact: bracketed paste is advertised on Windows, but the detection is
 a documented best-effort heuristic rather than terminal-driven bracketing.
