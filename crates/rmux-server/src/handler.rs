@@ -948,3 +948,7 @@ mod pane_state_race_tests;
 #[cfg(test)]
 #[path = "handler_pane_alias_lifecycle_tests.rs"]
 mod pane_alias_lifecycle_tests;
+
+#[cfg(test)]
+#[path = "handler_linked_pane_kill_tests.rs"]
+mod linked_pane_kill_tests;

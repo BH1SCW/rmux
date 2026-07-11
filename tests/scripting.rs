@@ -1955,6 +1955,29 @@ fn source_file_set_hook_accepts_compact_flag_clusters() -> Result<(), Box<dyn Er
 }
 
 #[test]
+fn source_file_hook_preserves_double_quotes_and_backslashes_exactly() -> Result<(), Box<dyn Error>>
+{
+    let harness = CliHarness::new("source-hook-quote-round-trip")?;
+    let _daemon = harness.start_hidden_daemon()?;
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
+    let config = harness.tmpdir().join("hook-quotes.conf");
+    fs::write(
+        &config,
+        r#"set-hook -g after-new-window { set-buffer -b got 'a"b\\c' }
+"#,
+    )?;
+
+    assert_success(&harness.run(&["source-file", config.to_str().expect("utf-8 config path")])?);
+    assert_success(&harness.run(&["new-window", "-d", "-t", "alpha"])?);
+    let shown = harness.run(&["show-buffer", "-b", "got"])?;
+
+    assert_eq!(shown.status.code(), Some(0));
+    assert_eq!(stdout(&shown), r#"a"b\\c"#);
+    assert!(stderr(&shown).is_empty());
+    Ok(())
+}
+
+#[test]
 fn source_file_set_hook_run_immediately_uses_current_session_scope() -> Result<(), Box<dyn Error>> {
     let harness = CliHarness::new("set-hook-run-immediate-current-session")?;
     let _daemon = harness.start_hidden_daemon()?;

@@ -11,9 +11,9 @@ use rmux_core::{events::SubscriptionLimits, PaneId};
 use rmux_proto::{
     encode_frame, ErrorResponse, KillSessionRequest, KillWindowRequest, LinkWindowRequest,
     MoveWindowRequest, MoveWindowTarget, NewSessionRequest, NewWindowRequest, OptionScopeSelector,
-    PaneKillRequest, PaneOptionSetRequest, PaneStateClosedReason, PaneStateCursorRequest,
-    PaneStateEventDto, PaneTarget, PaneTargetRef, Request, RespawnPaneRequest,
-    RespawnWindowRequest, Response, RmuxError, SelectPaneRequest, SessionName,
+    PaneKillRequest, PaneOptionGetRequest, PaneOptionSetRequest, PaneStateClosedReason,
+    PaneStateCursorRequest, PaneStateEventDto, PaneTarget, PaneTargetRef, Request,
+    RespawnPaneRequest, RespawnWindowRequest, Response, RmuxError, SelectPaneRequest, SessionName,
     SetOptionByNameRequest, SetOptionMode, SourceFileRequest, SplitDirection, SplitWindowRequest,
     SplitWindowTarget, SubscribePaneStateRequest, TerminalSize, UnlinkWindowRequest, WindowTarget,
 };
@@ -651,6 +651,62 @@ async fn pane_option_set_sdk_origin_emits_pane_state_option_event() {
             ..
         } if event_pane_id == pane_id && name == "@d2.sdk" && new_value == "sdk"
     ));
+}
+
+#[tokio::test]
+async fn oversized_pane_option_response_fails_before_committing() {
+    let handler = RequestHandler::new();
+    let (session, _target, pane_id) =
+        create_session_with_pane(&handler, "pane-option-frame-preflight").await;
+    let target = PaneTargetRef::by_id(session, pane_id);
+    let first = "A".repeat(4_300_000);
+    let second = "B".repeat(4_300_000);
+
+    let response = handler
+        .handle(Request::PaneOptionSet(PaneOptionSetRequest {
+            target: target.clone(),
+            name: "@large".to_owned(),
+            value: Some(first.clone()),
+            mode: SetOptionMode::Replace,
+            unset: false,
+        }))
+        .await;
+    assert!(
+        matches!(response, Response::PaneOptionSet(_)),
+        "{response:?}"
+    );
+
+    let response = handler
+        .handle(Request::PaneOptionSet(PaneOptionSetRequest {
+            target: target.clone(),
+            name: "@large".to_owned(),
+            value: Some(second),
+            mode: SetOptionMode::Replace,
+            unset: false,
+        }))
+        .await;
+    assert!(
+        matches!(
+            response,
+            Response::Error(ErrorResponse {
+                error: RmuxError::FrameTooLarge { .. }
+            })
+        ),
+        "{response:?}"
+    );
+
+    let response = handler
+        .handle(Request::PaneOptionGet(PaneOptionGetRequest {
+            target,
+            name: "@large".to_owned(),
+        }))
+        .await;
+    match response {
+        Response::PaneOptionGet(response) => {
+            assert_eq!(response.value.as_deref(), Some(first.as_str()))
+        }
+        response => panic!("pane option get failed: {response:?}"),
+    }
 }
 
 #[tokio::test]

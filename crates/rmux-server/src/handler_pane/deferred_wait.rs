@@ -43,6 +43,17 @@ impl RequestHandler {
         .await;
     }
 
+    pub(in crate::handler) async fn wait_for_windows_deferred_session_panes_ready(
+        &self,
+        session_name: &rmux_proto::SessionName,
+    ) {
+        self.wait_for_windows_deferred_panes_until(|| async {
+            let state = self.state.lock().await;
+            session_has_deferred_pane(&state, session_name)
+        })
+        .await;
+    }
+
     pub(in crate::handler) async fn wait_for_windows_deferred_target_pane_pids(
         &self,
         target: &Target,
@@ -118,6 +129,18 @@ fn state_has_deferred_pane(state: &HandlerState) -> bool {
                 state.pane_is_starting_in_window(session_name, *window_index, pane.index())
             })
         })
+    })
+}
+
+fn session_has_deferred_pane(state: &HandlerState, session_name: &rmux_proto::SessionName) -> bool {
+    let Some(session) = state.sessions.session(session_name) else {
+        return false;
+    };
+    session.windows().iter().any(|(window_index, window)| {
+        window
+            .panes()
+            .iter()
+            .any(|pane| state.pane_is_starting_in_window(session_name, *window_index, pane.index()))
     })
 }
 
