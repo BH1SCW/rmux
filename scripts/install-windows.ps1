@@ -8,7 +8,19 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+# GitHub requires TLS 1.2+; Windows PowerShell 5.1 does not negotiate it by
+# default, which fails the release download with an opaque error.
+if ([System.Net.ServicePointManager]::SecurityProtocol -notmatch 'Tls12') {
+    [System.Net.ServicePointManager]::SecurityProtocol = `
+        [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
+}
+
 function Fail([string]$Message) {
+    # Under `irm ... | iex` there is no script file and `exit` would close the
+    # user's interactive shell; throw instead so only the installer stops.
+    if ([string]::IsNullOrWhiteSpace($PSCommandPath)) {
+        throw "rmux install: $Message"
+    }
     Write-Error "rmux install: $Message"
     exit 1
 }
