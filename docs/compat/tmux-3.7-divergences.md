@@ -418,3 +418,32 @@ round trip, and the reset behavior.
 Inventory impact: OSC colour handling remains advertised, but compatibility
 claims must describe query answering as an RMUX extension for
 theme-detection, not byte-identical tmux behavior.
+
+### C-D51: Windows bracketed paste is detected from console input bursts
+
+On Unix the outer terminal wraps a paste in bracketed-paste markers before rmux
+sees it, so the daemon keeps or strips them per the pane's paste mode with no
+ambiguity. The Windows attach client reads console input records
+(ReadConsoleInputW), where a pasted character is byte-for-byte identical to a
+typed one and a pasted newline arrives as `VK_RETURN` exactly like a typed
+Enter, with no per-record injected flag (probed against conhost 2026-07-11:
+pasting reaches the app as ordinary key-downs carrying their real virtual-key
+codes). RMUX therefore treats a single `ReadConsoleInputW` batch carrying two or
+more plain character key-downs, with no mouse or Control/Alt key, as a paste and
+wraps it in bracketed-paste markers; the daemon then keeps or strips them like a
+Unix paste. Markers embedded in the pasted content are stripped before wrapping
+so crafted clipboard data cannot break out of the envelope. This is a best-effort
+heuristic and a residual divergence: a single-character paste is not bracketed
+(indistinguishable from a keystroke); two or more genuine keystrokes — or a
+multi-character IME commit — that conhost happens to return in one batch are
+bracketed; and a paste larger than one `ReadConsoleInputW` batch (32 records,
+16 characters) is bracketed across batches using the input-buffer drain as the
+end signal, so a mid-paste buffer drain can split one paste into adjacent
+bracketed regions.
+
+Test/fixture: `crates/rmux-client/src/attach_windows/input.rs` unit tests cover
+the multi-character burst, the single-character passthrough, the cross-batch
+continuation, the Control-chord exclusion, and embedded-marker stripping.
+
+Inventory impact: bracketed paste is advertised on Windows, but the detection is
+a documented best-effort heuristic rather than terminal-driven bracketing.

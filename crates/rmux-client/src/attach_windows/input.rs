@@ -5,10 +5,11 @@ use std::sync::OnceLock;
 use rmux_proto::AttachedWindowsConsoleKey;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Console::{
-    GetConsoleMode, ReadConsoleInputW, FROM_LEFT_1ST_BUTTON_PRESSED, FROM_LEFT_2ND_BUTTON_PRESSED,
-    FROM_LEFT_3RD_BUTTON_PRESSED, INPUT_RECORD, KEY_EVENT, KEY_EVENT_RECORD, LEFT_ALT_PRESSED,
-    LEFT_CTRL_PRESSED, MOUSE_EVENT, MOUSE_EVENT_RECORD, MOUSE_HWHEELED, MOUSE_MOVED, MOUSE_WHEELED,
-    RIGHTMOST_BUTTON_PRESSED, RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED, SHIFT_PRESSED,
+    GetConsoleMode, GetNumberOfConsoleInputEvents, ReadConsoleInputW, FROM_LEFT_1ST_BUTTON_PRESSED,
+    FROM_LEFT_2ND_BUTTON_PRESSED, FROM_LEFT_3RD_BUTTON_PRESSED, INPUT_RECORD, KEY_EVENT,
+    KEY_EVENT_RECORD, LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED, MOUSE_EVENT, MOUSE_EVENT_RECORD,
+    MOUSE_HWHEELED, MOUSE_MOVED, MOUSE_WHEELED, RIGHTMOST_BUTTON_PRESSED, RIGHT_ALT_PRESSED,
+    RIGHT_CTRL_PRESSED, SHIFT_PRESSED,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12, VK_F2, VK_F3,
@@ -66,6 +67,9 @@ pub(super) struct ConsoleInputReader {
     handle: HANDLE,
     pending_high_surrogate: Option<u16>,
     last_mouse_button_state: u32,
+    /// True while a bracketed-paste run (opened by a detected paste burst) is
+    /// still being emitted across `ReadConsoleInputW` batches.
+    paste_open: bool,
 }
 
 impl ConsoleInputReader {
@@ -80,6 +84,7 @@ impl ConsoleInputReader {
             handle,
             pending_high_surrogate: None,
             last_mouse_button_state: 0,
+            paste_open: false,
         })
     }
 
@@ -100,7 +105,7 @@ impl ConsoleInputReader {
             return Err(io::Error::last_os_error());
         }
 
-        let mut inputs = Vec::new();
+        let mut events = Vec::with_capacity(records_read as usize);
         for record in &records[..records_read as usize] {
             match u32::from(record.EventType) {
                 KEY_EVENT => {
@@ -108,34 +113,183 @@ impl ConsoleInputReader {
                         // SAFETY: EventType says this union currently contains a KEY_EVENT_RECORD.
                         record.Event.KeyEvent
                     };
-                    let event = ConsoleKeyEvent::from_win32(event);
-                    let bytes = encode_key_event(event, &mut self.pending_high_surrogate);
-                    if bytes.is_empty() {
-                        continue;
-                    }
-                    let input = windows_console_key_for_event(event, &bytes).map_or_else(
-                        || AttachInput::bytes(bytes.clone()),
-                        |key| {
-                            trace_windows_console_key(key, &bytes);
-                            AttachInput::with_windows_console_key(bytes.clone(), key)
-                        },
-                    );
-                    inputs.push(input);
+                    events.push(BatchEvent::Key(ConsoleKeyEvent::from_win32(event)));
                 }
                 MOUSE_EVENT => {
                     let event = unsafe {
                         // SAFETY: EventType says this union currently holds a MOUSE_EVENT_RECORD.
                         record.Event.MouseEvent
                     };
-                    for bytes in encode_mouse_event(event, &mut self.last_mouse_button_state) {
-                        inputs.push(AttachInput::bytes(bytes));
-                    }
+                    events.push(BatchEvent::Mouse(event));
                 }
                 _ => {}
             }
         }
-        Ok(inputs)
+
+        // A paste is injected into the console input buffer as one atomic burst,
+        // so a single ReadConsoleInputW returns every pasted character at once
+        // while interactive typing delivers one key per call. That burst is the
+        // only paste signal available in record mode: pasted characters carry
+        // their real virtual-key codes (a pasted "a" is byte-for-byte a typed
+        // "a") and a pasted newline arrives as VK_RETURN just like a typed Enter,
+        // so there is no per-record "injected" flag. If the buffer still holds
+        // events after this batch the paste continues into the next one.
+        let drained = self.console_input_drained();
+        Ok(encode_input_batch(
+            &events,
+            drained,
+            &mut self.paste_open,
+            &mut self.pending_high_surrogate,
+            &mut self.last_mouse_button_state,
+        ))
     }
+
+    fn console_input_drained(&self) -> bool {
+        let mut pending = 0;
+        let ok = unsafe {
+            // SAFETY: `pending` is writable and `self.handle` is a live console input handle.
+            GetNumberOfConsoleInputEvents(self.handle, &mut pending)
+        };
+        ok != 0 && pending == 0
+    }
+}
+
+enum BatchEvent {
+    Key(ConsoleKeyEvent),
+    Mouse(MOUSE_EVENT_RECORD),
+}
+
+/// A pasted printable character — or a pasted newline, which reaches the console
+/// as `VK_RETURN` — is an unmodified key-down. Control and Alt chords are never
+/// part of a paste and force the normal per-key path.
+fn is_paste_text(event: &ConsoleKeyEvent) -> bool {
+    event.key_down
+        && event.unicode_char != 0
+        && !ctrl_pressed(event.control_key_state)
+        && !meta_pressed(event.control_key_state)
+}
+
+/// Removes bracketed-paste markers embedded in pasted content before the burst
+/// is wrapped, so crafted clipboard data (a hostile copy button placing a raw
+/// `ESC[201~`) cannot break out of the paste envelope and inject live
+/// keystrokes into the pane, and a stray `ESC[200~` cannot nest a second
+/// envelope. This matches how terminals filter the delimiter out of a paste.
+fn strip_embedded_paste_markers(text: &mut Vec<u8>) {
+    remove_all_subslices(text, BRACKETED_PASTE_END);
+    remove_all_subslices(text, BRACKETED_PASTE_START);
+}
+
+fn remove_all_subslices(buf: &mut Vec<u8>, needle: &[u8]) {
+    if needle.is_empty() || buf.len() < needle.len() {
+        return;
+    }
+    let mut out = Vec::with_capacity(buf.len());
+    let mut index = 0;
+    while index < buf.len() {
+        if buf[index..].starts_with(needle) {
+            index += needle.len();
+        } else {
+            out.push(buf[index]);
+            index += 1;
+        }
+    }
+    *buf = out;
+}
+
+/// Wraps a detected paste burst in bracketed-paste markers so the daemon can
+/// keep or strip them per the pane's `?2004` mode, and otherwise encodes the
+/// batch key-by-key exactly as before. Pure over its explicit state so it can be
+/// unit-tested with the burst pattern conhost actually delivers.
+fn encode_input_batch(
+    events: &[BatchEvent],
+    drained: bool,
+    paste_open: &mut bool,
+    pending_high_surrogate: &mut Option<u16>,
+    last_mouse_button_state: &mut u32,
+) -> Vec<AttachInput> {
+    let has_mouse = events
+        .iter()
+        .any(|event| matches!(event, BatchEvent::Mouse(_)));
+    let mut text_downs = 0usize;
+    let mut has_other_key = false;
+    for event in events {
+        if let BatchEvent::Key(key) = event {
+            if !key.key_down {
+                continue;
+            }
+            if is_paste_text(key) {
+                text_downs += 1;
+            } else {
+                has_other_key = true;
+            }
+        }
+    }
+
+    // A fresh burst needs at least two pasted characters — a lone character is
+    // indistinguishable from a keystroke — while a run already open continues on
+    // any further pasted text until the input buffer drains.
+    let paste_text_only = !has_mouse && !has_other_key;
+    let is_paste = paste_text_only && (text_downs >= 2 || (*paste_open && text_downs >= 1));
+
+    let mut inputs = Vec::new();
+    if is_paste {
+        // Emit the markers and the pasted text as ONE keystroke per batch. If
+        // the open marker and the text were separate `AttachInput`s the daemon
+        // would process the plain-text keystroke through its fast input path
+        // (which bypasses the bracketed-paste decode), delivering the paste
+        // body to the pane without the markers.
+        let opening = !*paste_open;
+        *paste_open = true;
+        let mut payload = Vec::new();
+        if opening {
+            payload.extend_from_slice(BRACKETED_PASTE_START);
+        }
+        let mut text = Vec::new();
+        for event in events {
+            if let BatchEvent::Key(key) = event {
+                text.extend_from_slice(&encode_key_event(*key, pending_high_surrogate));
+            }
+        }
+        strip_embedded_paste_markers(&mut text);
+        payload.extend_from_slice(&text);
+        if drained {
+            payload.extend_from_slice(BRACKETED_PASTE_END);
+            *paste_open = false;
+        }
+        if !payload.is_empty() {
+            inputs.push(AttachInput::bytes(payload));
+        }
+        return inputs;
+    }
+
+    if *paste_open {
+        inputs.push(AttachInput::bytes(BRACKETED_PASTE_END.to_vec()));
+        *paste_open = false;
+    }
+    for event in events {
+        match event {
+            BatchEvent::Key(key) => {
+                let bytes = encode_key_event(*key, pending_high_surrogate);
+                if bytes.is_empty() {
+                    continue;
+                }
+                let input = windows_console_key_for_event(*key, &bytes).map_or_else(
+                    || AttachInput::bytes(bytes.clone()),
+                    |console_key| {
+                        trace_windows_console_key(console_key, &bytes);
+                        AttachInput::with_windows_console_key(bytes.clone(), console_key)
+                    },
+                );
+                inputs.push(input);
+            }
+            BatchEvent::Mouse(mouse) => {
+                for bytes in encode_mouse_event(*mouse, last_mouse_button_state) {
+                    inputs.push(AttachInput::bytes(bytes));
+                }
+            }
+        }
+    }
+    inputs
 }
 
 // SGR mouse button codes (xterm). Modifiers are OR-ed in; drag adds 32.
@@ -672,7 +826,8 @@ fn marker_adjusted_end(bytes: &[u8], start: usize, end: usize, marker: &[u8]) ->
 #[cfg(test)]
 mod tests {
     use super::{
-        attach_input_chunks, encode_key_event, encode_mouse_event, windows_console_key_for_event,
+        attach_input_chunks, encode_input_batch, encode_key_event, encode_mouse_event,
+        strip_embedded_paste_markers, windows_console_key_for_event, AttachInput, BatchEvent,
         ConsoleKeyEvent, ATTACH_INPUT_CHUNK_LIMIT, BRACKETED_PASTE_END, BRACKETED_PASTE_START,
     };
     use windows_sys::Win32::System::Console::{
@@ -729,6 +884,102 @@ mod tests {
         attach_input_chunks(input)
             .map(<[u8]>::to_vec)
             .collect::<Vec<_>>()
+    }
+
+    fn batch_bytes(inputs: &[AttachInput]) -> Vec<u8> {
+        inputs
+            .iter()
+            .flat_map(|input| input.payload().to_vec())
+            .collect()
+    }
+
+    #[test]
+    fn multi_character_paste_burst_is_wrapped_in_bracketed_markers() {
+        // The record pattern conhost delivers for pasting "ab\r\ncd" (probed
+        // 2026-07-11): each character is a plain key-down carrying its real
+        // virtual-key code and the newline collapses to a single VK_RETURN,
+        // indistinguishable from typed input except that the whole run arrives
+        // in one ReadConsoleInputW batch.
+        let events = [
+            BatchEvent::Key(key_event('a' as u16, 'a' as u16, 0)),
+            BatchEvent::Key(key_event('b' as u16, 'b' as u16, 0)),
+            BatchEvent::Key(key_event(VK_RETURN, 0x0d, 0)),
+            BatchEvent::Key(key_event('c' as u16, 'c' as u16, 0)),
+            BatchEvent::Key(key_event('d' as u16, 'd' as u16, 0)),
+        ];
+        let mut paste_open = false;
+        let inputs = encode_input_batch(&events, true, &mut paste_open, &mut None, &mut 0);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(BRACKETED_PASTE_START);
+        expected.extend_from_slice(b"ab\rcd");
+        expected.extend_from_slice(BRACKETED_PASTE_END);
+        assert_eq!(batch_bytes(&inputs), expected);
+        assert!(!paste_open, "a drained burst must close its bracket");
+    }
+
+    #[test]
+    fn single_typed_character_is_not_bracketed() {
+        // One character is indistinguishable from a keystroke, so it must reach
+        // the pane verbatim with no paste markers.
+        let events = [BatchEvent::Key(key_event('x' as u16, 'x' as u16, 0))];
+        let mut paste_open = false;
+        let inputs = encode_input_batch(&events, true, &mut paste_open, &mut None, &mut 0);
+        assert_eq!(batch_bytes(&inputs), b"x");
+        assert!(!paste_open);
+    }
+
+    #[test]
+    fn paste_burst_spanning_batches_keeps_the_bracket_open_until_drained() {
+        let mut paste_open = false;
+        let first = [
+            BatchEvent::Key(key_event('a' as u16, 'a' as u16, 0)),
+            BatchEvent::Key(key_event('b' as u16, 'b' as u16, 0)),
+        ];
+        let inputs = encode_input_batch(&first, false, &mut paste_open, &mut None, &mut 0);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(BRACKETED_PASTE_START);
+        expected.extend_from_slice(b"ab");
+        assert_eq!(batch_bytes(&inputs), expected);
+        assert!(paste_open, "an undrained burst keeps the bracket open");
+
+        // A continuation batch (even a single trailing character), now drained.
+        let second = [BatchEvent::Key(key_event('c' as u16, 'c' as u16, 0))];
+        let inputs = encode_input_batch(&second, true, &mut paste_open, &mut None, &mut 0);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(b"c");
+        expected.extend_from_slice(BRACKETED_PASTE_END);
+        assert_eq!(batch_bytes(&inputs), expected);
+        assert!(!paste_open);
+    }
+
+    #[test]
+    fn embedded_paste_markers_are_stripped_before_wrapping() {
+        // Crafted clipboard content carrying a raw ESC[201~ (or ESC[200~) must
+        // not break out of / nest the paste envelope.
+        let mut text = Vec::new();
+        text.extend_from_slice(b"X");
+        text.extend_from_slice(BRACKETED_PASTE_END);
+        text.extend_from_slice(b"Y");
+        text.extend_from_slice(BRACKETED_PASTE_START);
+        text.extend_from_slice(b"Z");
+        strip_embedded_paste_markers(&mut text);
+        assert_eq!(text, b"XYZ");
+    }
+
+    #[test]
+    fn a_control_chord_in_the_batch_is_not_treated_as_paste() {
+        let events = [
+            BatchEvent::Key(key_event('a' as u16, 'a' as u16, 0)),
+            BatchEvent::Key(key_event('C' as u16, 0x03, LEFT_CTRL_PRESSED)),
+        ];
+        let mut paste_open = false;
+        let inputs = encode_input_batch(&events, true, &mut paste_open, &mut None, &mut 0);
+        let bytes = batch_bytes(&inputs);
+        assert!(
+            !bytes.starts_with(BRACKETED_PASTE_START),
+            "a batch containing a control chord must not be bracketed: {bytes:?}"
+        );
+        assert!(!paste_open);
     }
 
     #[test]

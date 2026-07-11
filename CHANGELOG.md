@@ -53,6 +53,15 @@
   [daemon capability tests](crates/rmux-server/src/handler_client_runtime.rs),
   and
   [outer-terminal attach-sequence tests](crates/rmux-server/src/outer_terminal/tests.rs).
+- Delivers bracketed paste to Windows attach panes: a paste into a pane that
+  enabled bracketed-paste mode now arrives wrapped in `ESC[200~`/`ESC[201~`
+  (and is stripped for a pane that did not), matching tmux, by detecting the
+  console-input burst a paste produces. The Windows-specific detection
+  heuristic is recorded in
+  [tmux divergence ledger entry C-D51](docs/compat/tmux-3.7-divergences.md) and
+  backed by
+  [console input tests](crates/rmux-client/src/attach_windows/input.rs)
+  (issue #92).
 - Ships a Windows installer that preserves the tiny/libexec package layout:
   `install.ps1` in the release zip and `scripts/install-windows.ps1` verify
   the release checksum, install the private helper before the public
