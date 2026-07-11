@@ -418,7 +418,7 @@ impl RequestHandler {
         attach_pid: u32,
         pending_input: &mut Vec<u8>,
         bytes: &[u8],
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<Vec<u8>>> {
         pending_input.extend_from_slice(bytes);
         match self
             .display_panes_prefix_input(attach_pid, pending_input)
@@ -429,14 +429,11 @@ impl RequestHandler {
                 self.clear_display_panes_state(attach_pid, None, true)
                     .await
                     .map_err(io_other)?;
-                let remaining = std::mem::take(pending_input);
-                Box::pin(self.handle_attached_live_input(attach_pid, pending_input, &remaining))
-                    .await?;
-                return Ok(());
+                return Ok(Some(std::mem::take(pending_input)));
             }
             DisplayPanesPrefixInput::Partial => {
                 retain_partial_attached_control_input("display-panes prefix", pending_input)?;
-                return Ok(());
+                return Ok(None);
             }
             DisplayPanesPrefixInput::Other => {}
         }
@@ -444,7 +441,7 @@ impl RequestHandler {
         loop {
             let Some((event, consumed)) = decode_prompt_input_event(pending_input) else {
                 retain_partial_attached_control_input("display-panes prompt input", pending_input)?;
-                return Ok(());
+                return Ok(None);
             };
             pending_input.drain(..consumed);
             self.handle_display_panes_event(attach_pid, event)
@@ -455,12 +452,7 @@ impl RequestHandler {
             }
         }
 
-        if !pending_input.is_empty() {
-            let remaining = std::mem::take(pending_input);
-            Box::pin(self.handle_attached_live_input(attach_pid, pending_input, &remaining))
-                .await?;
-        }
-        Ok(())
+        Ok((!pending_input.is_empty()).then(|| std::mem::take(pending_input)))
     }
 
     async fn handle_display_panes_event(

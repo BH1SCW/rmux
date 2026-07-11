@@ -4,6 +4,12 @@ use crate::handler::QueuedLifecycleEvent;
 const LIVE_SHELL_OUTPUT_TIMEOUT: Duration = Duration::from_secs(8);
 const LIVE_SHELL_QUIESCENCE: Duration = Duration::from_millis(500);
 const LONG_PREFIX_CHAIN_REPETITIONS: usize = 8_192;
+const PROMPT_CANCEL_CHAIN_REPETITIONS: usize = 512;
+const ITERATIVE_INPUT_CHAIN_TIMEOUT: Duration = if cfg!(windows) {
+    Duration::from_secs(45)
+} else {
+    Duration::from_secs(15)
+};
 
 async fn set_global_hook(handler: &RequestHandler, hook: HookName, command: &str) {
     let response = handler
@@ -514,7 +520,7 @@ async fn live_attach_long_prefix_chain_is_processed_iteratively() {
     let input = b"\x02X".repeat(LONG_PREFIX_CHAIN_REPETITIONS);
 
     tokio::time::timeout(
-        Duration::from_secs(15),
+        ITERATIVE_INPUT_CHAIN_TIMEOUT,
         handler.handle_attached_live_input_for_test(requester_pid, &input),
     )
     .await
@@ -524,6 +530,80 @@ async fn live_attach_long_prefix_chain_is_processed_iteratively() {
     let state = handler.state.lock().await;
     assert_eq!(
         state.buffers.get("long-prefix-chain"),
+        Some(b"ok".as_slice())
+    );
+}
+
+#[tokio::test]
+async fn live_attach_prompt_cancel_chain_is_processed_iteratively() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("alpha");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+
+    let rebound = handler
+        .handle(Request::BindKey(Box::new(BindKeyRequest {
+            table_name: "prefix".to_owned(),
+            key: "X".to_owned(),
+            note: Some("live-attach-prompt-cancel-chain".to_owned()),
+            repeat: false,
+            command: Some(vec![
+                "set-buffer".to_owned(),
+                "-b".to_owned(),
+                "prompt-cancel-chain".to_owned(),
+                "ok".to_owned(),
+            ]),
+        })))
+        .await;
+    assert!(matches!(rebound, Response::BindKey(_)));
+
+    let (control_tx, control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+    let control_backlog = {
+        let active_attach = handler.active_attach.lock().await;
+        active_attach
+            .by_pid
+            .get(&requester_pid)
+            .expect("attached client exists")
+            .control_backlog
+            .clone()
+    };
+    let control_drain = tokio::spawn(async move {
+        let mut control_rx = control_rx;
+        while let Some(control) = control_rx.recv().await {
+            if matches!(
+                control,
+                crate::pane_io::AttachControl::Refresh
+                    | crate::pane_io::AttachControl::Switch(_)
+                    | crate::pane_io::AttachControl::InteractiveInput
+            ) {
+                let _ = control_backlog.fetch_update(
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                    |value| value.checked_sub(1),
+                );
+            }
+        }
+    });
+    let mut input = b"\x02:\x1b".repeat(PROMPT_CANCEL_CHAIN_REPETITIONS);
+    input.extend_from_slice(b"\x02X");
+
+    tokio::time::timeout(
+        ITERATIVE_INPUT_CHAIN_TIMEOUT,
+        handler.handle_attached_live_input_for_test(requester_pid, &input),
+    )
+    .await
+    .expect("prompt cancel chain must finish without recursive growth")
+    .expect("prompt cancel chain dispatch succeeds");
+
+    assert!(!handler.prompt_active(requester_pid).await);
+    control_drain.abort();
+    let state = handler.state.lock().await;
+    assert_eq!(
+        state.buffers.get("prompt-cancel-chain"),
         Some(b"ok".as_slice())
     );
 }

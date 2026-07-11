@@ -83,6 +83,7 @@ impl RequestHandler {
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn handle_attached_live_input(
         &self,
         attach_pid: u32,
@@ -224,14 +225,16 @@ impl RequestHandler {
         }
         self.clear_attached_focus_alerts(attach_pid).await;
         if self.prompt_active(attach_pid).await {
-            self.handle_attached_prompt_input(attach_pid, pending_input, bytes)
+            let remaining = self
+                .handle_attached_prompt_input(attach_pid, pending_input, bytes)
                 .await?;
-            return Ok(AttachedLiveInputStep::Complete(false));
+            return Ok(attached_mode_input_step(remaining));
         }
         if self.mode_tree_active(attach_pid).await {
-            self.handle_attached_mode_tree_input(attach_pid, pending_input, bytes)
+            let remaining = self
+                .handle_attached_mode_tree_input(attach_pid, pending_input, bytes)
                 .await?;
-            return Ok(AttachedLiveInputStep::Complete(false));
+            return Ok(attached_mode_input_step(remaining));
         }
         if self.overlay_active(attach_pid).await
             && self
@@ -241,9 +244,10 @@ impl RequestHandler {
             return Ok(AttachedLiveInputStep::Complete(false));
         }
         if self.display_panes_active(attach_pid).await {
-            self.handle_attached_display_panes_input(attach_pid, pending_input, bytes)
+            let remaining = self
+                .handle_attached_display_panes_input(attach_pid, pending_input, bytes)
                 .await?;
-            return Ok(AttachedLiveInputStep::Complete(false));
+            return Ok(attached_mode_input_step(remaining));
         }
         let target = self
             .attached_input_target(attach_pid)
@@ -1133,6 +1137,16 @@ impl RequestHandler {
             Response::Error(error) => Err(io_other(error.error)),
             _ => Ok(true),
         }
+    }
+}
+
+fn attached_mode_input_step(remaining: Option<Vec<u8>>) -> AttachedLiveInputStep {
+    match remaining {
+        Some(bytes) => AttachedLiveInputStep::Reroute {
+            bytes,
+            forwarded: false,
+        },
+        None => AttachedLiveInputStep::Complete(false),
     }
 }
 

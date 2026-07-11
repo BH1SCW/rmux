@@ -244,13 +244,12 @@ impl RequestHandler {
         Ok(false)
     }
 
-    #[async_recursion::async_recursion]
     async fn handle_attached_prompt_input(
         &self,
         attach_pid: u32,
         pending_input: &mut Vec<u8>,
         bytes: &[u8],
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<Vec<u8>>> {
         pending_input.extend_from_slice(bytes);
         let mut deferred_refresh = false;
 
@@ -262,7 +261,7 @@ impl RequestHandler {
                         .map_err(io_other)?;
                 }
                 retain_partial_attached_control_input("prompt input", pending_input)?;
-                return Ok(());
+                return Ok(None);
             };
             pending_input.drain(..consumed);
             self.handle_prompt_event_deferred_refresh(attach_pid, event, &mut deferred_refresh)
@@ -279,12 +278,7 @@ impl RequestHandler {
                 .map_err(io_other)?;
         }
 
-        if !pending_input.is_empty() {
-            let remaining = std::mem::take(pending_input);
-            Box::pin(self.handle_attached_live_input(attach_pid, pending_input, &remaining))
-                .await?;
-        }
-        Ok(())
+        Ok((!pending_input.is_empty()).then(|| std::mem::take(pending_input)))
     }
 
     async fn handle_attached_mode_tree_input(
@@ -292,7 +286,7 @@ impl RequestHandler {
         attach_pid: u32,
         pending_input: &mut Vec<u8>,
         bytes: &[u8],
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<Vec<u8>>> {
         pending_input.extend_from_slice(bytes);
         let backspace = self.attached_backspace_byte().await;
         let mut offset = 0;
@@ -315,7 +309,7 @@ impl RequestHandler {
                     MouseDecode::Partial => {
                         pending_input.drain(..offset);
                         retain_partial_attached_control_input("mode-tree mouse", pending_input)?;
-                        return Ok(());
+                        return Ok(None);
                     }
                     MouseDecode::Invalid => {
                         offset += 1;
@@ -350,7 +344,7 @@ impl RequestHandler {
                             "mode-tree extended key",
                             pending_input,
                         )?;
-                        return Ok(());
+                        return Ok(None);
                     }
                     ExtendedKeyDecode::Invalid => {}
                 }
@@ -369,7 +363,7 @@ impl RequestHandler {
                 AttachedKeyDecode::Partial => {
                     pending_input.drain(..offset);
                     retain_partial_attached_control_input("mode-tree attached key", pending_input)?;
-                    return Ok(());
+                    return Ok(None);
                 }
                 AttachedKeyDecode::Invalid => {
                     let Some((event, consumed)) = decode_prompt_input_event(slice) else {
@@ -378,7 +372,7 @@ impl RequestHandler {
                             "mode-tree prompt input",
                             pending_input,
                         )?;
-                        return Ok(());
+                        return Ok(None);
                     };
                     offset += consumed;
                     let _ = self
@@ -393,12 +387,7 @@ impl RequestHandler {
         }
 
         pending_input.drain(..offset);
-        if !pending_input.is_empty() {
-            let remaining = std::mem::take(pending_input);
-            Box::pin(self.handle_attached_live_input(attach_pid, pending_input, &remaining))
-                .await?;
-        }
-        Ok(())
+        Ok((!pending_input.is_empty()).then(|| std::mem::take(pending_input)))
     }
 
     async fn handle_attached_live_mouse(
