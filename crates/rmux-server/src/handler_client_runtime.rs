@@ -464,12 +464,19 @@ pub(in crate::handler) fn effective_client_terminal_context(
         push_unique_terminal_feature(&mut client_terminal.terminal_features, "sync");
         push_unique_terminal_feature(&mut client_terminal.terminal_features, "bpaste");
         push_unique_terminal_feature(&mut client_terminal.terminal_features, "mouse");
+        // Clipboard (OSC 52): Windows Terminal handles it natively and any other
+        // VT outer ignores it, so advertise it for every Windows attach. Without
+        // an Ms template the daemon cannot forward a pane's OSC 52 to the outer
+        // under `set-clipboard on` (issue #91); the on-only relay gate keeps the
+        // `external` default from letting untrusted output drive the clipboard.
+        push_unique_terminal_feature(&mut client_terminal.terminal_features, "clipboard");
     }
     if client_environment_is_windows_terminal(client_environment) {
         client_terminal.utf8 = true;
         push_unique_terminal_feature(&mut client_terminal.terminal_features, "sync");
         push_unique_terminal_feature(&mut client_terminal.terminal_features, "bpaste");
         push_unique_terminal_feature(&mut client_terminal.terminal_features, "mouse");
+        push_unique_terminal_feature(&mut client_terminal.terminal_features, "clipboard");
     }
     client_terminal
 }
@@ -631,7 +638,10 @@ mod tests {
         );
 
         assert!(context.utf8);
-        assert_eq!(context.terminal_features, vec!["sync", "bpaste", "mouse"]);
+        assert_eq!(
+            context.terminal_features,
+            vec!["sync", "bpaste", "mouse", "clipboard"]
+        );
     }
 
     #[test]
@@ -646,7 +656,10 @@ mod tests {
         );
 
         assert!(context.utf8);
-        assert_eq!(context.terminal_features, vec!["SYNC", "BPASTE", "MOUSE"]);
+        assert_eq!(
+            context.terminal_features,
+            vec!["SYNC", "BPASTE", "MOUSE", "clipboard"]
+        );
     }
 
     #[cfg(windows)]
@@ -662,7 +675,7 @@ mod tests {
             &ClientTerminalContext::default(),
         );
 
-        for feature in ["sync", "bpaste", "mouse"] {
+        for feature in ["sync", "bpaste", "mouse", "clipboard"] {
             assert!(
                 context.terminal_features.iter().any(|f| f == feature),
                 "missing {feature} for non-WT Windows outer: {:?}",

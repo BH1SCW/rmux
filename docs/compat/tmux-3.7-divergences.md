@@ -447,3 +447,39 @@ continuation, the Control-chord exclusion, and embedded-marker stripping.
 
 Inventory impact: bracketed paste is advertised on Windows, but the detection is
 a documented best-effort heuristic rather than terminal-driven bracketing.
+
+### C-D52: Windows advertises OSC 52 clipboard; inbound clipboard queries are forwarded
+
+On Unix tmux advertises the clipboard (Ms) capability from terminfo. Windows has
+no terminfo, so rmux advertises the clipboard (OSC 52) capability for every
+Windows attach: Windows Terminal sets the system clipboard from OSC 52 natively
+and any other VT outer ignores the sequence. Without it the daemon has no Ms
+template and a pane's OSC 52 under set-clipboard on never reaches the outer
+(issue #91).
+
+Application clipboard writes stay gated on set-clipboard on exactly as tmux gates
+them (input.c input_osc_52 returns early unless set-clipboard == 2): under the
+`external` default an application's inbound OSC 52 creates no paste buffer and is
+not forwarded, so untrusted pane output cannot drive the system clipboard; under
+`on` the write is stored in a paste buffer (paste_add), forwarded to the outer,
+and fires the pane-set-clipboard hook. tmux's own selections (copy-mode yank and
+`set-buffer -w`) keep forwarding under `on` or `external`, and `set-buffer -w`
+forwards even under `off`, unchanged.
+
+Residual divergence: an application's inbound OSC 52 query (a request of the form
+ESC ] 52 ; c ; ? ) is forwarded to the outer terminal rather than answered from
+rmux's paste buffer per get-clipboard. tmux answers the query from the top buffer
+under the default get-clipboard buffer; honoring get-clipboard (none / buffer /
+external) for inbound pane queries is not yet implemented. Clipboard writes — the
+subject of issue #91 — match tmux.
+
+Test/fixture: outer-terminal gate tests in
+`crates/rmux-server/src/outer_terminal/tests.rs`, client and daemon capability
+tests in `src/client_terminal.rs` and
+`crates/rmux-server/src/handler_client_runtime.rs`, decode and inbound-buffer
+tests in `crates/rmux-server/src/pane_io/reader.rs` and
+`crates/rmux-server/src/handler_alert_tests.rs`.
+
+Inventory impact: OSC 52 clipboard writes are advertised and honored on Windows
+under set-clipboard on; inbound clipboard queries remain a forward-to-outer
+approximation pending get-clipboard support.

@@ -53,6 +53,21 @@
   [daemon capability tests](crates/rmux-server/src/handler_client_runtime.rs),
   and
   [outer-terminal attach-sequence tests](crates/rmux-server/src/outer_terminal/tests.rs).
+- Delivers OSC 52 clipboard writes from panes to the outer terminal on Windows:
+  under `set-clipboard on` an application's OSC 52 write now reaches the outer
+  terminal's clipboard and is stored in a paste buffer (kept for a detached
+  client, shown in `list-buffers`, and firing the pane-set-clipboard hook),
+  while the `external` default and `off` create nothing so untrusted pane output
+  cannot drive the clipboard — matching tmux's on-only gate on application
+  clipboard writes; `set-buffer -w` also reaches the outer clipboard on Windows
+  now. This advertises the clipboard (OSC 52) capability for every Windows
+  attach, recorded in
+  [tmux divergence ledger entry C-D52](docs/compat/tmux-3.7-divergences.md) and
+  backed by
+  [outer-terminal gate tests](crates/rmux-server/src/outer_terminal/tests.rs),
+  [client and daemon capability tests](src/client_terminal.rs), and
+  [inbound clipboard buffer tests](crates/rmux-server/src/handler_alert_tests.rs)
+  (issue #91).
 - Delivers bracketed paste to Windows attach panes: a paste into a pane that
   enabled bracketed-paste mode now arrives wrapped in `ESC[200~`/`ESC[201~`
   (and is stripped for a pane that did not), matching tmux, by detecting the

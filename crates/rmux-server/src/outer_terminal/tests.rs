@@ -332,7 +332,30 @@ fn clipboard_encoding_honours_feature_and_set_clipboard_option() {
     )
     .expect("utf8");
     assert_eq!(encoded, "\u{1b}]52;;aGk=\u{7}");
-    assert!(enabled.clipboard_passthrough_enabled());
+    // Under `external` an application's inbound OSC 52 is NOT relayed to the
+    // outer terminal: tmux gates that path on set-clipboard == on only
+    // (input.c input_osc_52 returns early unless set-clipboard == 2), so an
+    // untrusted pane cannot drive the system clipboard under the default.
+    assert!(!enabled.clipboard_passthrough_enabled());
+    // tmux's own selections (copy-mode yank / `set-buffer -w`) still forward
+    // under `external` (window-copy.c gates them on set-clipboard != 0).
+    assert!(enabled.encode_clipboard_set(b"hi").is_some());
+
+    let mut on_options = OptionStore::new();
+    on_options
+        .set(
+            ScopeSelector::Global,
+            OptionName::SetClipboard,
+            "on".to_owned(),
+            SetOptionMode::Replace,
+        )
+        .expect("set-clipboard set succeeds");
+    let on = OuterTerminal::resolve(
+        &on_options,
+        OuterTerminalContext::from_pairs(&[("TERM", "xterm-256color")]),
+    );
+    // `on` is the opt-in that relays inbound application OSC 52 to the outer.
+    assert!(on.clipboard_passthrough_enabled());
 
     let mut disabled_options = OptionStore::new();
     disabled_options

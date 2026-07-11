@@ -538,15 +538,22 @@ fn publish_pane_bytes(context: PanePublishContext<'_>, bytes: Vec<u8>) -> Vec<u8
     if !pane_output.accepts_generation(generation) {
         return Vec::new();
     }
-    let Some((_sequence, (append_result, clipboard_set))) =
-        pane_output.publish_for_generation(generation, bytes, |bytes| {
+    let Some((_sequence, (append_result, clipboard_set, clipboard_writes))) = pane_output
+        .publish_for_generation(generation, bytes, |bytes| {
             let mut transcript = transcript
                 .lock()
                 .expect("pane transcript mutex must not be poisoned");
             let mut append_result = transcript.append_bytes_with_effects(bytes);
             let passthroughs = std::mem::take(&mut append_result.passthroughs);
             let clipboard_set = passthroughs.iter().any(passthrough_is_clipboard_set);
-            ((append_result, clipboard_set), passthroughs)
+            let clipboard_writes = passthroughs
+                .iter()
+                .filter_map(osc52_clipboard_write_payload)
+                .collect::<Vec<_>>();
+            (
+                (append_result, clipboard_set, clipboard_writes),
+                passthroughs,
+            )
         })
     else {
         return Vec::new();
@@ -572,6 +579,7 @@ fn publish_pane_bytes(context: PanePublishContext<'_>, bytes: Vec<u8>) -> Vec<u8
             title_changed: append_result.title_changed,
             title_change: append_result.title_change.clone(),
             clipboard_set,
+            clipboard_writes,
             queue_activity_alert: emit_no_bell_alert || append_result.bell_count > 0,
             generation,
         });
@@ -622,6 +630,66 @@ fn base64_payload_syntax_is_valid(payload: &[u8]) -> bool {
         }
     }
     true
+}
+
+/// Decodes an inbound OSC 52 clipboard-write passthrough to its raw bytes, or
+/// returns None for a query (`?`) or a malformed / non-clipboard passthrough.
+fn osc52_clipboard_write_payload(passthrough: &TerminalPassthrough) -> Option<Vec<u8>> {
+    if passthrough.kind() != TerminalPassthroughKind::Clipboard {
+        return None;
+    }
+    let body = passthrough.payload().strip_prefix(b"\x1b]52;")?;
+    let body = body
+        .strip_suffix(b"\x07")
+        .or_else(|| body.strip_suffix(b"\x1b\\"))?;
+    let separator = body.iter().position(|byte| *byte == b';')?;
+    let payload = &body[separator + 1..];
+    if payload == b"?" {
+        return None;
+    }
+    decode_base64_standard(payload)
+}
+
+/// Standard-alphabet base64 decode, tolerating the missing padding some OSC 52
+/// producers emit. Returns None on any invalid symbol so a malformed write is
+/// dropped rather than turned into a garbage buffer.
+fn decode_base64_standard(input: &[u8]) -> Option<Vec<u8>> {
+    fn symbol_value(byte: u8) -> Option<u32> {
+        match byte {
+            b'A'..=b'Z' => Some(u32::from(byte - b'A')),
+            b'a'..=b'z' => Some(u32::from(byte - b'a') + 26),
+            b'0'..=b'9' => Some(u32::from(byte - b'0') + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+
+    let mut end = input.len();
+    let mut padding = 0;
+    while end > 0 && input[end - 1] == b'=' {
+        end -= 1;
+        padding += 1;
+    }
+    if padding > 2 {
+        return None;
+    }
+    let symbols = &input[..end];
+    if symbols.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(symbols.len() / 4 * 3 + 2);
+    let mut accumulator = 0u32;
+    let mut bits = 0u32;
+    for &byte in symbols {
+        accumulator = (accumulator << 6) | symbol_value(byte)?;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((accumulator >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
 }
 
 struct PaneGroundTimerJob {
@@ -851,7 +919,10 @@ fn spawn_blocking_pane_output_reader_inner(
 
 #[cfg(test)]
 mod tests {
-    use super::osc52_payload_is_clipboard_set;
+    use super::{
+        decode_base64_standard, osc52_clipboard_write_payload, osc52_payload_is_clipboard_set,
+    };
+    use rmux_core::TerminalPassthrough;
 
     #[test]
     fn osc52_clipboard_set_requires_write_payload() {
@@ -860,6 +931,57 @@ mod tests {
         assert!(!osc52_payload_is_clipboard_set(b"\x1b]52;c;?\x07"));
         assert!(!osc52_payload_is_clipboard_set(b"\x1b]52;c;%%\x07"));
         assert!(!osc52_payload_is_clipboard_set(b"\x1b]52;c;abcde\x07"));
+    }
+
+    #[test]
+    fn decode_base64_standard_handles_padding_and_missing_padding() {
+        assert_eq!(
+            decode_base64_standard(b"aGVsbG8=").as_deref(),
+            Some(&b"hello"[..])
+        );
+        // OSC 52 producers sometimes omit the trailing padding.
+        assert_eq!(
+            decode_base64_standard(b"aGVsbG8").as_deref(),
+            Some(&b"hello"[..])
+        );
+        assert_eq!(decode_base64_standard(b"aGk=").as_deref(), Some(&b"hi"[..]));
+        assert_eq!(decode_base64_standard(b"").as_deref(), Some(&b""[..]));
+        // Invalid symbols / lengths are rejected rather than decoded to garbage.
+        assert_eq!(decode_base64_standard(b"%%"), None);
+        assert_eq!(decode_base64_standard(b"abcde"), None);
+    }
+
+    #[test]
+    fn osc52_clipboard_write_payload_decodes_writes_and_skips_queries() {
+        assert_eq!(
+            osc52_clipboard_write_payload(&TerminalPassthrough::clipboard(
+                b"\x1b]52;c;aGVsbG8=\x07".to_vec()
+            ))
+            .as_deref(),
+            Some(&b"hello"[..])
+        );
+        // The ST terminator form decodes identically.
+        assert_eq!(
+            osc52_clipboard_write_payload(&TerminalPassthrough::clipboard(
+                b"\x1b]52;c;aGk\x1b\\".to_vec()
+            ))
+            .as_deref(),
+            Some(&b"hi"[..])
+        );
+        // A query carries no write payload.
+        assert!(
+            osc52_clipboard_write_payload(&TerminalPassthrough::clipboard(
+                b"\x1b]52;c;?\x07".to_vec()
+            ))
+            .is_none()
+        );
+        // A non-clipboard passthrough is ignored.
+        assert!(osc52_clipboard_write_payload(&TerminalPassthrough::raw(
+            0,
+            0,
+            b"\x1b]52;c;aGk=\x07".to_vec()
+        ))
+        .is_none());
     }
 }
 

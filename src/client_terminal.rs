@@ -35,6 +35,13 @@ fn apply_windows_terminal_features(context: &mut ClientTerminalContext, is_windo
     push_unique_terminal_feature(&mut context.terminal_features, "sync");
     push_unique_terminal_feature(&mut context.terminal_features, "bpaste");
     push_unique_terminal_feature(&mut context.terminal_features, "mouse");
+    // Advertise clipboard (OSC 52) too: Windows Terminal sets the system
+    // clipboard from OSC 52 natively, and any VT outer that does not simply
+    // ignores the sequence. Without it the daemon has no Ms template, so a
+    // pane's OSC 52 under `set-clipboard on` never reaches the outer (issue
+    // #91). Whether inbound OSC 52 is actually relayed still depends on
+    // set-clipboard being `on`, which is enforced daemon-side.
+    push_unique_terminal_feature(&mut context.terminal_features, "clipboard");
     // utf8 stays gated: Windows Terminal is known UTF-8, while other outers
     // are inferred from the console code page / locale elsewhere.
     if is_windows_terminal {
@@ -75,7 +82,10 @@ mod tests {
         super::apply_windows_terminal_features(&mut context, true);
 
         assert!(context.utf8);
-        assert_eq!(context.terminal_features, vec!["sync", "bpaste", "mouse"]);
+        assert_eq!(
+            context.terminal_features,
+            vec!["sync", "bpaste", "mouse", "clipboard"]
+        );
     }
 
     #[cfg(windows)]
@@ -90,7 +100,10 @@ mod tests {
         super::apply_windows_terminal_features(&mut context, false);
 
         assert!(!context.utf8);
-        assert_eq!(context.terminal_features, vec!["sync", "bpaste", "mouse"]);
+        assert_eq!(
+            context.terminal_features,
+            vec!["sync", "bpaste", "mouse", "clipboard"]
+        );
     }
 
     #[cfg(windows)]
@@ -104,6 +117,9 @@ mod tests {
         super::apply_windows_terminal_features(&mut context, true);
 
         assert!(context.utf8);
-        assert_eq!(context.terminal_features, vec!["SYNC", "BPASTE", "MOUSE"]);
+        assert_eq!(
+            context.terminal_features,
+            vec!["SYNC", "BPASTE", "MOUSE", "clipboard"]
+        );
     }
 }
