@@ -5,13 +5,14 @@ use rmux_proto::{
     SessionName, SetOptionMode, Target, WindowTarget,
 };
 
-use super::super::{prepare_lifecycle_event, RequestHandler};
+use super::super::RequestHandler;
 #[cfg(windows)]
 use super::pane_io_encoding::{
     prepare_pane_console_input_write, tokens_emulate_windows_cmd_select_all,
     tokens_route_windows_control_as_pty_bytes, windows_console_input_for_target_tokens,
     write_windows_console_input_action_to_target_io,
 };
+use super::pane_kill_effects::KillPaneSessionHookBatch;
 #[cfg(windows)]
 use super::pane_windows_console_sequence::prepare_single_pane_windows_console_input_sequence;
 use super::{
@@ -228,6 +229,7 @@ impl RequestHandler {
                     return Response::Error(ErrorResponse { error });
                 }
             };
+            let hook_batch = KillPaneSessionHookBatch::capture(&state, &target);
             let layout_window = target.window_index();
             let removed_subscription_keys = state
                 .pane_output_subscription_keys_for_kill(&target, request.kill_all_except)
@@ -236,46 +238,38 @@ impl RequestHandler {
                 Ok(result) => {
                     let affected_sessions = result.affected_sessions.clone();
                     let destroyed_sessions = result.destroyed_sessions.clone();
-                    let queued_session = if result.session_destroyed {
-                        let _ = state.hooks.remove_session(&session_name);
-                        result.removed_session_id.map(|session_id| {
-                            prepare_lifecycle_event(
-                                &mut state,
-                                &LifecycleEvent::SessionClosed {
-                                    session_name: session_name.clone(),
-                                    session_id: Some(session_id),
-                                },
+                    let mut session_events = hook_batch.prepare_destroyed(
+                        &mut state,
+                        &session_name,
+                        &destroyed_sessions,
+                    );
+                    let queued_session = session_events
+                        .first()
+                        .filter(|event| {
+                            matches!(
+                                &event.event,
+                                LifecycleEvent::SessionClosed { session_name: closed, .. }
+                                    if closed == &session_name
                             )
                         })
-                    } else if result.response.window_destroyed {
+                        .cloned();
+                    if queued_session.is_some() {
+                        session_events.remove(0);
+                    }
+                    if !result.session_destroyed && result.response.window_destroyed {
                         let _ = state.hooks.remove_window(&WindowTarget::with_window(
                             session_name.clone(),
                             layout_window,
                         ));
-                        None
-                    } else {
+                    } else if !result.session_destroyed {
                         let _ = state.hooks.remove_pane(&target);
-                        None
-                    };
-                    let extra_session_closed = destroyed_sessions
-                        .iter()
-                        .filter(|(destroyed_session, _)| destroyed_session != &session_name)
-                        .map(|(destroyed_session, session_id)| {
-                            prepare_lifecycle_event(
-                                &mut state,
-                                &LifecycleEvent::SessionClosed {
-                                    session_name: destroyed_session.clone(),
-                                    session_id: Some(*session_id),
-                                },
-                            )
-                        })
-                        .collect::<Vec<_>>();
+                    }
                     self.record_panes_closed_as_killed(&result.removed_pane_ids);
                     (
                         Response::KillPane(result.response),
                         None,
                         queued_session,
-                        extra_session_closed,
+                        session_events,
                         affected_sessions,
                         destroyed_sessions,
                         removed_subscription_keys,

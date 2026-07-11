@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use rmux_core::PaneId;
 use rmux_proto::{PaneTarget, RmuxError, SessionName};
 
@@ -151,6 +153,42 @@ impl HandlerState {
         Ok(synchronized)
     }
 
+    pub(crate) fn synchronize_session_group_from_with_window_selection_map(
+        &mut self,
+        source_session_name: &SessionName,
+        index_map: &BTreeMap<u32, u32>,
+    ) -> Result<Vec<SessionName>, RmuxError> {
+        let source_session = self
+            .sessions
+            .session(source_session_name)
+            .cloned()
+            .ok_or_else(|| session_not_found(source_session_name))?;
+        let group_members = self.sessions.session_group_members(source_session_name);
+        if group_members.len() <= 1 {
+            return Ok(group_members);
+        }
+
+        let mut synchronized = Vec::with_capacity(group_members.len());
+        for member_name in group_members {
+            if member_name == *source_session_name {
+                synchronized.push(member_name);
+                continue;
+            }
+            let before_pane_options = self.pane_option_slots_for_session(&member_name)?;
+            {
+                let member = self
+                    .sessions
+                    .session_mut(&member_name)
+                    .ok_or_else(|| session_not_found(&member_name))?;
+                member.synchronize_group_from_with_window_selection_map(&source_session, index_map);
+            }
+            self.rekey_pane_options_after_session_change(&before_pane_options, &member_name)?;
+            synchronized.push(member_name);
+        }
+        self.synchronize_pane_alias_options_from_session(&source_session)?;
+        Ok(synchronized)
+    }
+
     pub(crate) fn rename_session(
         &mut self,
         session_name: &SessionName,
@@ -217,10 +255,12 @@ impl HandlerState {
     ) -> Result<bool, RmuxError> {
         let Some(current_runtime_owner) = current_runtime_owner else {
             self.remove_window_link_session_slots(session_name);
+            let _ = self.attached_terminal_pixels.remove(session_name);
             return Ok(false);
         };
         if current_runtime_owner != session_name {
             self.remove_window_link_session_slots(session_name);
+            let _ = self.attached_terminal_pixels.remove(session_name);
             return Ok(true);
         }
 
@@ -228,6 +268,7 @@ impl HandlerState {
             self.terminals
                 .rename_session(session_name, next_runtime_owner)?;
             self.rename_runtime_session_state(session_name, next_runtime_owner)?;
+            let _ = self.attached_terminal_pixels.remove(session_name);
             self.rename_window_link_runtime_session(session_name, next_runtime_owner);
             self.remove_window_link_session_slots(session_name);
             self.sync_pane_lifecycle_dimensions_for_session(next_runtime_owner);

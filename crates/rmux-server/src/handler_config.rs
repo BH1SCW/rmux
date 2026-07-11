@@ -178,18 +178,19 @@ impl RequestHandler {
             if let Err(error) = validate_hook_registration(request.hook, &request.scope) {
                 return Response::Error(ErrorResponse { error });
             }
+            super::prune_dead_hook_identities(&mut state);
+            let identity = match super::resolve_hook_scope_identity(&state, &request.scope) {
+                Ok(identity) => identity,
+                Err(error) => return Response::Error(ErrorResponse { error }),
+            };
 
             if request.unset {
-                if let Err(error) =
-                    state
-                        .hooks
-                        .unset(request.scope.clone(), request.hook, request.index)
-                {
-                    return Response::Error(ErrorResponse { error });
-                }
+                state
+                    .hooks
+                    .unset_with_identity(&identity, request.hook, request.index);
             } else if let Some(command) = request.command.clone() {
-                if let Err(error) = state.hooks.set_with_options(
-                    request.scope.clone(),
+                state.hooks.set_with_identity(
+                    identity,
                     request.hook,
                     command,
                     request.lifecycle,
@@ -197,9 +198,7 @@ impl RequestHandler {
                         append: request.append,
                         index: request.index,
                     },
-                ) {
-                    return Response::Error(ErrorResponse { error });
-                }
+                );
             }
         }
 
@@ -391,15 +390,25 @@ impl RequestHandler {
             }
             Ok(ShowHooksSelection::Window(target)) => Response::ShowHooks(ShowHooksResponse {
                 scope: request.scope,
-                output: command_output_from_lines(&render_hook_lines(
-                    &state.hooks.window_bindings_view(&target, request.hook),
-                )),
+                output: match super::hook_bindings_view(
+                    &state,
+                    &ScopeSelector::Window(target),
+                    request.hook,
+                ) {
+                    Ok(bindings) => command_output_from_lines(&render_hook_lines(&bindings)),
+                    Err(error) => return Response::Error(ErrorResponse { error }),
+                },
             }),
             Ok(ShowHooksSelection::Pane(target)) => Response::ShowHooks(ShowHooksResponse {
                 scope: request.scope,
-                output: command_output_from_lines(&render_hook_lines(
-                    &state.hooks.pane_bindings_view(&target, request.hook),
-                )),
+                output: match super::hook_bindings_view(
+                    &state,
+                    &ScopeSelector::Pane(target),
+                    request.hook,
+                ) {
+                    Ok(bindings) => command_output_from_lines(&render_hook_lines(&bindings)),
+                    Err(error) => return Response::Error(ErrorResponse { error }),
+                },
             }),
             Err(error) => Response::Error(ErrorResponse { error }),
         }

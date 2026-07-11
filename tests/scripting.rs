@@ -955,6 +955,66 @@ fn source_file_execution_errors_report_on_stderr_without_line_prefix() -> Result
 }
 
 #[test]
+fn source_file_break_between_group_aliases_with_multiple_panes_succeeds(
+) -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("source-file-grouped-break-multiple-panes")?;
+    let _daemon = harness.start_hidden_daemon()?;
+    assert_success(&harness.run(&["new-session", "-d", "-s", "owner"])?);
+    assert_success(&harness.run(&["split-window", "-d", "-t", "owner:0"])?);
+    assert_success(&harness.run(&["new-session", "-d", "-t", "owner", "-s", "peer"])?);
+    let moved_pane_id =
+        stdout(&harness.run(&["display-message", "-p", "-t", "owner:0.1", "#{pane_id}"])?);
+    let config = harness.tmpdir().join("grouped-break.conf");
+    fs::write(&config, "break-pane -d -s owner:0.1 -t peer:1\n")?;
+
+    let output = harness.run(&["source-file", config.to_str().expect("utf-8 config path")])?;
+
+    assert_success(&output);
+    for target in ["owner:1.0", "peer:1.0"] {
+        assert_eq!(
+            stdout(&harness.run(&["display-message", "-p", "-t", target, "#{pane_id}",])?),
+            moved_pane_id,
+        );
+    }
+    let source_panes =
+        stdout(&harness.run(&["list-panes", "-t", "owner:0", "-F", "#{pane_id}"])?);
+    assert_eq!(source_panes.lines().count(), 1);
+    assert_ne!(source_panes, moved_pane_id);
+    Ok(())
+}
+
+#[test]
+fn source_file_break_last_pane_between_group_aliases_matches_tmux_rejection_without_mutation(
+) -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("source-file-grouped-break-last-pane-rejection")?;
+    let _daemon = harness.start_hidden_daemon()?;
+    assert_success(&harness.run(&["new-session", "-d", "-s", "owner"])?);
+    assert_success(&harness.run(&["new-session", "-d", "-t", "owner", "-s", "peer"])?);
+    let before = stdout(&harness.run(&[
+        "list-panes",
+        "-a",
+        "-F",
+        "#{session_name}:#{window_index}.#{pane_index}:#{pane_id}",
+    ])?);
+    let config = harness.tmpdir().join("grouped-break-last-pane.conf");
+    fs::write(&config, "break-pane -d -s owner:0.0 -t peer:1\n")?;
+
+    let output = harness.run(&["source-file", config.to_str().expect("utf-8 config path")])?;
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).is_empty());
+    assert_eq!(stderr(&output), "sessions are grouped\n");
+    let after = stdout(&harness.run(&[
+        "list-panes",
+        "-a",
+        "-F",
+        "#{session_name}:#{window_index}.#{pane_index}:#{pane_id}",
+    ])?);
+    assert_eq!(after, before);
+    Ok(())
+}
+
+#[test]
 fn source_file_parse_errors_report_input_line_number() -> Result<(), Box<dyn Error>> {
     let harness = CliHarness::new("source-file-line-number")?;
     let _daemon = harness.start_hidden_daemon()?;

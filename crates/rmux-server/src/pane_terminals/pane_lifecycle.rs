@@ -17,7 +17,7 @@ use super::lifecycle_state::terminal_size_from_geometry;
 use super::{
     pane_terminal_geometry_for_session, session_not_found, HandlerState, InitialPaneSpawnOptions,
     KilledPaneHookContext, KilledPaneResult, PaneLifecycleSpawn, PaneOutputSpawn,
-    WindowSpawnOptions,
+    SessionTransferSnapshot, WindowSpawnOptions,
 };
 
 #[path = "pane_lifecycle/preview.rs"]
@@ -28,6 +28,7 @@ mod split;
 
 #[path = "pane_lifecycle/linked_kill.rs"]
 mod linked_kill;
+pub(in crate::pane_terminals) use linked_kill::LinkedWindowTransferRemovalPlan;
 
 use preview::preview_kill_pane;
 
@@ -506,6 +507,7 @@ impl HandlerState {
             window_index,
             preview_outcome.removed_pane_ids(),
         )?;
+        let transfer_snapshot = SessionTransferSnapshot::capture(self);
 
         let committed_outcome = {
             let session = self
@@ -520,6 +522,29 @@ impl HandlerState {
         };
         debug_assert_eq!(committed_outcome, preview_outcome);
         let removed_pane_ids = committed_outcome.removed_pane_ids().to_vec();
+        let affected_sessions = if committed_outcome.window_destroyed() {
+            vec![session_name.clone()]
+        } else {
+            let synchronize_result = (|| {
+                self.synchronize_linked_window_from_slot(&session_name, window_index)?;
+                let mut synchronized_sessions = HashSet::new();
+                for slot in &linked_slots {
+                    if synchronized_sessions.insert(slot.session_name.clone()) {
+                        self.synchronize_session_group_from(&slot.session_name)?;
+                    }
+                }
+                Ok::<_, RmuxError>(
+                    self.window_linked_session_family_list(&session_name, window_index),
+                )
+            })();
+            match synchronize_result {
+                Ok(sessions) => sessions,
+                Err(error) => {
+                    transfer_snapshot.restore(self);
+                    return Err(error);
+                }
+            }
+        };
 
         #[cfg(windows)]
         let terminal_pane_ids = committed_outcome
@@ -543,7 +568,7 @@ impl HandlerState {
             {
                 Ok(removed_terminals) => removed_terminals,
                 Err(error) => {
-                    self.replace_session(&session_name, previous_session)?;
+                    transfer_snapshot.restore(self);
                     return Err(error);
                 }
             }
@@ -552,14 +577,22 @@ impl HandlerState {
             self.remove_pane_outputs(&runtime_session_name, committed_outcome.removed_pane_ids());
 
         if let Err(error) = self.resize_terminals(&session_name) {
-            self.restore_session_and_panes_after_resize_error(
-                &session_name,
-                &runtime_session_name,
-                previous_session,
-                removed_terminals,
-                removed_outputs,
-                &error,
-            )?;
+            let terminal_rollback = self
+                .terminals
+                .insert_existing_panes(&runtime_session_name, removed_terminals);
+            self.insert_existing_pane_outputs(&runtime_session_name, removed_outputs);
+            transfer_snapshot.restore(self);
+            let resize_rollback = self.resize_terminals(&session_name);
+            terminal_rollback.map_err(|rollback_error| {
+                RmuxError::Server(format!(
+                    "failed to restore pane terminals for runtime session {runtime_session_name} after {error}: {rollback_error}"
+                ))
+            })?;
+            resize_rollback.map_err(|rollback_error| {
+                RmuxError::Server(format!(
+                    "failed to roll back session {session_name} after {error}: {rollback_error}"
+                ))
+            })?;
             return Err(error);
         }
         for pane_id in committed_outcome.removed_pane_ids() {
@@ -573,19 +606,9 @@ impl HandlerState {
         terminate_removed_terminals(&mut removed_terminals);
         self.remove_pane_lifecycles(committed_outcome.removed_pane_ids());
 
-        let affected_sessions = if committed_outcome.window_destroyed() {
+        if committed_outcome.window_destroyed() {
             self.synchronize_session_group_from(&session_name)?;
-            vec![session_name.clone()]
-        } else {
-            self.synchronize_linked_window_from_slot(&session_name, window_index)?;
-            let mut synchronized_sessions = HashSet::new();
-            for slot in linked_slots {
-                if synchronized_sessions.insert(slot.session_name.clone()) {
-                    self.synchronize_session_group_from(&slot.session_name)?;
-                }
-            }
-            self.window_linked_session_family_list(&session_name, window_index)
-        };
+        }
         self.sync_pane_lifecycle_dimensions_for_session(&session_name);
         for (affected_session, before) in before_pane_options {
             self.rekey_pane_options_after_session_change(&before, &affected_session)?;

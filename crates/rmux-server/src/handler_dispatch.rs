@@ -166,9 +166,10 @@ impl RequestHandler {
         #[cfg(windows)]
         self.wait_for_windows_deferred_request(&request).await;
 
+        let refresh_hook_identities = request_changes_hook_identity_aliases(&request);
         let command_name = request.command_name().to_owned();
         #[allow(unreachable_patterns)]
-        match request {
+        let outcome = match request {
             Request::NewSession(request) => {
                 HandleOutcome::response(self.handle_new_session(requester_pid, request).await)
             }
@@ -580,8 +581,42 @@ impl RequestHandler {
                     "{command_name} is only available through queued command dispatch"
                 )),
             })),
+        };
+        if refresh_hook_identities {
+            let mut state = self.state.lock().await;
+            super::prune_dead_hook_identities(&mut state);
         }
+        outcome
     }
+}
+
+fn request_changes_hook_identity_aliases(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::NewSession(_)
+            | Request::NewSessionExt(_)
+            | Request::KillSession(_)
+            | Request::RenameSession(_)
+            | Request::NewWindow(_)
+            | Request::KillWindow(_)
+            | Request::LinkWindow(_)
+            | Request::MoveWindow(_)
+            | Request::SwapWindow(_)
+            | Request::RotateWindow(_)
+            | Request::RespawnWindow(_)
+            | Request::SplitWindow(_)
+            | Request::SplitWindowExt(_)
+            | Request::SplitWindowTargetAction(_)
+            | Request::SwapPane(_)
+            | Request::JoinPane(_)
+            | Request::MovePane(_)
+            | Request::BreakPane(_)
+            | Request::RespawnPane(_)
+            | Request::KillPane(_)
+            | Request::PaneKill(_)
+            | Request::PaneRespawn(_)
+            | Request::UnlinkWindow(_)
+    )
 }
 
 #[cfg(windows)]

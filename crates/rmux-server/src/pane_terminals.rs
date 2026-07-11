@@ -57,6 +57,7 @@ mod pipes;
 mod rollback;
 #[path = "pane_terminals/session_mutation.rs"]
 mod session_mutation;
+pub(in crate::pane_terminals) use session_mutation::SessionTransferSnapshot;
 #[path = "pane_terminals/session_runtime.rs"]
 mod session_runtime;
 #[path = "pane_terminals/window_indices.rs"]
@@ -72,7 +73,7 @@ use lifecycle_state::PaneLifecycleSpawn;
 pub(crate) use lifecycle_state::PaneLifecycleState;
 use marked_pane::MarkedPane;
 pub(in crate::pane_terminals) use pane_lifecycle::{
-    terminate_removed_terminals, PreparedWindowTerminal,
+    terminate_removed_terminals, LinkedWindowTransferRemovalPlan, PreparedWindowTerminal,
 };
 pub(crate) use pane_outputs::PaneExitMetadata;
 use pane_outputs::{AttachedSubmittedLine, PaneOutputSpawn, RemovedPaneOutputs};
@@ -341,6 +342,14 @@ impl HandlerState {
                 self.attached_terminal_pixels.remove(session_name);
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attached_terminal_pixels_for_test(
+        &self,
+        session_name: &SessionName,
+    ) -> Option<TerminalPixels> {
+        self.attached_terminal_pixels.get(session_name).copied()
     }
 
     pub(crate) fn add_message(&mut self, message: impl Into<String>) {

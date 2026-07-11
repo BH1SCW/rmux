@@ -516,6 +516,7 @@ impl RequestHandler {
                 kill_group: false,
             })
             .await;
+        self.refresh_hook_identity_aliases().await;
         response_to_result(response)
     }
 
@@ -574,6 +575,7 @@ impl RequestHandler {
                 },
             )
             .await;
+        self.refresh_hook_identity_aliases().await;
         response_to_result(response)
     }
 
@@ -601,6 +603,7 @@ impl RequestHandler {
                 },
             )
             .await;
+        self.refresh_hook_identity_aliases().await;
         response_to_result(response)
     }
 
@@ -617,6 +620,7 @@ impl RequestHandler {
                 kill_all_except: false,
             })
             .await;
+        self.refresh_hook_identity_aliases().await;
         response_to_result(response)
     }
 
@@ -751,6 +755,7 @@ impl RequestHandler {
                 kill_all_others: false,
             })
             .await;
+        self.refresh_hook_identity_aliases().await;
         response_to_result(response)
     }
 

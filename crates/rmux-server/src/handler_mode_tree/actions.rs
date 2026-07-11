@@ -327,6 +327,7 @@ impl RequestHandler {
                 return Err(error.error);
             }
         }
+        self.refresh_hook_identity_aliases().await;
         if self.mode_tree_active(attach_pid).await {
             self.refresh_mode_tree_overlay_if_active(attach_pid).await?;
         }

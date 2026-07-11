@@ -4,7 +4,7 @@ use std::pin::Pin;
 
 use rmux_core::{
     command_parser::{CommandArgument, ParsedCommand},
-    HookDispatch, LifecycleEvent,
+    HookDispatch, HookScopeIdentity, HookStore, LifecycleEvent,
 };
 use rmux_proto::{HookName, PaneTarget, Request, Response, ScopeSelector, Target, WindowTarget};
 #[cfg(test)]
@@ -29,6 +29,13 @@ pub(crate) struct QueuedLifecycleEvent {
     pub(in crate::handler) hooks: Vec<HookDispatch>,
     pub(in crate::handler) formats: Vec<(String, String)>,
     pub(in crate::handler) current_target: Option<Target>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeferredLifecycleEvent {
+    queued: QueuedLifecycleEvent,
+    dispatch_scope: ScopeSelector,
+    dispatch_identity: Option<HookScopeIdentity>,
 }
 
 impl RequestHandler {
@@ -282,7 +289,12 @@ impl RequestHandler {
 
         let hooks = {
             let mut state = self.state.lock().await;
-            state.hooks.dispatch(&scope, hook_name)
+            match super::resolve_hook_scope_identity(&state, &scope) {
+                Ok(identity) => state
+                    .hooks
+                    .dispatch_with_identity_or_scope(&identity, &scope, hook_name),
+                Err(_) => state.hooks.dispatch(&scope, hook_name),
+            }
         };
         if hooks.is_empty() {
             return;
@@ -408,15 +420,69 @@ pub(in crate::handler) fn prepare_lifecycle_event(
     state: &mut crate::pane_terminals::HandlerState,
     event: &LifecycleEvent,
 ) -> QueuedLifecycleEvent {
+    let deferred = defer_lifecycle_event(state, event);
+    let hooks = match &deferred.dispatch_identity {
+        Some(identity) => state.hooks.dispatch_with_identity_or_scope(
+            identity,
+            &deferred.dispatch_scope,
+            deferred.queued.hook_name,
+        ),
+        None => state
+            .hooks
+            .dispatch(&deferred.dispatch_scope, deferred.queued.hook_name),
+    };
+    deferred.with_hooks(hooks)
+}
+
+pub(in crate::handler) fn defer_lifecycle_event(
+    state: &crate::pane_terminals::HandlerState,
+    event: &LifecycleEvent,
+) -> DeferredLifecycleEvent {
     let hook_name = event.hook_name();
     let current_target = lifecycle_hook_current_target(state, event);
     let dispatch_scope = lifecycle_hook_dispatch_scope(event, current_target.as_ref());
-    QueuedLifecycleEvent {
-        event: event.clone(),
-        hook_name,
-        hooks: state.hooks.dispatch(&dispatch_scope, hook_name),
-        formats: lifecycle_hook_formats(state, event),
-        current_target,
+    let dispatch_identity = super::lifecycle_hook_scope_identity(state, &dispatch_scope, event);
+    DeferredLifecycleEvent {
+        queued: QueuedLifecycleEvent {
+            event: event.clone(),
+            hook_name,
+            hooks: Vec::new(),
+            formats: lifecycle_hook_formats(state, event),
+            current_target,
+        },
+        dispatch_scope,
+        dispatch_identity,
+    }
+}
+
+pub(in crate::handler) fn prepare_deferred_lifecycle_event(
+    state: &mut crate::pane_terminals::HandlerState,
+    hook_snapshot: &mut HookStore,
+    deferred: DeferredLifecycleEvent,
+) -> QueuedLifecycleEvent {
+    if hooks_disabled() {
+        return deferred.queued;
+    }
+    let hooks = match &deferred.dispatch_identity {
+        Some(identity) => state.hooks.dispatch_deferred_with_identity_or_scope(
+            hook_snapshot,
+            identity,
+            &deferred.dispatch_scope,
+            deferred.queued.hook_name,
+        ),
+        None => state.hooks.dispatch_deferred_from(
+            hook_snapshot,
+            &deferred.dispatch_scope,
+            deferred.queued.hook_name,
+        ),
+    };
+    deferred.with_hooks(hooks)
+}
+
+impl DeferredLifecycleEvent {
+    fn with_hooks(mut self, hooks: Vec<HookDispatch>) -> QueuedLifecycleEvent {
+        self.queued.hooks = hooks;
+        self.queued
     }
 }
 

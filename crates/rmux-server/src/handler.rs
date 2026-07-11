@@ -36,6 +36,8 @@ mod daemon_support;
 mod dispatch_support;
 #[path = "handler_exited_outputs.rs"]
 mod exited_output_support;
+#[path = "handler_hook_identity.rs"]
+mod hook_identity_support;
 #[path = "handler/lifecycle_dispatch_queue.rs"]
 mod lifecycle_dispatch_queue;
 #[path = "handler_lifecycle.rs"]
@@ -125,11 +127,17 @@ pub(in crate::handler) use client_runtime_support::{
 use control_support::ActiveControlState;
 pub(crate) use control_support::ControlRegistration;
 use exited_output_support::RetainedExitedPaneOutputs;
+pub(in crate::handler) use hook_identity_support::{
+    hook_bindings_view, lifecycle_hook_scope_identity, prune_dead_hook_identities,
+    resolve_hook_scope_identity,
+};
 use lifecycle_dispatch_queue::BoundedDispatchQueue;
 #[cfg(test)]
 pub(in crate::handler) use lifecycle_support::after_hook_format_values;
-pub(in crate::handler) use lifecycle_support::prepare_lifecycle_event;
-pub(crate) use lifecycle_support::QueuedLifecycleEvent;
+pub(in crate::handler) use lifecycle_support::{
+    defer_lifecycle_event, prepare_deferred_lifecycle_event, prepare_lifecycle_event,
+};
+pub(crate) use lifecycle_support::{DeferredLifecycleEvent, QueuedLifecycleEvent};
 use option_support::option_value_u32;
 use pane_support::PaneSnapshotRevisionRegistry;
 use session_lease_support::SessionLeaseStore;
@@ -889,6 +897,10 @@ mod environment_hook_tests;
 mod hook_dispatch_tests;
 
 #[cfg(test)]
+#[path = "handler_hook_identity_tests.rs"]
+mod hook_identity_tests;
+
+#[cfg(test)]
 #[path = "handler_zoom_tests.rs"]
 mod zoom_tests;
 
@@ -946,6 +958,9 @@ mod pane_group_linked_transfer_tests;
 #[cfg(test)]
 #[path = "handler_pane_group_transfer_tests.rs"]
 mod pane_group_transfer_tests;
+#[cfg(test)]
+#[path = "handler_pane_transfer_hook_tests.rs"]
+mod pane_transfer_hook_tests;
 
 #[cfg(test)]
 #[path = "handler_pane_pipe_tests.rs"]

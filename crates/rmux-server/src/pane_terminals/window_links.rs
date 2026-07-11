@@ -112,6 +112,30 @@ impl HandlerState {
         sessions
     }
 
+    pub(crate) fn window_linked_window_targets(
+        &self,
+        session_name: &SessionName,
+        window_index: u32,
+    ) -> Vec<WindowTarget> {
+        let mut targets = Vec::new();
+        let mut seen = HashSet::new();
+        for slot in self.window_link_slots_for(session_name, window_index) {
+            for member in self.sessions.session_group_members(&slot.session_name) {
+                let target = WindowTarget::with_window(member, slot.window_index);
+                if seen.insert(target.clone()) {
+                    targets.push(target);
+                }
+            }
+        }
+        targets.sort_by(|left, right| {
+            left.session_name()
+                .as_str()
+                .cmp(right.session_name().as_str())
+                .then_with(|| left.window_index().cmp(&right.window_index()))
+        });
+        targets
+    }
+
     pub(in crate::pane_terminals) fn runtime_session_name_for_window(
         &self,
         session_name: &SessionName,

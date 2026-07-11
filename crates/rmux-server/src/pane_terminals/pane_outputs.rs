@@ -60,6 +60,7 @@ fn exit_signal(_status: ExitStatus) -> Option<i32> {
 
 #[derive(Debug, Default)]
 pub(super) struct RemovedPaneOutputs {
+    dead_panes: HashMap<PaneId, PaneExitMetadata>,
     transcripts: HashMap<PaneId, SharedPaneTranscript>,
     pane_outputs: HashMap<PaneId, PaneOutputSender>,
     #[cfg(unix)]
@@ -299,12 +300,13 @@ impl HandlerState {
         &mut self,
         session_name: &SessionName,
     ) -> RemovedPaneOutputs {
-        let _ = self.dead_panes.remove(session_name);
+        let dead_panes = self.dead_panes.remove(session_name).unwrap_or_default();
         let attached_submitted_rows = self
             .attached_submitted_rows
             .remove(session_name)
             .unwrap_or_default();
         RemovedPaneOutputs {
+            dead_panes,
             transcripts: self.transcripts.remove(session_name).unwrap_or_default(),
             pane_outputs: self.pane_outputs.remove(session_name).unwrap_or_default(),
             #[cfg(unix)]
@@ -362,8 +364,12 @@ impl HandlerState {
     ) -> RemovedPaneOutputs {
         let mut removed = RemovedPaneOutputs::default();
         for pane_id in pane_ids {
-            if let Some(dead_panes) = self.dead_panes.get_mut(session_name) {
-                let _ = dead_panes.remove(pane_id);
+            if let Some(metadata) = self
+                .dead_panes
+                .get_mut(session_name)
+                .and_then(|dead_panes| dead_panes.remove(pane_id))
+            {
+                removed.dead_panes.insert(*pane_id, metadata);
             }
             if let Some(absolute_y) = self.take_attached_submitted_line(session_name, *pane_id) {
                 removed.attached_submitted_rows.insert(*pane_id, absolute_y);
@@ -406,6 +412,10 @@ impl HandlerState {
         session_name: &SessionName,
         removed_outputs: RemovedPaneOutputs,
     ) {
+        self.dead_panes
+            .entry(session_name.clone())
+            .or_default()
+            .extend(removed_outputs.dead_panes);
         self.attached_submitted_rows
             .entry(session_name.clone())
             .or_default()

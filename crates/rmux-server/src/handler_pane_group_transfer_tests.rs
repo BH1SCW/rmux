@@ -447,6 +447,51 @@ async fn non_detached_break_between_group_aliases_selects_the_destination_alias(
 }
 
 #[tokio::test]
+async fn break_last_pane_between_group_aliases_matches_tmux_rejection() {
+    let handler = RequestHandler::new();
+    let owner = create_session(&handler, "last-pane-group-break-owner").await;
+    let peer = create_grouped_session(&handler, "last-pane-group-break-peer", &owner).await;
+    handler.wait_for_initial_panes_for_test().await;
+    let (owner_before, peer_before) = {
+        let state = handler.state.lock().await;
+        (
+            state
+                .sessions
+                .session(&owner)
+                .expect("owner exists")
+                .clone(),
+            state.sessions.session(&peer).expect("peer exists").clone(),
+        )
+    };
+
+    for detached in [true, false] {
+        let response = handler
+            .handle(Request::BreakPane(Box::new(BreakPaneRequest {
+                source: PaneTarget::with_window(owner.clone(), 0, 0),
+                target: Some(WindowTarget::with_window(peer.clone(), 1)),
+                name: None,
+                detached,
+                after: false,
+                before: false,
+                print_target: false,
+                format: None,
+            })))
+            .await;
+        assert!(
+            matches!(&response, Response::Error(error) if error.error.to_string().contains("sessions are grouped")),
+            "expected grouped-session rejection, got {response:?}"
+        );
+    }
+
+    let state = handler.state.lock().await;
+    assert_eq!(state.sessions.session(&owner), Some(&owner_before));
+    assert_eq!(state.sessions.session(&peer), Some(&peer_before));
+    state
+        .pane_profile_in_window(&peer, 0, 0)
+        .expect("rejected break must preserve grouped runtime terminal");
+}
+
+#[tokio::test]
 async fn join_pane_from_group_peer_moves_the_runtime_owned_pane() {
     let handler = RequestHandler::new();
     let (owner, peer) =

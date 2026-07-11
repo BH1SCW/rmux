@@ -11,6 +11,8 @@ use super::{session_not_found, HandlerState};
 mod cross_session;
 #[path = "pane_transfer/grouped.rs"]
 mod grouped;
+#[path = "pane_transfer/linked_last.rs"]
+mod linked_last;
 
 impl HandlerState {
     pub(crate) fn last_pane(
@@ -44,6 +46,20 @@ impl HandlerState {
         request: SwapPaneRequest,
     ) -> Result<SwapPaneResponse, RmuxError> {
         let (source, target) = resolve_swap_targets(&self.sessions, &request)?;
+        if pane_targets_share_window_identity(&self.sessions, &source, &target) {
+            let normalized_target = PaneTarget::with_window(
+                source.session_name().clone(),
+                source.window_index(),
+                target.pane_index(),
+            );
+            self.swap_pane_within_group(
+                source.clone(),
+                normalized_target,
+                request.detached,
+                request.preserve_zoom,
+            )?;
+            return Ok(SwapPaneResponse { source, target });
+        }
         if sessions_share_grouped_window_state(
             &self.sessions,
             source.session_name(),
@@ -63,6 +79,15 @@ impl HandlerState {
             return Err(RmuxError::Server(
                 "source and target panes must be different".to_owned(),
             ));
+        }
+        if pane_targets_share_window_identity(&self.sessions, &request.source, &request.target) {
+            let mut normalized_request = request;
+            normalized_request.source = PaneTarget::with_window(
+                normalized_request.target.session_name().clone(),
+                normalized_request.target.window_index(),
+                normalized_request.source.pane_index(),
+            );
+            return self.join_pane_within_group(normalized_request);
         }
         if sessions_share_grouped_window_state(
             &self.sessions,
@@ -102,6 +127,17 @@ impl HandlerState {
             |target| target.session_name().clone(),
         );
 
+        if request.source.session_name() != &destination_session_name
+            && sessions_share_grouped_window_state(
+                &self.sessions,
+                request.source.session_name(),
+                &destination_session_name,
+            )
+            && pane_is_only_pane_in_window(&self.sessions, &request.source)
+        {
+            return Err(RmuxError::Server("sessions are grouped".to_owned()));
+        }
+
         if sessions_share_grouped_window_state(
             &self.sessions,
             request.source.session_name(),
@@ -112,6 +148,36 @@ impl HandlerState {
 
         self.break_pane_across_sessions(request, destination_session_name)
     }
+}
+
+fn pane_targets_share_window_identity(
+    sessions: &rmux_core::SessionStore,
+    first: &PaneTarget,
+    second: &PaneTarget,
+) -> bool {
+    let first_window_id = sessions
+        .session(first.session_name())
+        .and_then(|session| session.window_at(first.window_index()))
+        .map(rmux_core::Window::id);
+    let second_window_id = sessions
+        .session(second.session_name())
+        .and_then(|session| session.window_at(second.window_index()))
+        .map(rmux_core::Window::id);
+    first_window_id.is_some() && first_window_id == second_window_id
+}
+
+fn pane_is_only_pane_in_window(sessions: &rmux_core::SessionStore, target: &PaneTarget) -> bool {
+    let Some(session) = sessions.session(target.session_name()) else {
+        return false;
+    };
+    let Some(window) = session.window_at(target.window_index()) else {
+        return false;
+    };
+
+    window.panes().len() == 1
+        && session
+            .pane_id_in_window(target.window_index(), target.pane_index())
+            .is_some()
 }
 
 fn sessions_share_grouped_window_state(

@@ -349,6 +349,10 @@ impl RequestHandler {
             }
         };
 
+        {
+            let mut state = self.state.lock().await;
+            crate::handler::prune_dead_hook_identities(&mut state);
+        }
         self.pause_after_pane_exit_commit().await;
 
         match plan {

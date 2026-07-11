@@ -98,6 +98,7 @@ impl RequestHandler {
                 })
                 .await;
         }
+        self.refresh_hook_identity_aliases().await;
     }
 
     async fn session_should_destroy_when_unattached(&self, session_name: &SessionName) -> bool {
