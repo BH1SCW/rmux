@@ -155,6 +155,7 @@ pub(crate) async fn serve(
     }
 
     drain_connection_tasks_for_shutdown(&mut connection_tasks).await;
+    handler.shutdown_wait_for();
     let _ = hook_shutdown.send(());
     if let Err(error) = hook_task.await {
         warn!("lifecycle hook task failed: {error}");

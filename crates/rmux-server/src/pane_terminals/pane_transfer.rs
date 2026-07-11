@@ -1,6 +1,4 @@
-use rmux_core::{
-    BreakPaneOptions, PaneId, PaneJoinOptions, PaneSwapOptions, Session, SessionPaneTarget,
-};
+use rmux_core::{PaneId, Session};
 use rmux_proto::{
     BreakPaneRequest, BreakPaneResponse, JoinPaneRequest, JoinPaneResponse, LastPaneResponse,
     MovePaneRequest, MovePaneResponse, PaneTarget, RmuxError, SplitDirection, SwapPaneDirection,
@@ -11,6 +9,8 @@ use super::{session_not_found, HandlerState};
 
 #[path = "pane_transfer/cross_session.rs"]
 mod cross_session;
+#[path = "pane_transfer/grouped.rs"]
+mod grouped;
 
 impl HandlerState {
     pub(crate) fn last_pane(
@@ -49,21 +49,7 @@ impl HandlerState {
             source.session_name(),
             target.session_name(),
         ) {
-            let session_name = source.session_name().clone();
-            let before_pane_options = self.pane_option_slots_for_session(&session_name)?;
-            let response = self.mutate_session_and_resize_terminals(&session_name, |session| {
-                session.swap_panes(
-                    SessionPaneTarget::from(&source),
-                    SessionPaneTarget::from(&target),
-                    PaneSwapOptions::new(request.detached, request.preserve_zoom),
-                )?;
-                Ok(SwapPaneResponse {
-                    source: source.clone(),
-                    target: target.clone(),
-                })
-            })?;
-            self.rekey_pane_options_after_session_change(&before_pane_options, &session_name)?;
-            Ok(response)
+            self.swap_pane_within_group(source, target, request.detached, request.preserve_zoom)
         } else {
             self.swap_pane_across_sessions(source, target, request.detached, request.preserve_zoom)
         }
@@ -83,43 +69,7 @@ impl HandlerState {
             request.source.session_name(),
             request.target.session_name(),
         ) {
-            let session_name = request.source.session_name().clone();
-            let response_session_name = request.target.session_name().clone();
-            let before_pane_options = self.pane_option_slots_for_session(&session_name)?;
-            let target = request.target.clone();
-            let moved_pane_id = self
-                .sessions
-                .session(&session_name)
-                .ok_or_else(|| session_not_found(&session_name))
-                .and_then(|session| pane_id_for_target(session, &request.source))?;
-            let direction = join_pane_internal_direction(request.direction);
-            let response = self.mutate_session_and_resize_terminals(&session_name, |session| {
-                session.join_pane(
-                    SessionPaneTarget::from(&request.source),
-                    SessionPaneTarget::from(&request.target),
-                    PaneJoinOptions::new(
-                        direction,
-                        request.detached,
-                        request.before,
-                        request.full_size,
-                        request.size,
-                    ),
-                )?;
-                let moved_index = pane_index_for_id(session, target.window_index(), moved_pane_id)
-                    .ok_or_else(|| {
-                        RmuxError::Server("moved pane disappeared after join-pane".to_owned())
-                    })?;
-                Ok(JoinPaneResponse {
-                    target: PaneTarget::with_window(
-                        response_session_name.clone(),
-                        target.window_index(),
-                        moved_index,
-                    ),
-                })
-            })?;
-            self.rekey_pane_options_after_session_change(&before_pane_options, &session_name)?;
-            self.clear_marked_pane_if_id(moved_pane_id);
-            return Ok(response);
+            return self.join_pane_within_group(request);
         }
 
         self.join_pane_across_sessions(request)
@@ -157,33 +107,7 @@ impl HandlerState {
             request.source.session_name(),
             &destination_session_name,
         ) {
-            let session_name = request.source.session_name().clone();
-            let before_pane_options = self.pane_option_slots_for_session(&session_name)?;
-            let source_pane_id = self
-                .sessions
-                .session(&session_name)
-                .ok_or_else(|| session_not_found(&session_name))
-                .and_then(|session| pane_id_for_target(session, &request.source))?;
-            let destination_index =
-                self.mutate_session_and_resize_terminals(&session_name, |session| {
-                    session.break_pane(
-                        SessionPaneTarget::from(&request.source),
-                        BreakPaneOptions::new(
-                            request.target.as_ref().map(WindowTarget::window_index),
-                            request.name.clone(),
-                            request.detached,
-                            request.after,
-                            request.before,
-                        ),
-                    )
-                })?;
-            self.rekey_pane_options_after_session_change(&before_pane_options, &session_name)?;
-            self.clear_marked_pane_if_id(source_pane_id);
-
-            return Ok(BreakPaneResponse {
-                target: PaneTarget::with_window(destination_session_name, destination_index, 0),
-                output: None,
-            });
+            return self.break_pane_within_group(request, destination_session_name);
         }
 
         self.break_pane_across_sessions(request, destination_session_name)

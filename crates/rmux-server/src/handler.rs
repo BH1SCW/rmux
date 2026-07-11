@@ -941,6 +941,9 @@ mod prompt_tests;
 mod pane_command_tests;
 
 #[cfg(test)]
+#[path = "handler_pane_group_linked_transfer_tests.rs"]
+mod pane_group_linked_transfer_tests;
+#[cfg(test)]
 #[path = "handler_pane_group_transfer_tests.rs"]
 mod pane_group_transfer_tests;
 

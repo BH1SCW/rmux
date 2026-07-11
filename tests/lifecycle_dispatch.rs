@@ -114,6 +114,36 @@ fn kill_server_drains_accepted_session_closed_hooks() -> Result<(), Box<dyn Erro
     Ok(())
 }
 
+#[test]
+fn kill_server_cancels_wait_for_inside_accepted_session_closed_hook() -> Result<(), Box<dyn Error>>
+{
+    let harness = CliHarness::new("lifecycle-dispatch-shutdown-wait-for")?;
+    let mut daemon = harness.start_hidden_daemon()?;
+
+    assert_success(&harness.run(&["new-session", "-d", "-s", "blocked-hook"])?);
+    assert_success(&harness.run(&[
+        "set-hook",
+        "-g",
+        "session-closed",
+        "wait-for lifecycle-shutdown-never-signaled",
+    ])?);
+    assert_success(&harness.run(&["kill-server"])?);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = daemon.child_mut().try_wait()? {
+            assert!(status.success(), "hidden daemon exited with {status}");
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err("kill-server remained blocked in a lifecycle hook wait-for".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    Ok(())
+}
+
 fn wait_until(
     timeout: Duration,
     mut condition: impl FnMut() -> bool,

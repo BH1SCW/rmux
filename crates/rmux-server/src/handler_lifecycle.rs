@@ -106,7 +106,7 @@ impl RequestHandler {
         }
     }
 
-    pub(in crate::handler) fn shutdown_wait_for(&self) {
+    pub(crate) fn shutdown_wait_for(&self) {
         if let Ok(mut wait_for) = self.wait_for.lock() {
             wait_for.shutdown();
         }

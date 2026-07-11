@@ -137,6 +137,20 @@ impl HandlerState {
         self.rekey_pane_options_between_snapshots(before, &after)
     }
 
+    pub(crate) fn rekey_and_synchronize_pane_options_after_session_change(
+        &mut self,
+        before: &PaneSlotSnapshot,
+        session_name: &SessionName,
+    ) -> Result<(), RmuxError> {
+        self.rekey_pane_options_after_session_change(before, session_name)?;
+        let session = self
+            .sessions
+            .session(session_name)
+            .cloned()
+            .ok_or_else(|| session_not_found(session_name))?;
+        self.synchronize_pane_alias_options_from_session(&session)
+    }
+
     pub(crate) fn rekey_pane_options_between_snapshots(
         &mut self,
         before: &PaneSlotSnapshot,

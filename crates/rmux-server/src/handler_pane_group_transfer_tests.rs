@@ -1,7 +1,8 @@
 use super::RequestHandler;
 use rmux_proto::{
-    BreakPaneRequest, JoinPaneRequest, NewSessionExtRequest, NewSessionRequest, PaneTarget,
-    Request, Response, SessionName, SplitDirection, SplitWindowRequest, SplitWindowTarget,
+    BreakPaneRequest, JoinPaneRequest, NewSessionExtRequest, NewSessionRequest, NewWindowRequest,
+    PaneOptionGetRequest, PaneOptionSetRequest, PaneTarget, PaneTargetRef, Request, Response,
+    SessionName, SetOptionMode, SplitDirection, SplitWindowRequest, SplitWindowTarget,
     SwapPaneRequest, TerminalSize, WindowTarget,
 };
 
@@ -9,7 +10,7 @@ fn session_name(value: &str) -> SessionName {
     SessionName::new(value).expect("valid session name")
 }
 
-async fn create_session(handler: &RequestHandler, name: &str) -> SessionName {
+pub(super) async fn create_session(handler: &RequestHandler, name: &str) -> SessionName {
     let session_name = session_name(name);
     let response = handler
         .handle(Request::NewSession(NewSessionRequest {
@@ -23,7 +24,7 @@ async fn create_session(handler: &RequestHandler, name: &str) -> SessionName {
     session_name
 }
 
-async fn create_grouped_session(
+pub(super) async fn create_grouped_session(
     handler: &RequestHandler,
     name: &str,
     group_target: &SessionName,
@@ -66,7 +67,7 @@ async fn create_group_with_two_panes(
     (owner, peer)
 }
 
-async fn split_session(handler: &RequestHandler, session_name: &SessionName) {
+pub(super) async fn split_session(handler: &RequestHandler, session_name: &SessionName) {
     let split = handler
         .handle(Request::SplitWindow(SplitWindowRequest {
             target: SplitWindowTarget::Session(session_name.clone()),
@@ -78,7 +79,25 @@ async fn split_session(handler: &RequestHandler, session_name: &SessionName) {
     assert!(matches!(split, Response::SplitWindow(_)), "{split:?}");
 }
 
-fn pane_id(
+async fn create_window(handler: &RequestHandler, session_name: &SessionName, window_index: u32) {
+    let response = handler
+        .handle(Request::NewWindow(Box::new(NewWindowRequest {
+            target: session_name.clone(),
+            name: None,
+            detached: true,
+            environment: None,
+            command: None,
+            start_directory: None,
+            target_window_index: Some(window_index),
+            insert_at_target: false,
+            process_command: None,
+        })))
+        .await;
+    assert!(matches!(response, Response::NewWindow(_)), "{response:?}");
+    handler.wait_for_initial_panes_for_test().await;
+}
+
+pub(super) fn pane_id(
     state: &super::HandlerState,
     session_name: &SessionName,
     window_index: u32,
@@ -98,7 +117,7 @@ fn session_contains_pane(session: &rmux_core::Session, pane_id: rmux_core::PaneI
         .any(|window| window.panes().iter().any(|pane| pane.id() == pane_id))
 }
 
-fn pane_ids(
+pub(super) fn pane_ids(
     state: &super::HandlerState,
     session_name: &SessionName,
     window_index: u32,
@@ -114,6 +133,44 @@ fn pane_ids(
         .collect()
 }
 
+pub(super) async fn set_pane_option(
+    handler: &RequestHandler,
+    target: PaneTarget,
+    name: &str,
+    value: &str,
+) {
+    let response = handler
+        .handle(Request::PaneOptionSet(PaneOptionSetRequest {
+            target: PaneTargetRef::slot(target),
+            name: name.to_owned(),
+            value: Some(value.to_owned()),
+            mode: SetOptionMode::Replace,
+            unset: false,
+        }))
+        .await;
+    assert!(
+        matches!(response, Response::PaneOptionSet(_)),
+        "{response:?}"
+    );
+}
+
+pub(super) async fn pane_option(
+    handler: &RequestHandler,
+    target: PaneTarget,
+    name: &str,
+) -> Option<String> {
+    match handler
+        .handle(Request::PaneOptionGet(PaneOptionGetRequest {
+            target: PaneTargetRef::slot(target),
+            name: name.to_owned(),
+        }))
+        .await
+    {
+        Response::PaneOptionGet(response) => response.value,
+        response => panic!("pane-option-get failed: {response:?}"),
+    }
+}
+
 #[tokio::test]
 async fn swap_pane_between_aliases_of_the_same_group_mutates_shared_state_once() {
     let handler = RequestHandler::new();
@@ -124,6 +181,13 @@ async fn swap_pane_between_aliases_of_the_same_group_mutates_shared_state_once()
         let state = handler.state.lock().await;
         pane_ids(&state, &owner, 0)
     };
+    set_pane_option(
+        &handler,
+        PaneTarget::with_window(peer.clone(), 0, 0),
+        "@same-group-swap",
+        "tracked",
+    )
+    .await;
 
     let response = handler
         .handle(Request::SwapPane(SwapPaneRequest {
@@ -145,6 +209,28 @@ async fn swap_pane_between_aliases_of_the_same_group_mutates_shared_state_once()
             .pane_profile_in_window(&peer, 0, pane_index)
             .expect("shared runtime terminal remains reachable through peer alias");
     }
+    drop(state);
+
+    for session_name in [&owner, &peer] {
+        assert_eq!(
+            pane_option(
+                &handler,
+                PaneTarget::with_window(session_name.clone(), 0, 1),
+                "@same-group-swap",
+            )
+            .await,
+            Some("tracked".to_owned()),
+        );
+        assert_eq!(
+            pane_option(
+                &handler,
+                PaneTarget::with_window(session_name.clone(), 0, 0),
+                "@same-group-swap",
+            )
+            .await,
+            None,
+        );
+    }
 }
 
 #[tokio::test]
@@ -153,6 +239,13 @@ async fn join_pane_between_aliases_of_the_same_group_uses_single_session_semanti
     let (owner, peer) =
         create_group_with_two_panes(&handler, "same-group-join-owner", "same-group-join-peer")
             .await;
+    set_pane_option(
+        &handler,
+        PaneTarget::with_window(owner.clone(), 0, 1),
+        "@same-group-join",
+        "tracked",
+    )
+    .await;
 
     let response = handler
         .handle(Request::JoinPane(JoinPaneRequest {
@@ -169,6 +262,7 @@ async fn join_pane_between_aliases_of_the_same_group_uses_single_session_semanti
         panic!("expected same-group join-pane success, got {response:?}");
     };
     assert_eq!(response.target.session_name(), &peer);
+    let moved_index = response.target.pane_index();
 
     let state = handler.state.lock().await;
     assert_eq!(pane_ids(&state, &owner, 0), pane_ids(&state, &peer, 0));
@@ -180,6 +274,69 @@ async fn join_pane_between_aliases_of_the_same_group_uses_single_session_semanti
             response.target.pane_index(),
         )
         .expect("joined pane remains backed by the shared runtime terminal");
+    drop(state);
+
+    for session_name in [&owner, &peer] {
+        assert_eq!(
+            pane_option(
+                &handler,
+                PaneTarget::with_window(session_name.clone(), 0, moved_index),
+                "@same-group-join",
+            )
+            .await,
+            Some("tracked".to_owned()),
+        );
+        assert_eq!(
+            pane_option(
+                &handler,
+                PaneTarget::with_window(session_name.clone(), 0, u32::from(moved_index == 0)),
+                "@same-group-join",
+            )
+            .await,
+            None,
+        );
+    }
+}
+
+#[tokio::test]
+async fn non_detached_join_between_group_aliases_selects_the_destination_alias() {
+    let handler = RequestHandler::new();
+    let (owner, peer) = create_group_with_two_panes(
+        &handler,
+        "same-group-join-select-owner",
+        "same-group-join-select-peer",
+    )
+    .await;
+    create_window(&handler, &owner, 1).await;
+
+    let response = handler
+        .handle(Request::JoinPane(JoinPaneRequest {
+            source: PaneTarget::with_window(owner.clone(), 0, 1),
+            target: PaneTarget::with_window(peer.clone(), 1, 0),
+            direction: SplitDirection::Vertical,
+            detached: false,
+            before: false,
+            full_size: false,
+            size: None,
+        }))
+        .await;
+    assert!(matches!(response, Response::JoinPane(_)), "{response:?}");
+
+    let state = handler.state.lock().await;
+    assert_eq!(
+        state
+            .sessions
+            .session(&owner)
+            .map(rmux_core::Session::active_window_index),
+        Some(0),
+    );
+    assert_eq!(
+        state
+            .sessions
+            .session(&peer)
+            .map(rmux_core::Session::active_window_index),
+        Some(1),
+    );
 }
 
 #[tokio::test]
@@ -192,6 +349,13 @@ async fn break_pane_between_aliases_of_the_same_group_uses_single_session_semant
         let state = handler.state.lock().await;
         pane_id(&state, &owner, 0, 1)
     };
+    set_pane_option(
+        &handler,
+        PaneTarget::with_window(peer.clone(), 0, 1),
+        "@same-group-break",
+        "tracked",
+    )
+    .await;
 
     let response = handler
         .handle(Request::BreakPane(Box::new(BreakPaneRequest {
@@ -217,6 +381,69 @@ async fn break_pane_between_aliases_of_the_same_group_uses_single_session_semant
     state
         .pane_profile_in_window(&peer, 1, 0)
         .expect("broken pane remains backed by the shared runtime terminal");
+    drop(state);
+
+    for session_name in [&owner, &peer] {
+        assert_eq!(
+            pane_option(
+                &handler,
+                PaneTarget::with_window(session_name.clone(), 1, 0),
+                "@same-group-break",
+            )
+            .await,
+            Some("tracked".to_owned()),
+        );
+        assert_eq!(
+            pane_option(
+                &handler,
+                PaneTarget::with_window(session_name.clone(), 0, 0),
+                "@same-group-break",
+            )
+            .await,
+            None,
+        );
+    }
+}
+
+#[tokio::test]
+async fn non_detached_break_between_group_aliases_selects_the_destination_alias() {
+    let handler = RequestHandler::new();
+    let (owner, peer) = create_group_with_two_panes(
+        &handler,
+        "same-group-break-select-owner",
+        "same-group-break-select-peer",
+    )
+    .await;
+
+    let response = handler
+        .handle(Request::BreakPane(Box::new(BreakPaneRequest {
+            source: PaneTarget::with_window(owner.clone(), 0, 1),
+            target: Some(WindowTarget::with_window(peer.clone(), 1)),
+            name: None,
+            detached: false,
+            after: false,
+            before: false,
+            print_target: false,
+            format: None,
+        })))
+        .await;
+    assert!(matches!(response, Response::BreakPane(_)), "{response:?}");
+
+    let state = handler.state.lock().await;
+    assert_eq!(
+        state
+            .sessions
+            .session(&owner)
+            .map(rmux_core::Session::active_window_index),
+        Some(0),
+    );
+    assert_eq!(
+        state
+            .sessions
+            .session(&peer)
+            .map(rmux_core::Session::active_window_index),
+        Some(1),
+    );
 }
 
 #[tokio::test]
