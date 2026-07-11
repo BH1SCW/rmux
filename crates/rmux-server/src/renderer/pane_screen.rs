@@ -3,10 +3,12 @@ use std::borrow::Cow;
 use rmux_core::input::mode;
 use rmux_core::style::{Style, StyleCell};
 use rmux_core::{
-    text_width as tmux_text_width, GridRenderOptions, OptionStore, Pane, Screen,
-    ScreenCaptureRange, Session, Utf8Config,
+    formats::FormatContext, text_width as tmux_text_width, GridRenderOptions, OptionStore, Pane,
+    Screen, ScreenCaptureRange, Session, Utf8Config,
 };
 use rmux_proto::OptionName;
+
+use crate::format_runtime::{render_runtime_template, RuntimeFormatContext};
 
 use super::{cursor_position_bytes, visible_pane_geometry, StatusGeometry};
 
@@ -151,14 +153,7 @@ pub(crate) fn styled_pane_screen<'a>(
     let default_style = pane_default_style(session, options, pane);
     let selection_style = screen
         .has_selected_cells()
-        .then(|| {
-            options.resolve_for_pane(
-                session.name(),
-                session.active_window_index(),
-                pane.index(),
-                OptionName::CopyModeSelectionStyle,
-            )
-        })
+        .then(|| expanded_pane_selection_style(session, options, pane))
         .flatten();
     if default_style.is_none() && selection_style.is_none() {
         return Cow::Borrowed(screen);
@@ -169,9 +164,32 @@ pub(crate) fn styled_pane_screen<'a>(
         styled_screen.overlay_default_style(&style);
     }
     if let Some(style) = selection_style {
-        styled_screen.overlay_style_on_selected(style);
+        styled_screen.overlay_style_on_selected(&style);
     }
     Cow::Owned(styled_screen)
+}
+
+fn expanded_pane_selection_style(
+    session: &Session,
+    options: &OptionStore,
+    pane: &Pane,
+) -> Option<String> {
+    let window_index = session.active_window_index();
+    let value = options.resolve_for_pane(
+        session.name(),
+        window_index,
+        pane.index(),
+        OptionName::CopyModeSelectionStyle,
+    )?;
+    let context = FormatContext::from_session(session)
+        .with_window(window_index, session.window(), true, false)
+        .with_window_pane(session.window(), pane);
+    let runtime = RuntimeFormatContext::new(context)
+        .with_options(options)
+        .with_session(session)
+        .with_window(window_index, session.window())
+        .with_pane(pane);
+    Some(render_runtime_template(value, &runtime, true))
 }
 
 pub(crate) fn pane_default_style(

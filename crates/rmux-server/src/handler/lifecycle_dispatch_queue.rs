@@ -32,6 +32,10 @@ impl<T> BoundedDispatchQueue<T> {
         receiver
     }
 
+    pub(in crate::handler) fn deactivate(&self) {
+        self.active.store(false, Ordering::Release);
+    }
+
     pub(in crate::handler) async fn send_if_active(
         &self,
         item: T,
@@ -84,6 +88,21 @@ mod tests {
             .await
             .expect("inactive queue is intentionally bypassed");
         let mut receiver = queue.activate().expect("activate receiver");
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn deactivated_queue_does_not_accept_more_events() {
+        let queue = BoundedDispatchQueue::new(1);
+        let mut receiver = queue.activate().expect("activate receiver");
+        queue.send_if_active(1).await.expect("queue active event");
+        queue.deactivate();
+        queue
+            .send_if_active(2)
+            .await
+            .expect("deactivated queue bypasses later events");
+
+        assert_eq!(receiver.try_recv(), Ok(1));
         assert!(receiver.try_recv().is_err());
     }
 }

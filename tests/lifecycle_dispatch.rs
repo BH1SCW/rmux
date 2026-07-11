@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use common::{assert_success, stdout, CliHarness};
 
 const BURST_EVENTS: usize = 270;
+const CLOSED_SESSIONS: usize = 16;
 
 #[test]
 fn slow_lifecycle_hook_does_not_drop_a_large_burst() -> Result<(), Box<dyn Error>> {
@@ -64,6 +65,51 @@ fn slow_lifecycle_hook_does_not_drop_a_large_burst() -> Result<(), Box<dyn Error
     assert_eq!(
         stdout(&harness.run(&["display-message", "-p", "-t", "lifecycle:0", "#W",])?),
         format!("burst-{BURST_EVENTS:03}\n")
+    );
+    Ok(())
+}
+
+#[test]
+fn kill_server_drains_accepted_session_closed_hooks() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("lifecycle-dispatch-shutdown-drain")?;
+    let _daemon = harness.start_hidden_daemon()?;
+    let hook_path = harness.tmpdir().join("session-closed-hook.sh");
+    let event_path = harness.tmpdir().join("session-closed.log");
+    fs::write(
+        &hook_path,
+        format!(
+            "#!/bin/sh\nset -eu\nsleep 0.02\nprintf 'closed\\n' >> '{}'\n",
+            event_path.display(),
+        ),
+    )?;
+    let mut permissions = fs::metadata(&hook_path)?.permissions();
+    permissions.set_mode(0o700);
+    fs::set_permissions(&hook_path, permissions)?;
+
+    for index in 0..CLOSED_SESSIONS {
+        assert_success(&harness.run(&[
+            "new-session",
+            "-d",
+            "-s",
+            &format!("closed-{index:02}"),
+        ])?);
+    }
+    assert_success(&harness.run(&[
+        "set-hook",
+        "-g",
+        "session-closed",
+        &format!("run-shell '{}'", hook_path.display()),
+    ])?);
+
+    assert_success(&harness.run(&["kill-server"])?);
+    wait_until(Duration::from_secs(5), || {
+        fs::read_to_string(&event_path)
+            .map(|events| events.lines().count() == CLOSED_SESSIONS)
+            .unwrap_or(false)
+    })?;
+    assert_eq!(
+        fs::read_to_string(&event_path)?.lines().count(),
+        CLOSED_SESSIONS
     );
     Ok(())
 }

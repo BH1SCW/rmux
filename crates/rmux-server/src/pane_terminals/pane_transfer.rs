@@ -44,7 +44,11 @@ impl HandlerState {
         request: SwapPaneRequest,
     ) -> Result<SwapPaneResponse, RmuxError> {
         let (source, target) = resolve_swap_targets(&self.sessions, &request)?;
-        if source.session_name() == target.session_name() {
+        if sessions_share_grouped_window_state(
+            &self.sessions,
+            source.session_name(),
+            target.session_name(),
+        ) {
             let session_name = source.session_name().clone();
             let before_pane_options = self.pane_option_slots_for_session(&session_name)?;
             let response = self.mutate_session_and_resize_terminals(&session_name, |session| {
@@ -74,8 +78,13 @@ impl HandlerState {
                 "source and target panes must be different".to_owned(),
             ));
         }
-        if request.source.session_name() == request.target.session_name() {
+        if sessions_share_grouped_window_state(
+            &self.sessions,
+            request.source.session_name(),
+            request.target.session_name(),
+        ) {
             let session_name = request.source.session_name().clone();
+            let response_session_name = request.target.session_name().clone();
             let before_pane_options = self.pane_option_slots_for_session(&session_name)?;
             let target = request.target.clone();
             let moved_pane_id = self
@@ -102,7 +111,7 @@ impl HandlerState {
                     })?;
                 Ok(JoinPaneResponse {
                     target: PaneTarget::with_window(
-                        session_name.clone(),
+                        response_session_name.clone(),
                         target.window_index(),
                         moved_index,
                     ),
@@ -143,7 +152,11 @@ impl HandlerState {
             |target| target.session_name().clone(),
         );
 
-        if request.source.session_name() == &destination_session_name {
+        if sessions_share_grouped_window_state(
+            &self.sessions,
+            request.source.session_name(),
+            &destination_session_name,
+        ) {
             let session_name = request.source.session_name().clone();
             let before_pane_options = self.pane_option_slots_for_session(&session_name)?;
             let source_pane_id = self
@@ -175,6 +188,21 @@ impl HandlerState {
 
         self.break_pane_across_sessions(request, destination_session_name)
     }
+}
+
+fn sessions_share_grouped_window_state(
+    sessions: &rmux_core::SessionStore,
+    first: &rmux_proto::SessionName,
+    second: &rmux_proto::SessionName,
+) -> bool {
+    if first == second {
+        return true;
+    }
+
+    let Some(first_group) = sessions.session_group_name(first) else {
+        return false;
+    };
+    sessions.session_group_name(second) == Some(first_group)
 }
 
 fn join_pane_internal_direction(direction: SplitDirection) -> SplitDirection {

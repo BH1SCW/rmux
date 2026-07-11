@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::io;
 use std::sync::atomic::Ordering;
 
@@ -41,6 +42,11 @@ const DIRECT_CURRENT_PANE_INPUT_MAX_BYTES: usize = 16;
 
 pub(crate) type ActiveClientEmitCache = Option<(u64, WindowTarget)>;
 
+enum AttachedLiveInputStep {
+    Complete(bool),
+    Reroute { bytes: Vec<u8>, forwarded: bool },
+}
+
 impl RequestHandler {
     #[allow(dead_code)]
     pub(crate) async fn handle_attached_keystroke_input(
@@ -77,7 +83,6 @@ impl RequestHandler {
         .await
     }
 
-    #[async_recursion::async_recursion]
     pub(crate) async fn handle_attached_live_input(
         &self,
         attach_pid: u32,
@@ -111,7 +116,6 @@ impl RequestHandler {
         .await
     }
 
-    #[async_recursion::async_recursion]
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn handle_attached_live_input_inner(
         &self,
@@ -129,7 +133,6 @@ impl RequestHandler {
         .await
     }
 
-    #[async_recursion::async_recursion]
     async fn handle_attached_live_input_inner_cached(
         &self,
         attach_pid: u32,
@@ -147,15 +150,50 @@ impl RequestHandler {
         .await
     }
 
-    #[async_recursion::async_recursion]
     async fn handle_attached_live_input_inner_with_windows_console_key(
+        &self,
+        attach_pid: u32,
+        pending_input: &mut Vec<u8>,
+        bytes: &[u8],
+        mut windows_console_key: Option<rmux_proto::AttachedWindowsConsoleKey>,
+        active_emit_cache: &mut ActiveClientEmitCache,
+    ) -> io::Result<bool> {
+        let mut bytes = Cow::Borrowed(bytes);
+        let mut forwarded = false;
+
+        loop {
+            match self
+                .handle_attached_live_input_step(
+                    attach_pid,
+                    pending_input,
+                    bytes.as_ref(),
+                    windows_console_key.take(),
+                    active_emit_cache,
+                )
+                .await?
+            {
+                AttachedLiveInputStep::Complete(step_forwarded) => {
+                    return Ok(forwarded | step_forwarded);
+                }
+                AttachedLiveInputStep::Reroute {
+                    bytes: remaining,
+                    forwarded: step_forwarded,
+                } => {
+                    forwarded |= step_forwarded;
+                    bytes = Cow::Owned(remaining);
+                }
+            }
+        }
+    }
+
+    async fn handle_attached_live_input_step(
         &self,
         attach_pid: u32,
         pending_input: &mut Vec<u8>,
         bytes: &[u8],
         windows_console_key: Option<rmux_proto::AttachedWindowsConsoleKey>,
         active_emit_cache: &mut ActiveClientEmitCache,
-    ) -> io::Result<bool> {
+    ) -> io::Result<AttachedLiveInputStep> {
         #[cfg(not(windows))]
         let _ = windows_console_key;
         #[cfg(windows)]
@@ -177,35 +215,35 @@ impl RequestHandler {
                 )
                 .await?
             {
-                return Ok(forwarded);
+                return Ok(AttachedLiveInputStep::Complete(forwarded));
             }
         }
         if self.attached_client_input_is_read_only(attach_pid).await? {
             pending_input.clear();
-            return Ok(false);
+            return Ok(AttachedLiveInputStep::Complete(false));
         }
         self.clear_attached_focus_alerts(attach_pid).await;
         if self.prompt_active(attach_pid).await {
             self.handle_attached_prompt_input(attach_pid, pending_input, bytes)
                 .await?;
-            return Ok(false);
+            return Ok(AttachedLiveInputStep::Complete(false));
         }
         if self.mode_tree_active(attach_pid).await {
             self.handle_attached_mode_tree_input(attach_pid, pending_input, bytes)
                 .await?;
-            return Ok(false);
+            return Ok(AttachedLiveInputStep::Complete(false));
         }
         if self.overlay_active(attach_pid).await
             && self
                 .handle_attached_overlay_input(attach_pid, pending_input, bytes)
                 .await?
         {
-            return Ok(false);
+            return Ok(AttachedLiveInputStep::Complete(false));
         }
         if self.display_panes_active(attach_pid).await {
             self.handle_attached_display_panes_input(attach_pid, pending_input, bytes)
                 .await?;
-            return Ok(false);
+            return Ok(AttachedLiveInputStep::Complete(false));
         }
         let target = self
             .attached_input_target(attach_pid)
@@ -220,7 +258,7 @@ impl RequestHandler {
         {
             let _ = self.exit_clock_mode(&target).await.map_err(io_other)?;
             pending_input.clear();
-            return Ok(false);
+            return Ok(AttachedLiveInputStep::Complete(false));
         }
         let target_in_copy_mode = self
             .target_is_in_copy_mode(&target)
@@ -244,7 +282,7 @@ impl RequestHandler {
                         },
                     )
                     .await?;
-                return Ok(!handled);
+                return Ok(AttachedLiveInputStep::Complete(!handled));
             }
         }
 
@@ -264,7 +302,7 @@ impl RequestHandler {
                                 },
                             )
                             .await?;
-                        return Ok(!handled);
+                        return Ok(AttachedLiveInputStep::Complete(!handled));
                     }
                 }
             }
@@ -276,7 +314,7 @@ impl RequestHandler {
                 .dispatch_immediate_prefix_detach(attach_pid, &target, bytes, backspace)
                 .await?
         {
-            return Ok(false);
+            return Ok(AttachedLiveInputStep::Complete(false));
         }
 
         pending_input.extend_from_slice(bytes);
@@ -321,7 +359,7 @@ impl RequestHandler {
                     }
                     pending_input.drain(..offset);
                     retain_partial_attached_control_input("live bracketed paste", pending_input)?;
-                    return Ok(forwarded_to_pane);
+                    return Ok(AttachedLiveInputStep::Complete(forwarded_to_pane));
                 }
                 BracketedPasteDecode::NotPaste => {}
             }
@@ -349,7 +387,7 @@ impl RequestHandler {
                         "live kitty graphics APC",
                         pending_input,
                     )?;
-                    return Ok(forwarded_to_pane);
+                    return Ok(AttachedLiveInputStep::Complete(forwarded_to_pane));
                 }
                 KittyGraphicsApcDecode::NotKittyGraphics => {}
             }
@@ -393,7 +431,7 @@ impl RequestHandler {
                     }
                     pending_input.drain(..offset);
                     retain_partial_attached_control_input("live terminal response", pending_input)?;
-                    return Ok(forwarded_to_pane);
+                    return Ok(AttachedLiveInputStep::Complete(forwarded_to_pane));
                 }
                 TerminalResponseDecode::NotResponse => {}
             }
@@ -417,7 +455,7 @@ impl RequestHandler {
                     MouseDecode::Partial => {
                         pending_input.drain(..raw_start);
                         retain_partial_attached_control_input("live mouse", pending_input)?;
-                        return Ok(forwarded_to_pane);
+                        return Ok(AttachedLiveInputStep::Complete(forwarded_to_pane));
                     }
                     MouseDecode::Invalid => {
                         raw_start = offset;
@@ -471,17 +509,18 @@ impl RequestHandler {
                         }
                         offset += size;
                         raw_start = offset;
-                        if let Some(forwarded) = self
-                            .reroute_attached_remaining_input_if_mode_changed(
+                        if let Some(remaining) = self
+                            .take_attached_remaining_input_if_mode_changed(
                                 attach_pid,
                                 pending_input,
                                 raw_start,
-                                active_emit_cache,
                             )
                             .await?
                         {
-                            forwarded_to_pane |= forwarded;
-                            return Ok(forwarded_to_pane);
+                            return Ok(AttachedLiveInputStep::Reroute {
+                                bytes: remaining,
+                                forwarded: forwarded_to_pane,
+                            });
                         }
                         if self.prompt_active(attach_pid).await {
                             break;
@@ -491,7 +530,7 @@ impl RequestHandler {
                     ExtendedKeyDecode::Partial => {
                         pending_input.drain(..raw_start);
                         retain_partial_attached_control_input("live extended key", pending_input)?;
-                        return Ok(forwarded_to_pane);
+                        return Ok(AttachedLiveInputStep::Complete(forwarded_to_pane));
                     }
                     ExtendedKeyDecode::Invalid => {}
                 }
@@ -528,7 +567,7 @@ impl RequestHandler {
                 {
                     pending_input.drain(..raw_start);
                     retain_partial_attached_control_input("live utf-8", pending_input)?;
-                    return Ok(forwarded_to_pane);
+                    return Ok(AttachedLiveInputStep::Complete(forwarded_to_pane));
                 }
                 offset += 1;
                 continue;
@@ -577,17 +616,18 @@ impl RequestHandler {
                     }
                     offset += size;
                     raw_start = offset;
-                    if let Some(forwarded) = self
-                        .reroute_attached_remaining_input_if_mode_changed(
+                    if let Some(remaining) = self
+                        .take_attached_remaining_input_if_mode_changed(
                             attach_pid,
                             pending_input,
                             raw_start,
-                            active_emit_cache,
                         )
                         .await?
                     {
-                        forwarded_to_pane |= forwarded;
-                        return Ok(forwarded_to_pane);
+                        return Ok(AttachedLiveInputStep::Reroute {
+                            bytes: remaining,
+                            forwarded: forwarded_to_pane,
+                        });
                     }
                     if self.prompt_active(attach_pid).await {
                         break;
@@ -612,7 +652,7 @@ impl RequestHandler {
                     }
                     pending_input.drain(..raw_start);
                     retain_partial_attached_control_input("live attached key", pending_input)?;
-                    return Ok(forwarded_to_pane);
+                    return Ok(AttachedLiveInputStep::Complete(forwarded_to_pane));
                 }
                 AttachedKeyDecode::Invalid => {}
             }
@@ -622,14 +662,10 @@ impl RequestHandler {
         if self.prompt_active(attach_pid).await && raw_start < pending_input.len() {
             let remaining = pending_input[raw_start..].to_vec();
             pending_input.clear();
-            Box::pin(self.handle_attached_live_input_inner_cached(
-                attach_pid,
-                pending_input,
-                &remaining,
-                active_emit_cache,
-            ))
-            .await?;
-            return Ok(forwarded_to_pane);
+            return Ok(AttachedLiveInputStep::Reroute {
+                bytes: remaining,
+                forwarded: forwarded_to_pane,
+            });
         }
 
         if raw_start < pending_input.len() {
@@ -638,7 +674,7 @@ impl RequestHandler {
             forwarded_to_pane = true;
         }
         pending_input.clear();
-        Ok(forwarded_to_pane)
+        Ok(AttachedLiveInputStep::Complete(forwarded_to_pane))
     }
 
     async fn try_forward_plain_attached_bytes_fast(
@@ -1001,13 +1037,12 @@ impl RequestHandler {
             .await
     }
 
-    async fn reroute_attached_remaining_input_if_mode_changed(
+    async fn take_attached_remaining_input_if_mode_changed(
         &self,
         attach_pid: u32,
         pending_input: &mut Vec<u8>,
         consumed: usize,
-        active_emit_cache: &mut ActiveClientEmitCache,
-    ) -> io::Result<Option<bool>> {
+    ) -> io::Result<Option<Vec<u8>>> {
         if consumed >= pending_input.len() {
             return Ok(None);
         }
@@ -1031,14 +1066,7 @@ impl RequestHandler {
 
         let remaining = pending_input[consumed..].to_vec();
         pending_input.clear();
-        let forwarded = Box::pin(self.handle_attached_live_input_inner_cached(
-            attach_pid,
-            pending_input,
-            &remaining,
-            active_emit_cache,
-        ))
-        .await?;
-        Ok(Some(forwarded))
+        Ok(Some(remaining))
     }
 
     async fn dispatch_immediate_prefix_detach(

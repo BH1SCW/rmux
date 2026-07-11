@@ -1,6 +1,10 @@
 use super::*;
 use crate::handler::QueuedLifecycleEvent;
 
+const LIVE_SHELL_OUTPUT_TIMEOUT: Duration = Duration::from_secs(8);
+const LIVE_SHELL_QUIESCENCE: Duration = Duration::from_millis(500);
+const LONG_PREFIX_CHAIN_REPETITIONS: usize = 8_192;
+
 async fn set_global_hook(handler: &RequestHandler, hook: HookName, command: &str) {
     let response = handler
         .handle(Request::SetHookMutation(SetHookMutationRequest {
@@ -62,6 +66,43 @@ async fn enable_mouse(handler: &RequestHandler) {
         }))
         .await;
     assert!(matches!(response, Response::SetOption(_)));
+}
+
+async fn wait_for_live_shell_output_quiescence(handler: &RequestHandler, target: &PaneTarget) {
+    handler
+        .wait_for_pane_startup_to_finish_for_test(target)
+        .await;
+    let transcript = {
+        let state = handler.state.lock().await;
+        state
+            .transcript_handle(target)
+            .expect("live pane transcript must exist")
+    };
+    let deadline = tokio::time::Instant::now() + LIVE_SHELL_OUTPUT_TIMEOUT;
+    let mut observed_sequence = transcript
+        .lock()
+        .expect("pane transcript mutex must not be poisoned")
+        .output_sequence();
+    let mut stable_since = (observed_sequence > 0).then(tokio::time::Instant::now);
+
+    loop {
+        sleep(Duration::from_millis(25)).await;
+        let current_sequence = transcript
+            .lock()
+            .expect("pane transcript mutex must not be poisoned")
+            .output_sequence();
+        if current_sequence != observed_sequence {
+            observed_sequence = current_sequence;
+            stable_since = Some(tokio::time::Instant::now());
+        }
+        if stable_since.is_some_and(|since| since.elapsed() >= LIVE_SHELL_QUIESCENCE) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "live pane shell output did not quiesce before transcript injection"
+        );
+    }
 }
 
 #[tokio::test]
@@ -440,6 +481,51 @@ async fn live_attach_csi_u_ctrl_semicolon_enters_prefix_table() {
 
     capture.finish(&handler, &alpha).await;
     capture.assert_contents(&handler, b"U").await;
+}
+
+#[tokio::test]
+async fn live_attach_long_prefix_chain_is_processed_iteratively() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("alpha");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+
+    let rebound = handler
+        .handle(Request::BindKey(Box::new(BindKeyRequest {
+            table_name: "prefix".to_owned(),
+            key: "X".to_owned(),
+            note: Some("live-attach-long-prefix-chain".to_owned()),
+            repeat: false,
+            command: Some(vec![
+                "set-buffer".to_owned(),
+                "-b".to_owned(),
+                "long-prefix-chain".to_owned(),
+                "ok".to_owned(),
+            ]),
+        })))
+        .await;
+    assert!(matches!(rebound, Response::BindKey(_)));
+
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+    let input = b"\x02X".repeat(LONG_PREFIX_CHAIN_REPETITIONS);
+
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        handler.handle_attached_live_input_for_test(requester_pid, &input),
+    )
+    .await
+    .expect("long prefix chain must finish without recursive growth")
+    .expect("long prefix chain dispatch succeeds");
+
+    let state = handler.state.lock().await;
+    assert_eq!(
+        state.buffers.get("long-prefix-chain"),
+        Some(b"ok".as_slice())
+    );
 }
 
 #[tokio::test]
@@ -1661,9 +1747,11 @@ async fn live_attach_default_double_click_copies_word_from_mouse_pane() {
     let handler = RequestHandler::new();
     let alpha = session_name("alpha");
     let requester_pid = std::process::id();
+    let target = PaneTarget::new(alpha.clone(), 0);
 
     create_send_keys_test_session(&handler, &alpha).await;
     enable_mouse(&handler).await;
+    wait_for_live_shell_output_quiescence(&handler, &target).await;
 
     {
         let mut state = handler.state.lock().await;

@@ -9,7 +9,7 @@ use rmux_core::{
 use rmux_proto::{HookName, PaneTarget, Request, Response, ScopeSelector, Target, WindowTarget};
 #[cfg(test)]
 use tokio::sync::broadcast;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot};
 use tracing::warn;
 
 use crate::hook_runtime::{
@@ -46,7 +46,7 @@ impl RequestHandler {
     pub(crate) async fn consume_lifecycle_hooks(
         &self,
         mut events: mpsc::Receiver<QueuedLifecycleEvent>,
-        mut shutdown: watch::Receiver<()>,
+        mut shutdown: oneshot::Receiver<()>,
     ) {
         loop {
             tokio::select! {
@@ -56,8 +56,13 @@ impl RequestHandler {
                         None => break,
                     }
                 }
-                result = shutdown.changed() => {
+                result = &mut shutdown => {
                     let _ = result;
+                    self.lifecycle_dispatch.deactivate();
+                    events.close();
+                    while let Some(event) = events.recv().await {
+                        self.dispatch_lifecycle_hook(event).await;
+                    }
                     self.shutdown_wait_for();
                     break;
                 }

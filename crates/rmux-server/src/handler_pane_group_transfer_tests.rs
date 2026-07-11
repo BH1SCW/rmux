@@ -98,6 +98,127 @@ fn session_contains_pane(session: &rmux_core::Session, pane_id: rmux_core::PaneI
         .any(|window| window.panes().iter().any(|pane| pane.id() == pane_id))
 }
 
+fn pane_ids(
+    state: &super::HandlerState,
+    session_name: &SessionName,
+    window_index: u32,
+) -> Vec<rmux_core::PaneId> {
+    state
+        .sessions
+        .session(session_name)
+        .and_then(|session| session.window_at(window_index))
+        .expect("window exists")
+        .panes()
+        .iter()
+        .map(rmux_core::Pane::id)
+        .collect()
+}
+
+#[tokio::test]
+async fn swap_pane_between_aliases_of_the_same_group_mutates_shared_state_once() {
+    let handler = RequestHandler::new();
+    let (owner, peer) =
+        create_group_with_two_panes(&handler, "same-group-swap-owner", "same-group-swap-peer")
+            .await;
+    let before = {
+        let state = handler.state.lock().await;
+        pane_ids(&state, &owner, 0)
+    };
+
+    let response = handler
+        .handle(Request::SwapPane(SwapPaneRequest {
+            source: PaneTarget::with_window(owner.clone(), 0, 0),
+            target: PaneTarget::with_window(peer.clone(), 0, 1),
+            direction: None,
+            detached: true,
+            preserve_zoom: false,
+        }))
+        .await;
+    assert!(matches!(response, Response::SwapPane(_)), "{response:?}");
+
+    let state = handler.state.lock().await;
+    let expected = vec![before[1], before[0]];
+    assert_eq!(pane_ids(&state, &owner, 0), expected);
+    assert_eq!(pane_ids(&state, &peer, 0), expected);
+    for pane_index in 0..2 {
+        state
+            .pane_profile_in_window(&peer, 0, pane_index)
+            .expect("shared runtime terminal remains reachable through peer alias");
+    }
+}
+
+#[tokio::test]
+async fn join_pane_between_aliases_of_the_same_group_uses_single_session_semantics() {
+    let handler = RequestHandler::new();
+    let (owner, peer) =
+        create_group_with_two_panes(&handler, "same-group-join-owner", "same-group-join-peer")
+            .await;
+
+    let response = handler
+        .handle(Request::JoinPane(JoinPaneRequest {
+            source: PaneTarget::with_window(owner.clone(), 0, 1),
+            target: PaneTarget::with_window(peer.clone(), 0, 0),
+            direction: SplitDirection::Vertical,
+            detached: true,
+            before: false,
+            full_size: false,
+            size: None,
+        }))
+        .await;
+    let Response::JoinPane(response) = response else {
+        panic!("expected same-group join-pane success, got {response:?}");
+    };
+    assert_eq!(response.target.session_name(), &peer);
+
+    let state = handler.state.lock().await;
+    assert_eq!(pane_ids(&state, &owner, 0), pane_ids(&state, &peer, 0));
+    assert_eq!(pane_ids(&state, &peer, 0).len(), 2);
+    state
+        .pane_profile_in_window(
+            &peer,
+            response.target.window_index(),
+            response.target.pane_index(),
+        )
+        .expect("joined pane remains backed by the shared runtime terminal");
+}
+
+#[tokio::test]
+async fn break_pane_between_aliases_of_the_same_group_uses_single_session_semantics() {
+    let handler = RequestHandler::new();
+    let (owner, peer) =
+        create_group_with_two_panes(&handler, "same-group-break-owner", "same-group-break-peer")
+            .await;
+    let moved_pane_id = {
+        let state = handler.state.lock().await;
+        pane_id(&state, &owner, 0, 1)
+    };
+
+    let response = handler
+        .handle(Request::BreakPane(Box::new(BreakPaneRequest {
+            source: PaneTarget::with_window(owner.clone(), 0, 1),
+            target: Some(WindowTarget::with_window(peer.clone(), 1)),
+            name: None,
+            detached: true,
+            after: false,
+            before: false,
+            print_target: false,
+            format: None,
+        })))
+        .await;
+    let Response::BreakPane(response) = response else {
+        panic!("expected same-group break-pane success, got {response:?}");
+    };
+    assert_eq!(response.target.session_name(), &peer);
+
+    let state = handler.state.lock().await;
+    assert_eq!(pane_ids(&state, &owner, 0), pane_ids(&state, &peer, 0));
+    assert_eq!(pane_ids(&state, &owner, 1), vec![moved_pane_id]);
+    assert_eq!(pane_ids(&state, &peer, 1), vec![moved_pane_id]);
+    state
+        .pane_profile_in_window(&peer, 1, 0)
+        .expect("broken pane remains backed by the shared runtime terminal");
+}
+
 #[tokio::test]
 async fn join_pane_from_group_peer_moves_the_runtime_owned_pane() {
     let handler = RequestHandler::new();
