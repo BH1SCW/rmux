@@ -126,10 +126,14 @@ impl Screen {
 
                 let fg_set = !matches!(style.cell.fg, COLOUR_DEFAULT | COLOUR_TERMINAL);
                 let bg_set = !matches!(style.cell.bg, COLOUR_DEFAULT | COLOUR_TERMINAL);
+                let style_attr = style.cell.attr & !GridAttr::NOATTR;
                 let attr = if style.cell.attr & GridAttr::NOATTR != 0 || (fg_set && bg_set) {
-                    cell.attr() & GridAttr::CHARSET
+                    // Oracle probe 2026-07-11: a complete fg+bg style drops
+                    // the cell's attributes but still applies its own
+                    // (bg=red,fg=white,bold paints bold over plain text).
+                    style_attr | (cell.attr() & GridAttr::CHARSET)
                 } else {
-                    style.cell.attr | cell.attr()
+                    style_attr | cell.attr()
                 };
                 cell.set_attr(attr);
                 if fg_set {

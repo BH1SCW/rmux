@@ -398,8 +398,11 @@ A pane program that queries the terminal's default colours (`OSC 10;?`,
 `OSC 11;?`, `OSC 12;?`) inside a detached tmux 3.7b session receives no
 answer at all (probed 2026-07-11: the query times out silently), so
 theme-detecting TUIs fall back to a guessed palette. RMUX answers these
-queries from the emulator on every pane, attached or detached: it reports the
-colour the application last set via the same OSC, and otherwise impersonates
+queries from the emulator on every pane, attached or detached, while tmux
+forwards them to the attached client's real terminal when one is present
+(probed 2026-07-11: the outer receives the query verbatim and its answer, if
+any, is relayed): RMUX instead reports the colour the application last set
+via the same OSC, and otherwise impersonates
 a conventional dark terminal (X11 rgb:cccc/cccc/cccc foreground and cursor
 on rgb:0000/0000/0000 background), overridable per daemon with
 `RMUX_DEFAULT_FOREGROUND`, `RMUX_DEFAULT_BACKGROUND`, and

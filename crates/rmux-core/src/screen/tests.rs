@@ -117,6 +117,24 @@ fn selection_style_overlay_composes_like_tmux_screen_select_cell() {
         "cell attributes are dropped when the selection style sets none"
     );
 
+    // A complete style with its own attributes still applies them while
+    // dropping the cell's (oracle probe 2026-07-11: bg=red,fg=white,bold
+    // over plain text paints 37;41;1).
+    let mut screen = new_screen(10, 1, 10);
+    parse(&mut screen, b"\x1b[32mP\x1b[0m");
+    screen.mark_selected_row_range(0, 0, 0);
+    screen.overlay_style_on_selected("fg=white,bg=red,bold");
+    let cell = screen
+        .grid()
+        .visible_line(0)
+        .and_then(|line| line.cell(0))
+        .expect("cell 0");
+    assert_ne!(
+        cell.attr() & GridAttr::BRIGHT,
+        0,
+        "a complete style's own attributes apply to selected cells"
+    );
+
     // Style leaving fg at default: the cell keeps its own fg, and a style
     // attribute is unioned with the cell's remaining attributes.
     let mut screen = new_screen(10, 1, 10);
