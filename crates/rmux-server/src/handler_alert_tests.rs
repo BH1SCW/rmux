@@ -11,13 +11,13 @@ use rmux_core::{PaneId, WINLINK_ACTIVITY, WINLINK_BELL, WINLINK_SILENCE};
 #[cfg(unix)]
 use rmux_proto::SendKeysRequest;
 use rmux_proto::{
-    DisplayMessageRequest, HookLifecycle, HookName, KillWindowRequest, NewSessionExtRequest,
-    NewSessionRequest, NewWindowRequest, NextWindowRequest, OptionName, OptionScopeSelector,
-    PaneStateCursorRequest, PaneStateEventDto, PaneTarget, PaneTargetRef, PreviousWindowRequest,
-    Request, Response, ScopeSelector, SelectPaneRequest, SessionName, SetHookMutationRequest,
-    SetOptionByNameRequest, SetOptionMode, SetOptionRequest, ShowMessagesRequest, SplitDirection,
-    SplitWindowExtRequest, SplitWindowTarget, SubscribePaneStateRequest, Target, TerminalSize,
-    WindowTarget,
+    DisplayMessageRequest, HookLifecycle, HookName, KillWindowRequest, LinkWindowRequest,
+    NewSessionExtRequest, NewSessionRequest, NewWindowRequest, NextWindowRequest, OptionName,
+    OptionScopeSelector, PaneStateCursorRequest, PaneStateEventDto, PaneTarget, PaneTargetRef,
+    PreviousWindowRequest, Request, Response, ScopeSelector, SelectPaneRequest, SessionName,
+    SetHookMutationRequest, SetOptionByNameRequest, SetOptionMode, SetOptionRequest,
+    ShowMessagesRequest, SplitDirection, SplitWindowExtRequest, SplitWindowTarget,
+    SubscribePaneStateRequest, Target, TerminalSize, WindowTarget,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -1735,6 +1735,122 @@ async fn grouped_window_silence_option_synchronizes_runtime_timers_for_every_ali
         assert!(
             tokio::time::Instant::now() < deadline,
             "monitor-silence timer must fire for every grouped window alias"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn window_alias_activity_resets_silence_timers_for_entire_family() {
+    let handler = RequestHandler::new();
+    let owner = create_quiet_session(&handler, "silence-reset-owner").await;
+    let peer = session_name("silence-reset-peer");
+    let response = handler
+        .handle(Request::NewSessionExt(Box::new(NewSessionExtRequest {
+            session_name: Some(peer.clone()),
+            working_directory: None,
+            detached: true,
+            size: Some(TerminalSize { cols: 80, rows: 24 }),
+            environment: None,
+            group_target: Some(owner.clone()),
+            attach_if_exists: false,
+            detach_other_clients: false,
+            kill_other_clients: false,
+            flags: None,
+            window_name: None,
+            print_session_info: false,
+            print_format: None,
+            command: None,
+            process_command: None,
+            client_environment: None,
+            skip_environment_update: false,
+        })))
+        .await;
+    assert!(matches!(response, Response::NewSession(_)));
+    let linked = create_quiet_session(&handler, "silence-reset-linked").await;
+    let response = handler
+        .handle(Request::LinkWindow(LinkWindowRequest {
+            source: WindowTarget::with_window(owner.clone(), 0),
+            target: WindowTarget::with_window(linked.clone(), 1),
+            after: false,
+            before: false,
+            kill_destination: false,
+            detached: true,
+        }))
+        .await;
+    assert!(matches!(response, Response::LinkWindow(_)), "{response:?}");
+    let family_targets = [
+        WindowTarget::with_window(owner.clone(), 0),
+        WindowTarget::with_window(peer.clone(), 0),
+        WindowTarget::with_window(linked.clone(), 1),
+    ];
+
+    set_option(
+        &handler,
+        ScopeSelector::Window(WindowTarget::with_window(peer.clone(), 0)),
+        OptionName::MonitorSilence,
+        "2",
+    )
+    .await;
+
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let pane_id = {
+        let state = handler.state.lock().await;
+        state
+            .sessions
+            .session(&owner)
+            .and_then(|session| session.window_at(0))
+            .and_then(|window| window.pane(0).map(|pane| pane.id()))
+            .expect("grouped window pane exists")
+    };
+    handler
+        .handle_pane_alert_event(crate::pane_io::PaneAlertEvent {
+            session_name: owner.clone(),
+            pane_id,
+            bell_count: 0,
+            title_changed: false,
+            title_change: None,
+            clipboard_set: false,
+            queue_activity_alert: true,
+            generation: None,
+        })
+        .await;
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    {
+        let state = handler.state.lock().await;
+        for target in &family_targets {
+            let flags = state
+                .sessions
+                .session(target.session_name())
+                .expect("window alias session exists")
+                .winlink_alert_flags(target.window_index());
+            assert!(
+                !flags.contains(WINLINK_SILENCE),
+                "activity must postpone silence for window alias {target}"
+            );
+        }
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let family_silent = {
+            let state = handler.state.lock().await;
+            family_targets.iter().all(|target| {
+                state
+                    .sessions
+                    .session(target.session_name())
+                    .expect("window alias session exists")
+                    .winlink_alert_flags(target.window_index())
+                    .contains(WINLINK_SILENCE)
+            })
+        };
+        if family_silent {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "grouped aliases did not expire from the refreshed silence deadline"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

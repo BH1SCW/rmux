@@ -202,13 +202,36 @@ impl RequestHandler {
             target.window_index(),
             flags,
         );
+        let target_exists = state
+            .sessions
+            .session(target.session_name())
+            .and_then(|session| session.window_at(target.window_index()))
+            .is_some();
+        if !target_exists {
+            return;
+        }
         // Only reset the silence timer on activity/bell, not when silence itself fires.
         let reset_silence = !flags.contains(WINDOW_SILENCE);
-        let monitor_silence = if reset_silence {
-            monitor_silence_seconds(&state.options, target.session_name(), target.window_index())
-        } else {
-            0
-        };
+        let mut silence_timer_resets = Vec::new();
+        if reset_silence {
+            let family_targets =
+                state.window_linked_window_targets(target.session_name(), target.window_index());
+            for family_target in family_targets {
+                let seconds = monitor_silence_seconds(
+                    &state.options,
+                    family_target.session_name(),
+                    family_target.window_index(),
+                );
+                let Some(session) = state.sessions.session_mut(family_target.session_name()) else {
+                    continue;
+                };
+                let Some(window) = session.window_at_mut(family_target.window_index()) else {
+                    continue;
+                };
+                window.clear_alert_flags(WINDOW_SILENCE);
+                silence_timer_resets.push((family_target, seconds));
+            }
+        }
         {
             let Some(session) = state.sessions.session_mut(target.session_name()) else {
                 return;
@@ -217,10 +240,6 @@ impl RequestHandler {
                 return;
             };
 
-            // Clear pending silence on any non-silence queue (activity resets the idle clock).
-            if reset_silence {
-                window.clear_alert_flags(WINDOW_SILENCE);
-            }
             window.queue_alerts(flags);
             if !window.alerts_queued() && alerts_enabled {
                 window.set_alerts_queued(true);
@@ -234,7 +253,9 @@ impl RequestHandler {
         drop(state);
 
         if reset_silence {
-            self.configure_silence_timer(target, monitor_silence);
+            for (family_target, seconds) in silence_timer_resets {
+                self.configure_silence_timer(family_target, seconds);
+            }
         }
     }
 
