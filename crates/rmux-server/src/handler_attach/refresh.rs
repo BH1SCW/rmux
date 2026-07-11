@@ -11,24 +11,9 @@ impl RequestHandler {
         let _refresh_span = crate::perf_instrument::span("attach_refresh")
             .with_str("scope", "session")
             .with_str("session", session_name.as_str());
-        // Only wait for the session's panes to finish starting when a client is
-        // actually attached to render them. A command that refreshes a detached
-        // session (e.g. a select-pane with no attached client) has nothing to
-        // draw, so it must not block on a still-starting pane in that session.
         #[cfg(windows)]
-        {
-            let has_attached_client = {
-                let active_attach = self.active_attach.lock().await;
-                active_attach
-                    .by_pid
-                    .values()
-                    .any(|active| &active.session_name == session_name && !active.suspended)
-            };
-            if has_attached_client {
-                self.wait_for_windows_deferred_session_panes_ready(session_name)
-                    .await;
-            }
-        }
+        self.wait_for_windows_deferred_session_panes_ready(session_name)
+            .await;
         let removed_stale_clients = self
             .prune_stale_attached_clients_for_session(session_name)
             .await;
