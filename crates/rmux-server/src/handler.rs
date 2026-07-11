@@ -36,6 +36,8 @@ mod daemon_support;
 mod dispatch_support;
 #[path = "handler_exited_outputs.rs"]
 mod exited_output_support;
+#[path = "handler/lifecycle_dispatch_queue.rs"]
+mod lifecycle_dispatch_queue;
 #[path = "handler_lifecycle.rs"]
 mod lifecycle_support;
 #[path = "handler_lock.rs"]
@@ -123,6 +125,7 @@ pub(in crate::handler) use client_runtime_support::{
 use control_support::ActiveControlState;
 pub(crate) use control_support::ControlRegistration;
 use exited_output_support::RetainedExitedPaneOutputs;
+use lifecycle_dispatch_queue::BoundedDispatchQueue;
 #[cfg(test)]
 pub(in crate::handler) use lifecycle_support::after_hook_format_values;
 pub(in crate::handler) use lifecycle_support::prepare_lifecycle_event;
@@ -145,6 +148,7 @@ use wait_support::SdkWaitState;
 /// terminal discovery is wired in later steps.
 pub const DEFAULT_SESSION_SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
 const HOOK_EVENT_BUFFER: usize = 256;
+const LIFECYCLE_DISPATCH_BUFFER: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::handler) enum PendingShutdownReason {
@@ -180,6 +184,7 @@ pub(crate) struct RequestHandler {
     prompt_history: Arc<Mutex<prompt_support::PromptHistoryStore>>,
     wait_for: Arc<StdMutex<WaitForStore>>,
     hook_events: broadcast::Sender<QueuedLifecycleEvent>,
+    lifecycle_dispatch: Arc<BoundedDispatchQueue<QueuedLifecycleEvent>>,
     startup_config_errors: Arc<Mutex<Vec<RmuxError>>>,
     server_socket_path: Arc<StdMutex<PathBuf>>,
     server_access: Arc<StdMutex<ServerAccessStore>>,
@@ -245,6 +250,7 @@ impl Clone for RequestHandler {
             prompt_history: self.prompt_history.clone(),
             wait_for: self.wait_for.clone(),
             hook_events: self.hook_events.clone(),
+            lifecycle_dispatch: self.lifecycle_dispatch.clone(),
             startup_config_errors: self.startup_config_errors.clone(),
             server_socket_path: self.server_socket_path.clone(),
             server_access: self.server_access.clone(),
@@ -300,6 +306,7 @@ pub(crate) struct WeakRequestHandler {
     prompt_history: Weak<Mutex<prompt_support::PromptHistoryStore>>,
     wait_for: Weak<StdMutex<WaitForStore>>,
     hook_events: broadcast::Sender<QueuedLifecycleEvent>,
+    lifecycle_dispatch: Weak<BoundedDispatchQueue<QueuedLifecycleEvent>>,
     startup_config_errors: Weak<Mutex<Vec<RmuxError>>>,
     server_socket_path: Weak<StdMutex<PathBuf>>,
     server_access: Weak<StdMutex<ServerAccessStore>>,
@@ -345,6 +352,7 @@ impl WeakRequestHandler {
             prompt_history: self.prompt_history.upgrade()?,
             wait_for: self.wait_for.upgrade()?,
             hook_events: self.hook_events.clone(),
+            lifecycle_dispatch: self.lifecycle_dispatch.upgrade()?,
             startup_config_errors: self.startup_config_errors.upgrade()?,
             server_socket_path: self.server_socket_path.upgrade()?,
             server_access: self.server_access.upgrade()?,
@@ -511,6 +519,7 @@ impl RequestHandler {
         subscription_limits: SubscriptionLimits,
     ) -> Self {
         let (hook_events, _receiver) = broadcast::channel(HOOK_EVENT_BUFFER);
+        let lifecycle_dispatch = Arc::new(BoundedDispatchQueue::new(LIFECYCLE_DISPATCH_BUFFER));
         let mut state = HandlerState::default();
         let task_runtime = tokio::runtime::Handle::try_current().ok();
         #[cfg(unix)]
@@ -535,6 +544,7 @@ impl RequestHandler {
             prompt_history: Arc::new(Mutex::new(prompt_support::PromptHistoryStore::default())),
             wait_for: Arc::new(StdMutex::new(WaitForStore::default())),
             hook_events,
+            lifecycle_dispatch,
             startup_config_errors: Arc::new(Mutex::new(Vec::new())),
             server_socket_path: Arc::new(StdMutex::new(PathBuf::from("/tmp/rmux-test.sock"))),
             server_access: Arc::new(StdMutex::new(ServerAccessStore::new(owner_uid))),
@@ -598,6 +608,7 @@ impl RequestHandler {
             prompt_history: Arc::downgrade(&self.prompt_history),
             wait_for: Arc::downgrade(&self.wait_for),
             hook_events: self.hook_events.clone(),
+            lifecycle_dispatch: Arc::downgrade(&self.lifecycle_dispatch),
             startup_config_errors: Arc::downgrade(&self.startup_config_errors),
             server_socket_path: Arc::downgrade(&self.server_socket_path),
             server_access: Arc::downgrade(&self.server_access),
@@ -928,6 +939,10 @@ mod prompt_tests;
 #[cfg(test)]
 #[path = "handler_pane_command_tests.rs"]
 mod pane_command_tests;
+
+#[cfg(test)]
+#[path = "handler_pane_group_transfer_tests.rs"]
+mod pane_group_transfer_tests;
 
 #[cfg(test)]
 #[path = "handler_pane_pipe_tests.rs"]

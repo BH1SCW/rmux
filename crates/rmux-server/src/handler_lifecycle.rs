@@ -7,7 +7,9 @@ use rmux_core::{
     HookDispatch, LifecycleEvent,
 };
 use rmux_proto::{HookName, PaneTarget, Request, Response, ScopeSelector, Target, WindowTarget};
-use tokio::sync::{broadcast, watch};
+#[cfg(test)]
+use tokio::sync::broadcast;
+use tokio::sync::{mpsc, watch};
 use tracing::warn;
 
 use crate::hook_runtime::{
@@ -30,24 +32,28 @@ pub(crate) struct QueuedLifecycleEvent {
 }
 
 impl RequestHandler {
+    #[cfg(test)]
     pub(crate) fn subscribe_lifecycle_events(&self) -> broadcast::Receiver<QueuedLifecycleEvent> {
         self.hook_events.subscribe()
     }
 
+    pub(crate) fn take_lifecycle_dispatch_receiver(
+        &self,
+    ) -> Option<mpsc::Receiver<QueuedLifecycleEvent>> {
+        self.lifecycle_dispatch.activate()
+    }
+
     pub(crate) async fn consume_lifecycle_hooks(
         &self,
-        mut events: broadcast::Receiver<QueuedLifecycleEvent>,
+        mut events: mpsc::Receiver<QueuedLifecycleEvent>,
         mut shutdown: watch::Receiver<()>,
     ) {
         loop {
             tokio::select! {
                 result = events.recv() => {
                     match result {
-                        Ok(event) => self.dispatch_lifecycle_hook(event).await,
-                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                            warn!(skipped, "lifecycle hook consumer lagged; dropping events");
-                        }
-                        Err(broadcast::error::RecvError::Closed) => break,
+                        Some(event) => self.dispatch_lifecycle_hook(event).await,
+                        None => break,
                     }
                 }
                 result = shutdown.changed() => {
@@ -71,7 +77,7 @@ impl RequestHandler {
             let mut state = self.state.lock().await;
             prepare_lifecycle_event(&mut state, &event)
         };
-        self.emit_prepared(queued);
+        self.emit_prepared(queued).await;
     }
 
     pub(in crate::handler) async fn emit_without_attached_refresh(&self, event: LifecycleEvent) {
@@ -82,14 +88,17 @@ impl RequestHandler {
             let mut state = self.state.lock().await;
             prepare_lifecycle_event(&mut state, &event)
         };
-        self.emit_prepared(queued);
+        self.emit_prepared(queued).await;
     }
 
-    pub(in crate::handler) fn emit_prepared(&self, event: QueuedLifecycleEvent) {
+    pub(in crate::handler) async fn emit_prepared(&self, event: QueuedLifecycleEvent) {
         if hooks_disabled() {
             return;
         }
-        let _ = self.hook_events.send(event);
+        let _ = self.hook_events.send(event.clone());
+        if self.lifecycle_dispatch.send_if_active(event).await.is_err() {
+            warn!("lifecycle dispatch queue closed before server shutdown");
+        }
     }
 
     pub(in crate::handler) fn shutdown_wait_for(&self) {

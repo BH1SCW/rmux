@@ -308,13 +308,13 @@ impl RequestHandler {
             self.forget_pane_snapshot_coalescers(&removed_pane_ids);
         }
         if let Some(event) = queued_pane_exited {
-            self.emit_prepared(event);
+            self.emit_prepared(event).await;
         }
         if let Some(event) = queued_session_closed {
-            self.emit_prepared(event);
+            self.emit_prepared(event).await;
         }
         for event in extra_session_closed {
-            self.emit_prepared(event);
+            self.emit_prepared(event).await;
         }
         if matches!(response, Response::KillPane(_)) {
             self.cleanup_pane_output_subscriptions(&removed_subscription_keys)
@@ -402,6 +402,7 @@ impl RequestHandler {
                 Ok(pane_id) => pane_id,
                 Err(error) => return Response::Error(ErrorResponse { error }),
             };
+            let generation_target = request.target.clone();
             match state.respawn_pane(
                 request,
                 &socket_path,
@@ -413,7 +414,8 @@ impl RequestHandler {
                 Ok(response) => {
                     self.record_pane_respawn_boundary(pane_id);
                     if let Some(outcome) = keep_alive_outcome.as_ref() {
-                        let generation = state.pane_output_generation(&session_name, pane_id);
+                        let generation =
+                            state.pane_output_generation_for_target(&generation_target, pane_id);
                         self.record_pane_option_mutation(pane_id, Some(generation), outcome);
                     }
                     (Response::RespawnPane(response), Some(pane_id))
@@ -480,7 +482,7 @@ impl RequestHandler {
                         title_changed_target = Some(target.clone());
                         if let Some(pane_id) = pane_id_for_select_target(&state, &target) {
                             let generation =
-                                state.pane_output_generation(target.session_name(), pane_id);
+                                state.pane_output_generation_for_target(&target, pane_id);
                             title_state_event = Some((pane_id, generation, old, new));
                         }
                     }

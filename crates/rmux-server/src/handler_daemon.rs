@@ -82,7 +82,7 @@ impl RequestHandler {
             .expect("retained exited output mutex must not be poisoned")
             .clear();
         for event in queued_lifecycle_events {
-            self.emit_prepared(event);
+            self.emit_prepared(event).await;
         }
         self.queue_shutdown_request(PendingShutdownReason::KillServer);
         Response::KillServer(KillServerResponse)

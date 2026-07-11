@@ -2,8 +2,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use rmux_core::{
-    AlertFlags, LifecycleEvent, PaneId, WINDOW_ACTIVITY, WINDOW_BELL, WINDOW_SILENCE,
-    WINLINK_ACTIVITY, WINLINK_BELL, WINLINK_SILENCE,
+    AlertFlags, LifecycleEvent, WINDOW_ACTIVITY, WINDOW_BELL, WINDOW_SILENCE, WINLINK_ACTIVITY,
+    WINLINK_BELL, WINLINK_SILENCE,
 };
 use rmux_proto::{OptionName, SessionName, WindowTarget};
 use tokio::task::JoinHandle;
@@ -154,21 +154,11 @@ impl RequestHandler {
                 .clone()
                 .filter(|_| handler.pane_state_has_title_subscriptions())
             {
-                let title_handler = handler.clone();
-                let session_name = event.session_name.clone();
-                let pane_id = event.pane_id;
-                let generation = event.generation;
-                runtime.spawn(async move {
-                    title_handler
-                        .record_pane_title_change_for_runtime_event(
-                            session_name,
-                            pane_id,
-                            generation,
-                            old,
-                            new,
-                        )
-                        .await;
-                });
+                handler.record_pane_state_change(
+                    event.pane_id,
+                    event.generation,
+                    PaneStateChange::TitleChanged { old, new },
+                );
             }
             let should_spawn = {
                 let mut pending_alerts = pending_alerts
@@ -272,36 +262,6 @@ impl RequestHandler {
         for session_name in self.handle_pane_alert_event_deferred_refresh(event).await {
             self.refresh_attached_session(&session_name).await;
         }
-    }
-
-    async fn record_pane_title_change_for_runtime_event(
-        &self,
-        session_name: SessionName,
-        pane_id: PaneId,
-        generation: Option<u64>,
-        old: String,
-        new: String,
-    ) {
-        let resolved_generation = {
-            let state = self.state.lock().await;
-            let Some(runtime_session_name) =
-                state.resolve_pane_event_runtime_session(&session_name, pane_id, generation)
-            else {
-                return;
-            };
-            if state
-                .pane_target_for_runtime_pane(&runtime_session_name, pane_id)
-                .is_none()
-            {
-                return;
-            }
-            Some(state.pane_output_generation(&runtime_session_name, pane_id))
-        };
-        self.record_pane_state_change(
-            pane_id,
-            resolved_generation,
-            PaneStateChange::TitleChanged { old, new },
-        );
     }
 
     async fn handle_pane_alert_event_deferred_refresh(

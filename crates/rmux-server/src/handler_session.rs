@@ -875,7 +875,7 @@ impl RequestHandler {
             self.forget_pane_snapshot_coalescers(&removed_pane_ids);
         }
         for event in queued_lifecycle_events {
-            self.emit_prepared(event);
+            self.emit_prepared(event).await;
         }
         let removed_session_names = removed_sessions
             .iter()

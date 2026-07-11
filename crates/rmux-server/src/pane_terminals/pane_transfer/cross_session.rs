@@ -31,8 +31,20 @@ impl HandlerState {
             .ok_or_else(|| session_not_found(&target_session_name))?;
         let source_pane_id = pane_id_for_target(&previous_source_session, &source)?;
         let target_pane_id = pane_id_for_target(&previous_target_session, &target)?;
-        self.ensure_panes_exist(&source_session_name, &[source_pane_id])?;
-        self.ensure_panes_exist(&target_session_name, &[target_pane_id])?;
+        let source_runtime =
+            self.runtime_session_name_for_window(&source_session_name, source.window_index());
+        let target_runtime =
+            self.runtime_session_name_for_window(&target_session_name, target.window_index());
+        self.ensure_window_panes_exist(
+            &source_session_name,
+            source.window_index(),
+            &[source_pane_id],
+        )?;
+        self.ensure_window_panes_exist(
+            &target_session_name,
+            target.window_index(),
+            &[target_pane_id],
+        )?;
 
         let mutation_result = self.sessions.with_extracted_session_pair(
             &source_session_name,
@@ -57,9 +69,9 @@ impl HandlerState {
         }
 
         if let Err(error) = self.terminals.swap_panes_between_sessions(
-            &source_session_name,
+            &source_runtime,
             &[source_pane_id],
-            &target_session_name,
+            &target_runtime,
             &[target_pane_id],
         ) {
             self.restore_cross_session_snapshots(
@@ -71,15 +83,15 @@ impl HandlerState {
             return Err(error);
         }
         if let Err(error) = self.swap_pane_outputs_between_sessions(
-            &source_session_name,
+            &source_runtime,
             &[source_pane_id],
-            &target_session_name,
+            &target_runtime,
             &[target_pane_id],
         ) {
             self.terminals.swap_panes_between_sessions(
-                &source_session_name,
+                &source_runtime,
                 &[target_pane_id],
-                &target_session_name,
+                &target_runtime,
                 &[source_pane_id],
             )?;
             self.restore_cross_session_snapshots(
@@ -93,15 +105,15 @@ impl HandlerState {
 
         if let Err(error) = resize_two_sessions(self, &source_session_name, &target_session_name) {
             self.terminals.swap_panes_between_sessions(
-                &source_session_name,
+                &source_runtime,
                 &[target_pane_id],
-                &target_session_name,
+                &target_runtime,
                 &[source_pane_id],
             )?;
             self.swap_pane_outputs_between_sessions(
-                &source_session_name,
+                &source_runtime,
                 &[target_pane_id],
-                &target_session_name,
+                &target_runtime,
                 &[source_pane_id],
             )?;
             restore_two_sessions_after_resize_error(
@@ -172,7 +184,15 @@ impl HandlerState {
             .runtime_owner_transfer_target(&source_session_name);
         let source_group_members_before = self.sessions.session_group_members(&source_session_name);
         let source_pane_id = pane_id_for_target(&previous_source_session, &request.source)?;
-        self.ensure_panes_exist(&source_session_name, &[source_pane_id])?;
+        let source_runtime = self
+            .runtime_session_name_for_window(&source_session_name, request.source.window_index());
+        let target_runtime = self
+            .runtime_session_name_for_window(&target_session_name, request.target.window_index());
+        self.ensure_window_panes_exist(
+            &source_session_name,
+            request.source.window_index(),
+            &[source_pane_id],
+        )?;
 
         let direction = join_pane_internal_direction(request.direction);
         let mutation_result = self.sessions.with_extracted_session_pair(
@@ -209,8 +229,8 @@ impl HandlerState {
         }
 
         if let Err(error) = self.terminals.move_panes_between_sessions(
-            &source_session_name,
-            &target_session_name,
+            &source_runtime,
+            &target_runtime,
             &[source_pane_id],
         ) {
             self.restore_cross_session_snapshots(
@@ -222,13 +242,13 @@ impl HandlerState {
             return Err(error);
         }
         if let Err(error) = self.move_pane_outputs_between_sessions(
-            &source_session_name,
-            &target_session_name,
+            &source_runtime,
+            &target_runtime,
             &[source_pane_id],
         ) {
             self.terminals.move_panes_between_sessions(
-                &target_session_name,
-                &source_session_name,
+                &target_runtime,
+                &source_runtime,
                 &[source_pane_id],
             )?;
             self.restore_cross_session_snapshots(
@@ -247,13 +267,13 @@ impl HandlerState {
         };
         if let Err(error) = resize_result {
             self.terminals.move_panes_between_sessions(
-                &target_session_name,
-                &source_session_name,
+                &target_runtime,
+                &source_runtime,
                 &[source_pane_id],
             )?;
             self.move_pane_outputs_between_sessions(
-                &target_session_name,
-                &source_session_name,
+                &target_runtime,
+                &source_runtime,
                 &[source_pane_id],
             )?;
             if source_session_will_be_removed {
@@ -359,7 +379,13 @@ impl HandlerState {
             .runtime_owner_transfer_target(&source_session_name);
         let source_group_members_before = self.sessions.session_group_members(&source_session_name);
         let source_pane_id = pane_id_for_target(&previous_source_session, &request.source)?;
-        self.ensure_panes_exist(&source_session_name, &[source_pane_id])?;
+        let source_runtime = self
+            .runtime_session_name_for_window(&source_session_name, request.source.window_index());
+        self.ensure_window_panes_exist(
+            &source_session_name,
+            request.source.window_index(),
+            &[source_pane_id],
+        )?;
 
         let destination_index = self.sessions.with_extracted_session_pair(
             &source_session_name,
@@ -395,10 +421,12 @@ impl HandlerState {
                 return Err(error);
             }
         };
+        let destination_runtime =
+            self.runtime_session_name_for_window(&destination_session_name, destination_index);
 
         if let Err(error) = self.terminals.move_panes_between_sessions(
-            &source_session_name,
-            &destination_session_name,
+            &source_runtime,
+            &destination_runtime,
             &[source_pane_id],
         ) {
             self.restore_cross_session_snapshots(
@@ -410,13 +438,13 @@ impl HandlerState {
             return Err(error);
         }
         if let Err(error) = self.move_pane_outputs_between_sessions(
-            &source_session_name,
-            &destination_session_name,
+            &source_runtime,
+            &destination_runtime,
             &[source_pane_id],
         ) {
             self.terminals.move_panes_between_sessions(
-                &destination_session_name,
-                &source_session_name,
+                &destination_runtime,
+                &source_runtime,
                 &[source_pane_id],
             )?;
             self.restore_cross_session_snapshots(
@@ -435,13 +463,13 @@ impl HandlerState {
         };
         if let Err(error) = resize_result {
             self.terminals.move_panes_between_sessions(
-                &destination_session_name,
-                &source_session_name,
+                &destination_runtime,
+                &source_runtime,
                 &[source_pane_id],
             )?;
             self.move_pane_outputs_between_sessions(
-                &destination_session_name,
-                &source_session_name,
+                &destination_runtime,
+                &source_runtime,
                 &[source_pane_id],
             )?;
             if source_session_will_be_removed {

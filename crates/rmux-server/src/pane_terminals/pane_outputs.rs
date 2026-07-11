@@ -459,6 +459,16 @@ impl HandlerState {
             .unwrap_or(0)
     }
 
+    pub(crate) fn pane_output_generation_for_target(
+        &self,
+        target: &PaneTarget,
+        pane_id: PaneId,
+    ) -> u64 {
+        let runtime_session_name =
+            self.runtime_session_name_for_window(target.session_name(), target.window_index());
+        self.pane_output_generation(&runtime_session_name, pane_id)
+    }
+
     pub(in crate::pane_terminals) fn seed_pane_output_generation(
         &mut self,
         session_name: &SessionName,

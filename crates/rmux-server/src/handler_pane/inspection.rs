@@ -33,6 +33,7 @@ struct DisplayMessageInvocation {
     target_client: Option<String>,
     expected_pane_id: Option<PaneId>,
     empty_target_context: bool,
+    route_control_to_target_session: bool,
 }
 
 impl RequestHandler {
@@ -50,6 +51,7 @@ impl RequestHandler {
                 target_client: None,
                 expected_pane_id: None,
                 empty_target_context: request.empty_target_context,
+                route_control_to_target_session: false,
             },
         )
         .await
@@ -69,6 +71,7 @@ impl RequestHandler {
                 target_client: request.target_client,
                 expected_pane_id: None,
                 empty_target_context: request.empty_target_context,
+                route_control_to_target_session: false,
             },
         )
         .await
@@ -80,18 +83,49 @@ impl RequestHandler {
         pane_id: PaneId,
         request: rmux_proto::DisplayMessageRequest,
     ) -> Response {
-        self.handle_display_message_inner(
-            requester_pid,
-            DisplayMessageInvocation {
-                target: request.target,
-                print: request.print,
-                message: request.message,
-                target_client: None,
-                expected_pane_id: Some(pane_id),
-                empty_target_context: request.empty_target_context,
-            },
-        )
-        .await
+        let preferred_session = request.target.as_ref().map(Target::session_name).cloned();
+        loop {
+            let Some(target) = self
+                .current_target_for_stable_pane(pane_id, preferred_session.as_ref())
+                .await
+            else {
+                return Response::Error(ErrorResponse {
+                    error: RmuxError::Server("target pane no longer exists".to_owned()),
+                });
+            };
+            let response = self
+                .handle_display_message_inner(
+                    requester_pid,
+                    DisplayMessageInvocation {
+                        target: Some(Target::Pane(target)),
+                        print: request.print,
+                        message: request.message.clone(),
+                        target_client: None,
+                        expected_pane_id: Some(pane_id),
+                        empty_target_context: request.empty_target_context,
+                        route_control_to_target_session: true,
+                    },
+                )
+                .await;
+            if !display_message_stable_target_moved(&response) {
+                return response;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    pub(in crate::handler) async fn current_target_for_stable_pane(
+        &self,
+        pane_id: PaneId,
+        preferred_session: Option<&rmux_proto::SessionName>,
+    ) -> Option<rmux_proto::PaneTarget> {
+        let state = self.state.lock().await;
+        preferred_session
+            .and_then(|session_name| pane_target_for_id_in_session(&state, session_name, pane_id))
+            .or_else(|| match pane_id_target(&state.sessions, pane_id.as_u32()) {
+                Some(Target::Pane(target)) => Some(target),
+                _ => None,
+            })
     }
 
     async fn handle_display_message_inner(
@@ -106,6 +140,7 @@ impl RequestHandler {
             target_client,
             expected_pane_id,
             empty_target_context,
+            route_control_to_target_session,
         } = invocation;
         let target_attach_pid = match target_client.as_deref() {
             Some(target_client) => match self
@@ -317,7 +352,7 @@ impl RequestHandler {
             )
         };
 
-        if requester_is_control && target_attach_pid.is_none() {
+        if requester_is_control && target_attach_pid.is_none() && !route_control_to_target_session {
             self.send_control_notification_to(
                 requester_pid,
                 format_control_message_line(&expanded),
@@ -411,6 +446,36 @@ fn display_message_client_is_control_only(error: &RmuxError) -> bool {
         error,
         RmuxError::Server(message) if message == "display-message requires an attached client"
     )
+}
+
+fn display_message_stable_target_moved(response: &Response) -> bool {
+    matches!(
+        response,
+        Response::Error(ErrorResponse {
+            error: RmuxError::Server(message),
+        }) if message == "target pane changed before message delivery"
+    )
+}
+
+fn pane_target_for_id_in_session(
+    state: &HandlerState,
+    session_name: &rmux_proto::SessionName,
+    pane_id: PaneId,
+) -> Option<rmux_proto::PaneTarget> {
+    let session = state.sessions.session(session_name)?;
+    session.windows().iter().find_map(|(window_index, window)| {
+        window
+            .panes()
+            .iter()
+            .find(|pane| pane.id() == pane_id)
+            .map(|pane| {
+                rmux_proto::PaneTarget::with_window(
+                    session_name.clone(),
+                    *window_index,
+                    pane.index(),
+                )
+            })
+    })
 }
 
 fn display_message_context_target(

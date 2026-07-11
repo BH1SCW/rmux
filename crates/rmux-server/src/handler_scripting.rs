@@ -621,14 +621,14 @@ impl RequestHandler {
         pane_id: PaneId,
         response: &Response,
     ) -> bool {
-        if self.pane_id_for_slot_target(target).await != Some(pane_id) {
-            return false;
-        }
         let Response::RunShell(response) = response else {
             return false;
         };
         let Some(output) = response.command_output() else {
-            return true;
+            return self
+                .current_target_for_stable_pane(pane_id, Some(target.session_name()))
+                .await
+                .is_some();
         };
         let message = String::from_utf8_lossy(output.stdout())
             .trim_end_matches(['\r', '\n'])

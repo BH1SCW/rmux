@@ -379,7 +379,7 @@ impl RequestHandler {
                         reason: PaneStateClosedReason::DiedKept,
                     },
                 );
-                self.emit_prepared(pane_event);
+                self.emit_prepared(pane_event).await;
                 let session_names = if self.attached_count(target.session_name()).await == 0 {
                     let mut state = self.state.lock().await;
                     match apply_dead_pane_automatic_window_name(&mut state, &target) {
@@ -426,12 +426,12 @@ impl RequestHandler {
                 self.forget_pane_snapshot_coalescers(&removed_pane_ids);
                 self.cleanup_exited_pane_output_subscription(&runtime_session_name, event.pane_id)
                     .await;
-                self.emit_prepared(pane_event);
+                self.emit_prepared(pane_event).await;
                 if let Some(window_event) = window_event {
-                    self.emit_prepared(window_event);
+                    self.emit_prepared(window_event).await;
                 }
                 for session_event in session_events {
-                    self.emit_prepared(session_event);
+                    self.emit_prepared(session_event).await;
                 }
                 if !window_destroyed {
                     self.emit(LifecycleEvent::WindowLayoutChanged {
@@ -487,9 +487,9 @@ impl RequestHandler {
                     .await;
                 self.exit_attached_session(&session_name).await;
                 self.cancel_session_silence_timers(&session_name).await;
-                self.emit_prepared(pane_event);
-                self.emit_prepared(window_event);
-                self.emit_prepared(session_event);
+                self.emit_prepared(pane_event).await;
+                self.emit_prepared(window_event).await;
+                self.emit_prepared(session_event).await;
                 self.refresh_control_session(&session_name).await;
                 let _ = self.request_shutdown_if_server_empty().await;
             }

@@ -4,6 +4,8 @@ mod common;
 
 use std::error::Error;
 use std::fs;
+use std::io::Write;
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use common::{assert_success, read_until_contains, stderr, stdout, AttachedSession, CliHarness};
@@ -207,6 +209,170 @@ fn targeted_run_shell_does_not_deliver_to_a_replacement_in_the_same_pane_slot(
         assert_eq!(output.status.code(), Some(0));
         assert_eq!(stdout(&output), "replacement-safe\n");
         assert!(stderr(&output).is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn targeted_run_shell_follows_the_stable_pane_after_renumber_or_break() -> Result<(), Box<dyn Error>>
+{
+    let harness = CliHarness::new("run-shell-target-renumbered")?;
+    let _daemon = harness.start_hidden_daemon()?;
+
+    for (session, source_file, break_to_window) in [
+        ("direct-renumber", false, false),
+        ("sourced-renumber", true, false),
+        ("direct-broken", false, true),
+        ("sourced-broken", true, true),
+    ] {
+        assert_success(&harness.run(&["new-session", "-d", "-s", session])?);
+        assert_success(&harness.run(&["split-window", "-d", "-t", session])?);
+        let original_target = format!("{session}:0.1");
+        let original_pane_id = stdout(&harness.run(&[
+            "display-message",
+            "-p",
+            "-t",
+            original_target.as_str(),
+            "#{pane_id}",
+        ])?);
+        let mut attach =
+            AttachedSession::spawn(&harness, session, TerminalSize { cols: 80, rows: 12 })?;
+        attach.wait_for_raw_mode(Duration::from_secs(5))?;
+        let _ = read_until_contains(
+            attach.master_mut(),
+            "tester@RMUXHOST",
+            Duration::from_secs(5),
+        )?;
+
+        let marker = harness.tmpdir().join(format!("{session}-started"));
+        let output_marker = format!("{session}-stable-output");
+        let shell_command = format!(
+            "printf '%s' \"$RMUX_PANE\" > {}; sleep 1; printf {}",
+            shell_quote(&marker),
+            shell_quote_str(&output_marker)
+        );
+        let config = harness
+            .tmpdir()
+            .join(format!("{session}-target-moved.conf"));
+        if source_file {
+            fs::write(
+                &config,
+                format!(
+                    "run-shell -t {original_target} {}\n",
+                    shell_quote_str(&shell_command)
+                ),
+            )?;
+        }
+
+        let mut command = harness.base_command();
+        if source_file {
+            command.args(["source-file", config.to_str().expect("utf-8 config path")]);
+        } else {
+            command.args([
+                "run-shell",
+                "-t",
+                original_target.as_str(),
+                shell_command.as_str(),
+            ]);
+        }
+        let caller = std::thread::spawn(move || command.output());
+        wait_for_file(&marker)?;
+        assert_eq!(fs::read_to_string(&marker)?, original_pane_id.trim());
+
+        let current_target = if break_to_window {
+            assert_success(&harness.run(&["break-pane", "-d", "-s", original_target.as_str()])?);
+            original_pane_id.trim().to_owned()
+        } else {
+            assert_success(&harness.run(&["kill-pane", "-t", &format!("{session}:0.0")])?);
+            format!("{session}:0.0")
+        };
+        let moved_pane_id = stdout(&harness.run(&[
+            "display-message",
+            "-p",
+            "-t",
+            current_target.as_str(),
+            "#{pane_id}",
+        ])?);
+        assert_eq!(
+            moved_pane_id, original_pane_id,
+            "surviving pane must keep its stable identity after renumbering"
+        );
+
+        let output = caller
+            .join()
+            .map_err(|_| "run-shell caller thread panicked")??;
+        assert_eq!(output.status.code(), Some(0));
+        assert!(stdout(&output).is_empty());
+        assert!(stderr(&output).is_empty());
+        let _ = read_until_contains(attach.master_mut(), &output_marker, Duration::from_secs(5))?;
+
+        attach.send_bytes(b"\x02d")?;
+        assert!(attach.wait_for_exit(Duration::from_secs(5))?.success());
+    }
+    Ok(())
+}
+
+#[test]
+fn control_mode_targeted_run_shell_follows_the_stable_pane_after_move() -> Result<(), Box<dyn Error>>
+{
+    let harness = CliHarness::new("control-run-shell-target-moved")?;
+    let _daemon = harness.start_hidden_daemon()?;
+
+    for (session, break_to_window) in [("control-renumber", false), ("control-break", true)] {
+        assert_success(&harness.run(&["new-session", "-d", "-s", session])?);
+        assert_success(&harness.run(&["split-window", "-d", "-t", session])?);
+        let original_target = format!("{session}:0.1");
+        let marker = harness.tmpdir().join(format!("{session}-started"));
+        let completion = harness.tmpdir().join(format!("{session}-completed"));
+        let output_marker = format!("{session}-stable-output");
+        let shell_command = format!(
+            "touch {}; sleep 1; printf {}; touch {}",
+            shell_quote(&marker),
+            shell_quote_str(&output_marker),
+            shell_quote(&completion)
+        );
+        let mut attach =
+            AttachedSession::spawn(&harness, session, TerminalSize { cols: 80, rows: 12 })?;
+        attach.wait_for_raw_mode(Duration::from_secs(5))?;
+        let _ = read_until_contains(
+            attach.master_mut(),
+            "tester@RMUXHOST",
+            Duration::from_secs(5),
+        )?;
+
+        let mut command = harness.base_command();
+        let mut control = command
+            .arg("-C")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        writeln!(
+            control.stdin.as_mut().expect("control stdin"),
+            "run-shell -t {original_target} {}",
+            shell_quote_str(&shell_command)
+        )?;
+        wait_for_file(&marker)?;
+
+        if break_to_window {
+            assert_success(&harness.run(&["break-pane", "-d", "-s", original_target.as_str()])?);
+        } else {
+            assert_success(&harness.run(&["kill-pane", "-t", &format!("{session}:0.0")])?);
+        }
+        wait_for_file(&completion)?;
+
+        drop(control.stdin.take());
+        let output = control.wait_with_output()?;
+        assert_eq!(output.status.code(), Some(0));
+        assert!(stderr(&output).is_empty());
+        assert!(
+            !stdout(&output).contains(&output_marker),
+            "targeted output must not fall back into control-mode stdout"
+        );
+        let _ = read_until_contains(attach.master_mut(), &output_marker, Duration::from_secs(5))?;
+
+        attach.send_bytes(b"\x02d")?;
+        assert!(attach.wait_for_exit(Duration::from_secs(5))?.success());
     }
     Ok(())
 }

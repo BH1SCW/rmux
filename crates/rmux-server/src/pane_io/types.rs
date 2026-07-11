@@ -285,6 +285,14 @@ struct PaneOutputInner {
     fast_receiver_count: AtomicUsize,
     fast_receivers: Mutex<Vec<mpsc::Sender<FastPaneOutput>>>,
     notify: Notify,
+    #[cfg(test)]
+    fast_send_pause: Mutex<Option<Arc<FastSendPause>>>,
+}
+
+#[cfg(test)]
+struct FastSendPause {
+    reached: std::sync::Barrier,
+    release: std::sync::Barrier,
 }
 
 pub(crate) struct PaneOutputReceiver {
@@ -475,7 +483,7 @@ impl PaneOutputSender {
         build_side_effects: impl FnOnce(&[u8]) -> (R, Vec<TerminalPassthrough>),
     ) -> Option<(u64, R)> {
         let fast_receiver_count = self.inner.fast_receiver_count.load(Ordering::Acquire);
-        let (sequence, result, fast_bytes) = {
+        let (sequence, result, fast_bytes, fast_epoch) = {
             let mut state = self
                 .inner
                 .state
@@ -489,10 +497,13 @@ impl PaneOutputSender {
             let bytes: Arc<[u8]> = bytes.into();
             let fast_bytes = fast_output_candidate(fast_receiver_count, &bytes, &passthroughs);
             let sequence = state.push(bytes, passthroughs, true, retain_passthroughs);
-            (sequence, result, fast_bytes)
+            let fast_epoch = self.inner.fast_epoch.load(Ordering::Acquire);
+            (sequence, result, fast_bytes, fast_epoch)
         };
+        #[cfg(test)]
+        self.pause_before_fast_send();
         let fast_delivered = fast_bytes
-            .map(|bytes| self.try_send_fast_output(sequence, bytes))
+            .map(|bytes| self.try_send_fast_output(fast_epoch, sequence, bytes))
             .unwrap_or(false);
         self.notify_receivers_after_fast(fast_delivered);
         Some((sequence, result))
@@ -603,12 +614,14 @@ impl PaneOutputSender {
     }
 
     pub(crate) fn clear_retained(&self) {
-        self.inner
+        let mut state = self
+            .inner
             .state
             .lock()
-            .expect("pane output state mutex must not be poisoned")
-            .clear_retained();
+            .expect("pane output state mutex must not be poisoned");
+        state.clear_retained();
         self.inner.fast_epoch.fetch_add(1, Ordering::AcqRel);
+        drop(state);
         self.notify_receivers();
     }
 
@@ -619,7 +632,7 @@ impl PaneOutputSender {
         passthroughs: Vec<TerminalPassthrough>,
     ) -> Option<u64> {
         let fast_receiver_count = self.inner.fast_receiver_count.load(Ordering::Acquire);
-        let (sequence, fast_bytes) = {
+        let (sequence, fast_bytes, fast_epoch) = {
             let mut state = self
                 .inner
                 .state
@@ -632,10 +645,13 @@ impl PaneOutputSender {
             let bytes: Arc<[u8]> = bytes.into();
             let fast_bytes = fast_output_candidate(fast_receiver_count, &bytes, &passthroughs);
             let sequence = state.push(bytes, passthroughs, true, retain_passthroughs);
-            (sequence, fast_bytes)
+            let fast_epoch = self.inner.fast_epoch.load(Ordering::Acquire);
+            (sequence, fast_bytes, fast_epoch)
         };
+        #[cfg(test)]
+        self.pause_before_fast_send();
         let fast_delivered = fast_bytes
-            .map(|bytes| self.try_send_fast_output(sequence, bytes))
+            .map(|bytes| self.try_send_fast_output(fast_epoch, sequence, bytes))
             .unwrap_or(false);
         self.notify_receivers_after_fast(fast_delivered);
         Some(sequence)
@@ -680,8 +696,7 @@ impl PaneOutputSender {
         }
     }
 
-    fn try_send_fast_output(&self, sequence: u64, bytes: Arc<[u8]>) -> bool {
-        let epoch = self.inner.fast_epoch.load(Ordering::Acquire);
+    fn try_send_fast_output(&self, epoch: u64, sequence: u64, bytes: Arc<[u8]>) -> bool {
         let mut receivers = self
             .inner
             .fast_receivers
@@ -722,6 +737,34 @@ impl PaneOutputSender {
             }
         });
         delivered > 0 && !missed
+    }
+
+    #[cfg(test)]
+    fn install_fast_send_pause(&self) -> Arc<FastSendPause> {
+        let pause = Arc::new(FastSendPause {
+            reached: std::sync::Barrier::new(2),
+            release: std::sync::Barrier::new(2),
+        });
+        *self
+            .inner
+            .fast_send_pause
+            .lock()
+            .expect("fast send pause mutex must not be poisoned") = Some(Arc::clone(&pause));
+        pause
+    }
+
+    #[cfg(test)]
+    fn pause_before_fast_send(&self) {
+        let pause = self
+            .inner
+            .fast_send_pause
+            .lock()
+            .expect("fast send pause mutex must not be poisoned")
+            .take();
+        if let Some(pause) = pause {
+            pause.reached.wait();
+            pause.release.wait();
+        }
     }
 }
 
@@ -893,6 +936,8 @@ pub(crate) fn pane_output_channel_with_limits(
             fast_receiver_count: AtomicUsize::new(0),
             fast_receivers: Mutex::new(Vec::new()),
             notify: Notify::new(),
+            #[cfg(test)]
+            fast_send_pause: Mutex::new(None),
         }),
     }
 }
@@ -1315,5 +1360,62 @@ mod tests {
         };
         assert_eq!(event.sequence(), 1);
         assert_eq!(event.bytes(), b"fresh");
+    }
+
+    #[test]
+    fn fast_output_captured_before_clear_is_rejected_after_clear() {
+        let sender = pane_output_channel_with_limits(4, 64);
+        let mut receiver = sender.subscribe_live_from_sequence(0);
+        let stale_epoch = sender.inner.fast_epoch.load(Ordering::Acquire);
+
+        sender.clear_retained();
+        assert!(sender.try_send_fast_output(stale_epoch, 0, Arc::<[u8]>::from(&b"stale"[..]),));
+
+        assert!(
+            receiver.try_recv_fast().is_none(),
+            "a fast item captured before the retained-output boundary must be rejected"
+        );
+        assert_eq!(receiver.cursor().next_sequence(), 0);
+    }
+
+    fn assert_clear_invalidates_paused_fast_send(publish_with_side_effects: bool) {
+        let sender = pane_output_channel_with_limits(4, 64);
+        let mut receiver = sender.subscribe_live_from_sequence(0);
+        let pause = sender.install_fast_send_pause();
+        let publisher = sender.clone();
+        let publishing = std::thread::spawn(move || {
+            if publish_with_side_effects {
+                publisher
+                    .publish_for_generation(None, b"stale".to_vec(), |_| ((), Vec::new()))
+                    .map(|(sequence, ())| sequence)
+            } else {
+                publisher.send_for_generation(None, b"stale".to_vec())
+            }
+        });
+
+        pause.reached.wait();
+        sender.clear_retained();
+        pause.release.wait();
+        assert_eq!(publishing.join().expect("publisher thread joins"), Some(0));
+
+        assert!(
+            receiver.try_recv_fast().is_none(),
+            "clear must invalidate the paused old-generation fast item"
+        );
+        let Some(OutputCursorItem::Gap(gap)) = receiver.try_recv() else {
+            panic!("clear must replace the old-generation retained item with a gap");
+        };
+        assert_eq!(gap.expected_sequence(), 0);
+        assert_eq!(gap.resume_sequence(), 1);
+    }
+
+    #[test]
+    fn push_captures_fast_epoch_before_releasing_output_state() {
+        assert_clear_invalidates_paused_fast_send(false);
+    }
+
+    #[test]
+    fn publish_captures_fast_epoch_before_releasing_output_state() {
+        assert_clear_invalidates_paused_fast_send(true);
     }
 }

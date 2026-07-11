@@ -111,7 +111,11 @@ impl RequestHandler {
             run_immediately: false,
             index: None,
         };
-        let request = match canonicalize_set_hook_mutation_command(request) {
+        let parser = {
+            let state = self.state.lock().await;
+            super::scripting_support::command_parser_from_state(&state)
+        };
+        let request = match canonicalize_set_hook_mutation_command(request, &parser) {
             Ok(request) => request,
             Err(error) => return Response::Error(ErrorResponse { error }),
         };
@@ -123,7 +127,11 @@ impl RequestHandler {
         request: SetHookMutationRequest,
     ) -> Response {
         let request = normalize_set_hook_mutation_request(request);
-        let request = match canonicalize_set_hook_mutation_command(request) {
+        let parser = {
+            let state = self.state.lock().await;
+            super::scripting_support::command_parser_from_state(&state)
+        };
+        let request = match canonicalize_set_hook_mutation_command(request, &parser) {
             Ok(request) => request,
             Err(error) => return Response::Error(ErrorResponse { error }),
         };

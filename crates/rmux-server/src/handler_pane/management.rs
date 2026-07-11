@@ -586,13 +586,13 @@ impl RequestHandler {
             self.forget_pane_snapshot_coalescers(&removed_pane_ids);
         }
         if let Some(event) = queued_pane_exited {
-            self.emit_prepared(event);
+            self.emit_prepared(event).await;
         }
         if let Some(event) = queued_session_closed {
-            self.emit_prepared(event);
+            self.emit_prepared(event).await;
         }
         for event in extra_session_closed {
-            self.emit_prepared(event);
+            self.emit_prepared(event).await;
         }
         if matches!(response, Response::KillPane(_)) {
             self.cleanup_pane_output_subscriptions(&removed_subscription_keys)
