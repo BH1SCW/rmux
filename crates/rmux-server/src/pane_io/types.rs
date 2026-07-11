@@ -3,7 +3,7 @@ use rmux_core::events::{
     DEFAULT_RECENT_LIVE_BUFFER_CAPACITY,
 };
 use rmux_core::{PaneGeometry, PaneId, TerminalPassthrough};
-use rmux_proto::{AttachShellCommand, PaneTarget, TerminalSize};
+use rmux_proto::{AttachShellCommand, TerminalSize};
 use rmux_pty::PtyMaster;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -163,7 +163,6 @@ pub(crate) type PaneExitCallback = Arc<dyn Fn(PaneExitEvent) + Send + Sync>;
 #[derive(Debug)]
 pub(crate) struct AttachTarget {
     pub(crate) session_name: rmux_proto::SessionName,
-    pub(crate) input_target: PaneTarget,
     pub(crate) pane_master: Option<PtyMaster>,
     pub(crate) pane_output: PaneOutputReceiver,
     pub(crate) pane_output_start_sequence: u64,
@@ -255,8 +254,6 @@ pub(crate) struct AttachSessionUpgrade {
 
 pub(super) struct OpenAttachTarget {
     pub(super) session_name: rmux_proto::SessionName,
-    pub(super) input_target: PaneTarget,
-    pub(super) pane_master: Option<PtyMaster>,
     pub(super) predicted_echo: VecDeque<u8>,
     pub(super) predicted_echo_started_at: Option<Instant>,
     pub(super) pane_output: Option<PaneOutputReceiver>,

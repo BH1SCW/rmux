@@ -54,9 +54,9 @@ pub use environment::{EnvironmentStore, ShowEnvironmentEntry, ENVIRON_HIDDEN};
 pub use formats::format_skip_delimiter;
 pub use grid::GridRenderOptions;
 pub use hooks::{
-    hook_global_root, hook_natural_scope_for_session_target, hook_natural_scope_for_target,
-    validate_hook_registration, validate_hook_scope, HookBindingView, HookDispatch, HookGlobalRoot,
-    HookScopeIdentity, HookSetOptions, HookStore,
+    hook_explicit_scope_for_target, hook_global_root, hook_natural_scope_for_session_target,
+    hook_natural_scope_for_target, validate_hook_registration, validate_hook_scope,
+    HookBindingView, HookDispatch, HookGlobalRoot, HookScopeIdentity, HookSetOptions, HookStore,
 };
 pub use identity::{PaneId, SessionId, SessionName, WindowId};
 pub use input::{

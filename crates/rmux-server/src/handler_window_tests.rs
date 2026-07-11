@@ -166,6 +166,11 @@ mod listing_refresh;
 #[path = "handler_window_tests/move_window.rs"]
 mod move_window;
 
+#[path = "handler_window_tests/relative_group_transactions.rs"]
+mod relative_group_transactions;
+#[path = "handler_window_tests/relative_metadata.rs"]
+mod relative_metadata;
+
 #[path = "handler_window_tests/swap_rotate.rs"]
 mod swap_rotate;
 

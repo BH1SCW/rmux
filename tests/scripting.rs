@@ -2228,6 +2228,515 @@ fn hook_surface_smoke_matches_supported_cli_behavior() -> Result<(), Box<dyn Err
 }
 
 #[test]
+fn cli_set_and_show_hook_without_scope_use_the_hooks_natural_window() -> Result<(), Box<dyn Error>>
+{
+    let harness = CliHarness::new("hook-natural-window-cli")?;
+    let _daemon = harness.start_hidden_daemon()?;
+
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
+    assert_success(&harness.run(&[
+        "set-hook",
+        "window-layout-changed",
+        "set-buffer -b natural-cli yes",
+    ])?);
+    let shown = harness.run(&["show-hooks", "window-layout-changed"])?;
+    assert_eq!(shown.status.code(), Some(0));
+    assert_eq!(
+        stdout(&shown),
+        "window-layout-changed[0] set-buffer -b natural-cli yes\n"
+    );
+
+    assert_success(&harness.run(&["split-window", "-d", "-t", "alpha:0"])?);
+    wait_for_buffer(&harness, "natural-cli", "yes")?;
+    Ok(())
+}
+
+#[test]
+fn source_file_set_hook_without_scope_uses_the_hooks_natural_window() -> Result<(), Box<dyn Error>>
+{
+    let harness = CliHarness::new("hook-natural-window-source")?;
+    let _daemon = harness.start_hidden_daemon()?;
+    let config = harness.tmpdir().join("natural-window-hook.conf");
+    fs::write(
+        &config,
+        "set-hook window-layout-changed 'set-buffer -b natural-source yes'\n",
+    )?;
+
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
+    assert_success(&harness.run(&["source-file", config.to_str().expect("utf-8 config")])?);
+    assert_success(&harness.run(&["split-window", "-d", "-t", "alpha:0"])?);
+    wait_for_buffer(&harness, "natural-source", "yes")?;
+    Ok(())
+}
+
+#[test]
+fn source_file_compact_hook_target_flags_resolve_active_targets() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("hook-compact-window-target")?;
+    let _daemon = harness.start_hidden_daemon()?;
+    let config = harness.tmpdir().join("compact-window-hook.conf");
+    fs::write(
+        &config,
+        "set-hook -wt1 window-layout-changed 'set-buffer -b compact-window yes'\n",
+    )?;
+
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
+    assert_success(&harness.run(&["split-window", "-d", "-t", "alpha:0"])?);
+    assert_success(&harness.run(&["new-window", "-d", "-t", "alpha:1"])?);
+    assert_success(&harness.run(&["select-window", "-t", "alpha:0"])?);
+    assert_success(&harness.run(&["select-pane", "-t", "alpha:0.0"])?);
+    assert_success(&harness.run(&["source-file", config.to_str().expect("utf-8 config")])?);
+
+    let active = harness.run(&["show-hooks", "-w", "-t", "alpha:0", "window-layout-changed"])?;
+    assert_eq!(
+        stdout(&active),
+        "window-layout-changed[0] set-buffer -b compact-window yes\n"
+    );
+    let inactive = harness.run(&["show-hooks", "-w", "-t", "alpha:1", "window-layout-changed"])?;
+    assert_eq!(inactive.status.code(), Some(0));
+    assert_eq!(stdout(&inactive), "");
+
+    assert_success(&harness.run(&["split-window", "-d", "-t", "alpha:0"])?);
+    wait_for_buffer(&harness, "compact-window", "yes")?;
+
+    assert_success(&harness.run(&["split-window", "-d", "-t", "alpha:1"])?);
+    assert_success(&harness.run(&["select-pane", "-t", "alpha:1.1"])?);
+    fs::write(
+        &config,
+        concat!(
+            "set-hook -ptalpha:1 pane-mode-changed 'set-buffer -b compact-pane yes'\n",
+            "show-hooks -ptalpha:1 pane-mode-changed\n",
+        ),
+    )?;
+    let sourced = harness.run(&["source-file", config.to_str().expect("utf-8 config")])?;
+    assert_eq!(sourced.status.code(), Some(0));
+    assert_eq!(
+        stdout(&sourced),
+        "pane-mode-changed[0] set-buffer -b compact-pane yes\n"
+    );
+    assert!(stderr(&sourced).is_empty());
+
+    let inactive = harness.run(&["show-hooks", "-p", "-t", "alpha:1.0", "pane-mode-changed"])?;
+    assert_eq!(inactive.status.code(), Some(0));
+    assert_eq!(stdout(&inactive), "");
+    let active = harness.run(&["show-hooks", "-p", "-t", "alpha:1.1", "pane-mode-changed"])?;
+    assert_eq!(
+        stdout(&active),
+        "pane-mode-changed[0] set-buffer -b compact-pane yes\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn attached_hook_targets_resolve_as_target_panes_across_entry_paths() -> Result<(), Box<dyn Error>>
+{
+    let harness = CliHarness::new("hook-attached-target-pane")?;
+    let _daemon = harness.start_hidden_daemon()?;
+
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha", "-n", "foo"])?);
+    assert_success(&harness.run(&["new-window", "-d", "-t", "alpha:1", "-n", "paw"])?);
+
+    assert_success(&harness.run(&[
+        "set-hook",
+        "-tfoo",
+        "session-renamed",
+        "display-message attached-session",
+    ])?);
+    let session = harness.run(&["show-hooks", "-talpha", "session-renamed"])?;
+    let session_by_window = harness.run(&["show-hooks", "-tfoo", "session-renamed"])?;
+    assert_eq!(session.status.code(), Some(0));
+    assert_eq!(session_by_window.status.code(), Some(0));
+    assert_eq!(
+        stdout(&session),
+        "session-renamed[0] display-message attached-session\n"
+    );
+    assert_eq!(stdout(&session_by_window), stdout(&session));
+
+    assert_success(&harness.run(&[
+        "set-hook",
+        "-tfoo",
+        "window-layout-changed",
+        "set-buffer -b attached-direct yes",
+    ])?);
+    let direct = harness.run(&["show-hooks", "-tfoo", "window-layout-changed"])?;
+    assert_eq!(direct.status.code(), Some(0));
+    assert_eq!(
+        stdout(&direct),
+        "window-layout-changed[0] set-buffer -b attached-direct yes\n"
+    );
+
+    assert_success(&harness.run(&[
+        "if-shell",
+        "-F",
+        "1",
+        "set-hook -tpaw window-layout-changed 'set-buffer -b attached-queue yes'",
+    ])?);
+    let queued = harness.run(&["show-hooks", "-w", "-t", "alpha:1", "window-layout-changed"])?;
+    assert_eq!(queued.status.code(), Some(0));
+    assert_eq!(
+        stdout(&queued),
+        "window-layout-changed[0] set-buffer -b attached-queue yes\n"
+    );
+
+    assert_success(&harness.run(&["split-window", "-d", "-t", "alpha:0"])?);
+    wait_for_buffer(&harness, "attached-direct", "yes")?;
+    assert_success(&harness.run(&["split-window", "-d", "-t", "alpha:1"])?);
+    wait_for_buffer(&harness, "attached-queue", "yes")?;
+    Ok(())
+}
+
+#[test]
+fn explicit_window_hook_numeric_target_resolves_a_pane_in_the_current_window(
+) -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("hook-window-numeric-pane-target")?;
+    let _daemon = harness.start_hidden_daemon()?;
+
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha", "-n", "zero"])?);
+    assert_success(&harness.run(&["split-window", "-d", "-t", "alpha:0"])?);
+    assert_success(&harness.run(&["new-window", "-d", "-t", "alpha:1", "-n", "one"])?);
+    assert_success(&harness.run(&["select-window", "-t", "alpha:0"])?);
+    assert_success(&harness.run(&["select-pane", "-t", "alpha:0.0"])?);
+
+    assert_success(&harness.run(&[
+        "set-hook",
+        "-w",
+        "-t1",
+        "window-layout-changed",
+        "display-message numeric-pane-target",
+    ])?);
+
+    let current = harness.run(&["show-hooks", "-w", "-t", "alpha:0", "window-layout-changed"])?;
+    assert_eq!(current.status.code(), Some(0));
+    assert_eq!(
+        stdout(&current),
+        "window-layout-changed[0] display-message numeric-pane-target\n"
+    );
+    let other = harness.run(&["show-hooks", "-w", "-t", "alpha:1", "window-layout-changed"])?;
+    assert_eq!(other.status.code(), Some(0));
+    assert_eq!(stdout(&other), "");
+
+    let numeric = harness.run(&["show-hooks", "-w", "-t1", "window-layout-changed"])?;
+    assert_eq!(numeric.status.code(), Some(0));
+    assert_eq!(stdout(&numeric), stdout(&current));
+    Ok(())
+}
+
+#[test]
+fn pane_hooks_use_window_scope_naturally_and_pane_scope_only_with_explicit_p(
+) -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("hook-pane-natural-window-scope")?;
+    let _daemon = harness.start_hidden_daemon()?;
+
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
+    assert_success(&harness.run(&["split-window", "-d", "-t", "alpha:0"])?);
+    assert_success(&harness.run(&["select-pane", "-t", "alpha:0.1"])?);
+
+    assert_success(&harness.run(&[
+        "set-hook",
+        "-talpha:0.1",
+        "pane-mode-changed[0]",
+        "display-message natural-target",
+    ])?);
+    assert_success(&harness.run(&[
+        "set-hook",
+        "pane-mode-changed[2]",
+        "display-message natural-current",
+    ])?);
+    assert_success(&harness.run(&[
+        "set-hook",
+        "-p",
+        "-talpha:0.1",
+        "pane-mode-changed[1]",
+        "display-message explicit-pane",
+    ])?);
+
+    let window = harness.run(&["show-hooks", "-w", "-t", "alpha:0", "pane-mode-changed"])?;
+    assert_eq!(window.status.code(), Some(0));
+    assert_eq!(
+        stdout(&window),
+        concat!(
+            "pane-mode-changed[0] display-message natural-target\n",
+            "pane-mode-changed[2] display-message natural-current\n",
+        )
+    );
+    let natural = harness.run(&["show-hooks", "pane-mode-changed"])?;
+    assert_eq!(natural.status.code(), Some(0));
+    assert_eq!(stdout(&natural), stdout(&window));
+
+    let pane = harness.run(&["show-hooks", "-p", "-t", "alpha:0.1", "pane-mode-changed"])?;
+    assert_eq!(pane.status.code(), Some(0));
+    assert_eq!(
+        stdout(&pane),
+        "pane-mode-changed[1] display-message explicit-pane\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn set_hook_run_immediately_dispatches_from_target_pane_regardless_of_scope_flags(
+) -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("hook-run-immediately-target-pane")?;
+    let _daemon = harness.start_hidden_daemon()?;
+    let config = harness.tmpdir().join("run-pane-hook.conf");
+
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
+    assert_success(&harness.run(&["split-window", "-d", "-t", "alpha:0"])?);
+    assert_success(&harness.run(&[
+        "set-hook",
+        "-w",
+        "-t",
+        "alpha:0",
+        "pane-mode-changed",
+        "set-buffer -b run-window window",
+    ])?);
+    assert_success(&harness.run(&[
+        "set-hook",
+        "-p",
+        "-t",
+        "alpha:0.1",
+        "pane-mode-changed",
+        "set-buffer -b run-pane pane",
+    ])?);
+
+    assert_success(&harness.run(&[
+        "set-hook",
+        "-R",
+        "-g",
+        "-w",
+        "-p",
+        "-t",
+        "alpha:0.1",
+        "pane-mode-changed",
+    ])?);
+    wait_for_buffer(&harness, "run-pane", "pane")?;
+
+    assert_success(&harness.run(&[
+        "set-hook",
+        "-u",
+        "-p",
+        "-t",
+        "alpha:0.1",
+        "pane-mode-changed",
+    ])?);
+    assert_success(&harness.run(&[
+        "set-hook",
+        "-R",
+        "-p",
+        "-t",
+        "alpha:0.1",
+        "pane-mode-changed",
+    ])?);
+    wait_for_buffer(&harness, "run-window", "window")?;
+
+    assert_success(&harness.run(&[
+        "set-hook",
+        "-p",
+        "-t",
+        "alpha:0.1",
+        "pane-mode-changed",
+        "set-buffer -b run-source source",
+    ])?);
+    fs::write(&config, "set-hook -Rgwp -t alpha:0.1 pane-mode-changed\n")?;
+    assert_success(&harness.run(&["source-file", config.to_str().expect("utf-8 config")])?);
+    wait_for_buffer(&harness, "run-source", "source")?;
+    Ok(())
+}
+
+#[test]
+fn set_hook_run_immediately_missing_target_errors_product_divergence() -> Result<(), Box<dyn Error>>
+{
+    let harness = CliHarness::new("hook-run-missing-target")?;
+    let _daemon = harness.start_hidden_daemon()?;
+    let config = harness.tmpdir().join("run-missing-hook.conf");
+
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
+    let direct = harness.run(&["set-hook", "-R", "-t", "missing", "pane-mode-changed"])?;
+    assert_eq!(direct.status.code(), Some(1));
+    assert!(stderr(&direct).contains("can't find pane"));
+
+    fs::write(&config, "set-hook -R -t missing pane-mode-changed\n")?;
+    let sourced = harness.run(&["source-file", config.to_str().expect("utf-8 config")])?;
+    assert_eq!(sourced.status.code(), Some(1));
+    assert!(stderr(&sourced).contains("can't find pane"));
+    Ok(())
+}
+
+#[test]
+fn set_hook_run_immediately_rejects_ignored_mutations_product_divergence(
+) -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("hook-run-rejects-ignored-fields")?;
+    let _daemon = harness.start_hidden_daemon()?;
+    let config = harness.tmpdir().join("run-invalid-hook.conf");
+
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
+    for arguments in [
+        vec!["set-hook", "-Ra", "pane-mode-changed"],
+        vec!["set-hook", "-Ru", "pane-mode-changed"],
+        vec!["set-hook", "-R", "pane-mode-changed[1]"],
+        vec![
+            "set-hook",
+            "-R",
+            "pane-mode-changed",
+            "display-message ignored",
+        ],
+    ] {
+        let output = harness.run(&arguments)?;
+        assert_eq!(output.status.code(), Some(1), "arguments: {arguments:?}");
+        assert!(
+            stderr(&output).contains("set-hook -R only accepts a hook name"),
+            "arguments: {arguments:?}, stderr: {:?}",
+            stderr(&output)
+        );
+    }
+
+    fs::write(
+        &config,
+        "set-hook -Rau pane-mode-changed 'display-message ignored'\n",
+    )?;
+    let sourced = harness.run(&["source-file", config.to_str().expect("utf-8 config")])?;
+    assert_eq!(sourced.status.code(), Some(1));
+    assert!(stderr(&sourced).contains("set-hook -R only accepts a hook name"));
+    Ok(())
+}
+
+#[test]
+fn show_hooks_without_a_hook_filter_uses_the_target_panes_session_scope(
+) -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("show-hooks-unfiltered-session-scope")?;
+    let _daemon = harness.start_hidden_daemon()?;
+
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha", "-n", "foo"])?);
+    assert_success(&harness.run(&[
+        "set-hook",
+        "-tfoo",
+        "session-renamed",
+        "display-message session-sentinel",
+    ])?);
+    assert_success(&harness.run(&[
+        "set-hook",
+        "-w",
+        "-tfoo",
+        "window-layout-changed",
+        "display-message window-sentinel",
+    ])?);
+    assert_success(&harness.run(&[
+        "set-hook",
+        "-p",
+        "-tfoo",
+        "pane-mode-changed",
+        "display-message pane-sentinel",
+    ])?);
+
+    let shown = harness.run(&["show-hooks", "-tfoo"])?;
+    assert_eq!(shown.status.code(), Some(0));
+    let shown = stdout(&shown);
+    assert!(shown.contains("session-renamed[0] display-message session-sentinel\n"));
+    assert!(!shown.contains("window-sentinel"));
+    assert!(!shown.contains("pane-sentinel"));
+    Ok(())
+}
+
+#[test]
+fn set_hook_global_target_is_still_resolved_product_divergence() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("hook-global-target-resolution")?;
+    let _daemon = harness.start_hidden_daemon()?;
+    let config = harness.tmpdir().join("global-target-hook.conf");
+
+    assert_success(&harness.run(&["new-session", "-d", "-s", "existing"])?);
+    assert_success(&harness.run(&[
+        "set-hook",
+        "-g",
+        "-t",
+        "existing",
+        "session-renamed",
+        "display-message resolved-global",
+    ])?);
+
+    let missing = harness.run(&[
+        "set-hook",
+        "-g",
+        "-t",
+        "missing",
+        "session-renamed",
+        "display-message must-not-install",
+    ])?;
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(stderr(&missing).contains("can't find pane"));
+
+    fs::write(
+        &config,
+        "set-hook -g -t missing session-renamed 'display-message must-not-install'\n",
+    )?;
+    let missing_source = harness.run(&["source-file", config.to_str().expect("utf-8 config")])?;
+    assert_eq!(missing_source.status.code(), Some(1));
+    assert!(stderr(&missing_source).contains("can't find pane"));
+
+    assert_success(&harness.run(&["new-session", "-d", "-s", "ambiguous-one"])?);
+    assert_success(&harness.run(&["new-session", "-d", "-s", "ambiguous-two"])?);
+    let ambiguous = harness.run(&[
+        "set-hook",
+        "-g",
+        "-t",
+        "ambiguous",
+        "session-renamed",
+        "display-message must-not-install",
+    ])?;
+    assert_eq!(ambiguous.status.code(), Some(1));
+    assert!(stderr(&ambiguous).contains("ambiguous"));
+    Ok(())
+}
+
+#[test]
+fn filtered_global_show_hooks_normalize_scope_flags_by_hook_class() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("hook-global-filtered-scope")?;
+    let _daemon = harness.start_hidden_daemon()?;
+    let config = harness.tmpdir().join("global-filtered-show.conf");
+
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
+    assert_success(&harness.run(&[
+        "set-hook",
+        "-g",
+        "session-renamed",
+        "display-message global-session",
+    ])?);
+    assert_success(&harness.run(&[
+        "set-hook",
+        "-g",
+        "window-layout-changed",
+        "display-message global-window",
+    ])?);
+
+    for flags in [["-g", "-w"], ["-g", "-p"]] {
+        let session = harness.run(&["show-hooks", flags[0], flags[1], "session-renamed"])?;
+        assert_eq!(
+            stdout(&session),
+            "session-renamed[0] display-message global-session\n"
+        );
+        let window = harness.run(&["show-hooks", flags[0], flags[1], "window-layout-changed"])?;
+        assert_eq!(
+            stdout(&window),
+            "window-layout-changed[0] display-message global-window\n"
+        );
+    }
+
+    fs::write(
+        &config,
+        concat!(
+            "show-hooks -gw session-renamed\n",
+            "show-hooks -gp window-layout-changed\n",
+        ),
+    )?;
+    let sourced = harness.run(&["source-file", config.to_str().expect("utf-8 config")])?;
+    assert_eq!(
+        stdout(&sourced),
+        concat!(
+            "session-renamed[0] display-message global-session\n",
+            "window-layout-changed[0] display-message global-window\n",
+        )
+    );
+    Ok(())
+}
+
+#[test]
 fn source_file_set_hook_accepts_compact_flag_clusters() -> Result<(), Box<dyn Error>> {
     let harness = CliHarness::new("set-hook-compact-flags")?;
     let _daemon = harness.start_hidden_daemon()?;

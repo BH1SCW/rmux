@@ -4,10 +4,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use super::RequestHandler;
 use rmux_core::LifecycleEvent;
 use rmux_proto::{
-    ErrorResponse, HookLifecycle, HookName, NewSessionExtRequest, NewSessionRequest,
-    NewWindowRequest, OptionName, PaneTarget, ProcessCommand, Request, Response, RmuxError,
-    ScopeSelector, SessionName, SetEnvironmentRequest, SetHookRequest, SetOptionMode,
-    SetOptionRequest, ShowEnvironmentRequest, ShowOptionsRequest, TerminalSize,
+    ErrorResponse, HookLifecycle, HookName, MoveWindowRequest, MoveWindowTarget,
+    NewSessionExtRequest, NewSessionRequest, NewWindowRequest, OptionName, PaneTarget,
+    ProcessCommand, Request, Response, RmuxError, ScopeSelector, SessionName,
+    SetEnvironmentRequest, SetHookRequest, SetOptionMode, SetOptionRequest, ShowEnvironmentRequest,
+    ShowOptionsRequest, TerminalSize, WindowTarget,
 };
 
 fn session_name(value: &str) -> SessionName {
@@ -508,6 +509,72 @@ async fn window_unlinked_hooks_keep_removed_window_name_and_id() {
         .show(Some("unlinked"))
         .expect("unlinked buffer exists");
     assert_eq!(String::from_utf8_lossy(content), "ok");
+}
+
+#[tokio::test]
+async fn relative_move_window_unlinked_hook_follows_the_moved_window_identity() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("relative-move-unlinked");
+    create_session(&handler, alpha.as_str()).await;
+    for (window_index, name) in [(1, "middle"), (2, "moved")] {
+        let response = handler
+            .handle(Request::NewWindow(Box::new(NewWindowRequest {
+                target: alpha.clone(),
+                name: Some(name.to_owned()),
+                detached: true,
+                start_directory: None,
+                environment: None,
+                command: None,
+                process_command: None,
+                target_window_index: Some(window_index),
+                insert_at_target: false,
+            })))
+            .await;
+        assert!(matches!(response, Response::NewWindow(_)), "{response:?}");
+    }
+    handler.wait_for_initial_panes_for_test().await;
+    let moved_window_id = {
+        let state = handler.state.lock().await;
+        state
+            .sessions
+            .session(&alpha)
+            .and_then(|session| session.window_at(2))
+            .map(rmux_core::Window::id)
+            .expect("source window exists")
+    };
+    set_global_hook(
+        &handler,
+        HookName::WindowUnlinked,
+        &format!(
+            "if-shell -F '#{{==:#{{hook_window}} #{{window_index}} #{{window_id}},{} 0 {}}}' 'set-buffer -b relative-move-unlinked ok' 'set-buffer -b relative-move-unlinked bad'",
+            moved_window_id, moved_window_id
+        ),
+    )
+    .await;
+
+    let response = handler
+        .handle(Request::MoveWindow(MoveWindowRequest {
+            source: Some(WindowTarget::with_window(alpha.clone(), 2)),
+            target: MoveWindowTarget::Window(WindowTarget::with_window(alpha.clone(), 0)),
+            renumber: false,
+            kill_destination: false,
+            detached: true,
+            after: false,
+            before: true,
+        }))
+        .await;
+    assert!(matches!(response, Response::MoveWindow(_)), "{response:?}");
+
+    wait_for_buffer(&handler, "relative-move-unlinked", "ok").await;
+    let state = handler.state.lock().await;
+    assert_eq!(
+        state
+            .sessions
+            .session(&alpha)
+            .and_then(|session| session.window_at(0))
+            .map(rmux_core::Window::id),
+        Some(moved_window_id)
+    );
 }
 
 #[tokio::test]

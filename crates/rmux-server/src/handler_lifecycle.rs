@@ -31,6 +31,12 @@ pub(crate) struct QueuedLifecycleEvent {
     pub(in crate::handler) current_target: Option<Target>,
 }
 
+#[derive(Debug)]
+pub(crate) struct LifecycleDispatchItem {
+    event: QueuedLifecycleEvent,
+    completion: Option<oneshot::Sender<()>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DeferredLifecycleEvent {
     queued: QueuedLifecycleEvent,
@@ -46,20 +52,20 @@ impl RequestHandler {
 
     pub(crate) fn take_lifecycle_dispatch_receiver(
         &self,
-    ) -> Option<mpsc::Receiver<QueuedLifecycleEvent>> {
+    ) -> Option<mpsc::Receiver<LifecycleDispatchItem>> {
         self.lifecycle_dispatch.activate()
     }
 
     pub(crate) async fn consume_lifecycle_hooks(
         &self,
-        mut events: mpsc::Receiver<QueuedLifecycleEvent>,
+        mut events: mpsc::Receiver<LifecycleDispatchItem>,
         mut shutdown: oneshot::Receiver<()>,
     ) {
         loop {
             tokio::select! {
                 result = events.recv() => {
                     match result {
-                        Some(event) => self.dispatch_lifecycle_hook(event).await,
+                        Some(item) => self.dispatch_lifecycle_item(item).await,
                         None => break,
                     }
                 }
@@ -67,8 +73,8 @@ impl RequestHandler {
                     let _ = result;
                     self.lifecycle_dispatch.deactivate();
                     events.close();
-                    while let Some(event) = events.recv().await {
-                        self.dispatch_lifecycle_hook(event).await;
+                    while let Some(item) = events.recv().await {
+                        self.dispatch_lifecycle_item(item).await;
                     }
                     self.shutdown_wait_for();
                     break;
@@ -108,8 +114,46 @@ impl RequestHandler {
             return;
         }
         let _ = self.hook_events.send(event.clone());
-        if self.lifecycle_dispatch.send_if_active(event).await.is_err() {
+        let item = LifecycleDispatchItem {
+            event,
+            completion: None,
+        };
+        if self.lifecycle_dispatch.send_if_active(item).await.is_err() {
             warn!("lifecycle dispatch queue closed before server shutdown");
+        }
+    }
+
+    pub(in crate::handler) async fn emit_and_wait(&self, event: LifecycleEvent) {
+        if let LifecycleEvent::PaneModeChanged { target } = &event {
+            self.refresh_automatic_window_name_for_pane_target(target)
+                .await;
+        }
+        if hooks_disabled() {
+            return;
+        }
+        let queued = {
+            let mut state = self.state.lock().await;
+            prepare_lifecycle_event(&mut state, &event)
+        };
+        let _ = self.hook_events.send(queued.clone());
+        let (completion_tx, completion_rx) = oneshot::channel();
+        let item = LifecycleDispatchItem {
+            event: queued.clone(),
+            completion: Some(completion_tx),
+        };
+        match self.lifecycle_dispatch.send_if_active(item).await {
+            Ok(true) => {
+                let _ = completion_rx.await;
+            }
+            Ok(false) => {}
+            Err(_) => warn!("lifecycle dispatch queue closed before ordered hook completed"),
+        }
+    }
+
+    async fn dispatch_lifecycle_item(&self, item: LifecycleDispatchItem) {
+        self.dispatch_lifecycle_hook(item.event).await;
+        if let Some(completion) = item.completion {
+            let _ = completion.send(());
         }
     }
 

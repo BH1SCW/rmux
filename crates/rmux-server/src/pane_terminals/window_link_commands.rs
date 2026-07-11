@@ -3,10 +3,18 @@ use rmux_proto::{
 };
 
 use super::RemovedWindowHookContext;
-use super::{link_window_destination_index, session_not_found, window_pane_ids, HandlerState};
+use super::{
+    link_window_destination_index, session_not_found, window_pane_ids, HandlerState,
+    SessionTransferSnapshot,
+};
 use crate::pane_terminals::{LinkedWindowResult, UnlinkedWindowResult};
 
 impl HandlerState {
+    #[cfg(test)]
+    pub(crate) fn fail_next_link_window_after_attach_for_test(&mut self) {
+        self.fail_link_window_after_attach = true;
+    }
+
     pub(crate) fn link_window(
         &mut self,
         request: LinkWindowRequest,
@@ -56,6 +64,20 @@ impl HandlerState {
         self.terminals
             .ensure_panes_exist(&source_runtime_session, &source_pane_ids)?;
 
+        let source_and_target_are_grouped = (request.after || request.before)
+            && matches!(
+                (
+                    self.sessions.session_group_name(&source_session_name),
+                    self.sessions.session_group_name(&target_session_name),
+                ),
+                (Some(source_group), Some(target_group))
+                    if source_session_name != target_session_name
+                        && source_group == target_group
+            );
+        if source_and_target_are_grouped {
+            return Err(RmuxError::Server("sessions are grouped".to_owned()));
+        }
+
         let previous_target_session = self
             .sessions
             .session(&target_session_name)
@@ -87,85 +109,130 @@ impl HandlerState {
             .map(|(pane_ids, _, _)| pane_ids.clone())
             .unwrap_or_default();
 
-        let adjusted_source_window_index = if source_session_name == target_session_name
-            && (request.after || request.before)
-            && request.source.window_index() >= target_window_index
-        {
-            request.source.window_index().saturating_add(1)
-        } else {
-            request.source.window_index()
-        };
+        let insertion_snapshot = SessionTransferSnapshot::capture(self);
 
-        let inserted = {
+        let session_mutation = (|| -> Result<_, RmuxError> {
             let session = self
                 .sessions
                 .session_mut(&target_session_name)
                 .ok_or_else(|| session_not_found(&target_session_name))?;
-            if request.after || request.before {
-                session.make_room_for_window(target_window_index)?;
-            }
-            session.link_window(
+            let index_map = if request.after || request.before {
+                session.make_room_for_window(target_window_index)?
+            } else {
+                std::collections::BTreeMap::new()
+            };
+            let inserted = session.link_window(
                 target_window_index,
                 source_window,
                 request.kill_destination,
                 !request.detached,
-            )?
+            )?;
+            Ok((inserted, index_map))
+        })();
+        let (inserted, index_map) = match session_mutation {
+            Ok(result) => result,
+            Err(error) => {
+                insertion_snapshot.restore(self);
+                return Err(error);
+            }
         };
 
-        if let (Some((pane_ids, link_count, runtime_session_name)), Some(_)) =
-            (replaced_target, inserted)
+        if let Err(error) =
+            self.remap_session_group_window_metadata(&target_session_name, &index_map)
         {
-            let _ = self.options.remove_window(&WindowTarget::with_window(
-                target_session_name.clone(),
-                target_window_index,
-            ));
-            let _ = self.hooks.remove_window(&WindowTarget::with_window(
-                target_session_name.clone(),
-                target_window_index,
-            ));
-            self.clear_auto_named_window(&target_session_name, target_window_index);
-            if link_count > 1 {
-                let _ = self.detach_window_link_slot(&target_session_name, target_window_index);
-            } else {
-                for pane_id in &pane_ids {
-                    if let Some(pipe) = self.remove_pane_pipe(&runtime_session_name, *pane_id) {
-                        pipe.stop();
+            insertion_snapshot.restore(self);
+            return Err(error);
+        }
+        let adjusted_source_window_index = if source_session_name == target_session_name {
+            index_map
+                .get(&request.source.window_index())
+                .copied()
+                .unwrap_or(request.source.window_index())
+        } else {
+            request.source.window_index()
+        };
+
+        let transaction = (|| -> Result<(), RmuxError> {
+            if inserted.is_some() {
+                if let Some((_, link_count, _)) = replaced_target.as_ref() {
+                    let target =
+                        WindowTarget::with_window(target_session_name.clone(), target_window_index);
+                    let _ = self.options.remove_window(&target);
+                    let _ = self.hooks.remove_window(&target);
+                    self.clear_auto_named_window(&target_session_name, target_window_index);
+                    if *link_count > 1 {
+                        let _ =
+                            self.detach_window_link_slot(&target_session_name, target_window_index);
                     }
                 }
-                let _ = self
-                    .terminals
-                    .remove_pane_batch(&runtime_session_name, &pane_ids)?;
-                let mut removed_outputs =
-                    self.remove_pane_outputs(&runtime_session_name, &pane_ids);
-                removed_outputs.abort_output_readers();
-                self.remove_pane_lifecycles(&pane_ids);
             }
-        }
 
-        self.attach_window_link_slot(
-            &source_session_name,
-            adjusted_source_window_index,
-            &target_session_name,
-            target_window_index,
-        );
-        self.synchronize_linked_window_options_from_slot(
-            &source_session_name,
-            adjusted_source_window_index,
-        );
-        self.synchronize_linked_window_from_slot(
-            &source_session_name,
-            adjusted_source_window_index,
-        )?;
-        self.synchronize_session_group_from(&target_session_name)?;
-        if source_session_name != target_session_name {
-            self.synchronize_session_group_from(&source_session_name)?;
-        }
-        if let Some(source_session) = self.sessions.session(&source_session_name).cloned() {
-            self.synchronize_pane_alias_options_from_session(&source_session)?;
-        }
-        self.sync_pane_lifecycle_dimensions_for_session(&target_session_name);
-        if source_session_name != target_session_name {
-            self.sync_pane_lifecycle_dimensions_for_session(&source_session_name);
+            self.attach_window_link_slot(
+                &source_session_name,
+                adjusted_source_window_index,
+                &target_session_name,
+                target_window_index,
+            );
+
+            #[cfg(test)]
+            if std::mem::take(&mut self.fail_link_window_after_attach) {
+                return Err(RmuxError::Server(
+                    "injected link-window post-attach failure".to_owned(),
+                ));
+            }
+
+            self.synchronize_linked_window_from_slot(
+                &source_session_name,
+                adjusted_source_window_index,
+            )?;
+            // The destination model must contain the linked WindowId before
+            // option aliases are expanded by identity.
+            self.synchronize_linked_window_options_from_slot(
+                &source_session_name,
+                adjusted_source_window_index,
+            );
+            self.synchronize_session_group_from(&target_session_name)?;
+            if source_session_name != target_session_name {
+                self.synchronize_session_group_from(&source_session_name)?;
+            }
+            if let Some(source_session) = self.sessions.session(&source_session_name).cloned() {
+                self.synchronize_pane_alias_options_from_session(&source_session)?;
+            }
+
+            // Runtime removal is the last fallible step. A failure leaves the
+            // terminal store untouched, so the model snapshot can be restored
+            // without reconstructing live terminal processes.
+            if inserted.is_some() {
+                if let Some((pane_ids, link_count, runtime_session_name)) = replaced_target.as_ref()
+                {
+                    if *link_count == 1 {
+                        let _removed_terminals = self
+                            .terminals
+                            .remove_pane_batch(runtime_session_name, pane_ids)?;
+                        for pane_id in pane_ids {
+                            if let Some(pipe) =
+                                self.remove_pane_pipe(runtime_session_name, *pane_id)
+                            {
+                                pipe.stop();
+                            }
+                        }
+                        let mut removed_outputs =
+                            self.remove_pane_outputs(runtime_session_name, pane_ids);
+                        removed_outputs.abort_output_readers();
+                        self.remove_pane_lifecycles(pane_ids);
+                    }
+                }
+            }
+
+            self.sync_pane_lifecycle_dimensions_for_session(&target_session_name);
+            if source_session_name != target_session_name {
+                self.sync_pane_lifecycle_dimensions_for_session(&source_session_name);
+            }
+            Ok(())
+        })();
+        if let Err(error) = transaction {
+            insertion_snapshot.restore(self);
+            return Err(error);
         }
 
         Ok(LinkedWindowResult {

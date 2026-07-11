@@ -25,6 +25,7 @@ use super::pane_io_encoding::{
 use super::pane_prompt_input::{decode_prompt_input_event, is_extended_key_prefix};
 use super::{io_other, resolve_input_target, AttachedKeyDispatch};
 use crate::client_flags::ClientFlags;
+use crate::handler::overlay_support::AttachedOverlayInput;
 use crate::input_keys::{decode_extended_key, decode_mouse, ExtendedKeyDecode, MouseDecode};
 use crate::key_table::{decode_attached_key, AttachedKeyDecode};
 use crate::mouse::{classify_mouse_events, layout_for_session, ClassifiedMouseEvent};
@@ -600,7 +601,68 @@ impl RequestHandler {
             return Ok(false);
         }
 
+        if pending_input.first() == Some(&b'\x1b') && self.overlay_active(attach_pid).await {
+            return match self
+                .flush_attached_overlay_escape_input(attach_pid, pending_input)
+                .await?
+            {
+                AttachedOverlayInput::Consumed => Ok(false),
+                AttachedOverlayInput::Reroute(bytes) => {
+                    self.handle_attached_live_input_inner(attach_pid, pending_input, &bytes)
+                        .await
+                }
+            };
+        }
+
+        if pending_input.first() == Some(&b'\x1b') && self.mode_tree_active(attach_pid).await {
+            pending_input.drain(..1);
+            let escape = key_string_lookup_string("Escape")
+                .ok_or_else(|| io_other("Escape key is unavailable"))?;
+            self.handle_attached_mode_tree_key_or_prefix(
+                attach_pid,
+                escape,
+                PromptInputEvent::Escape,
+            )
+            .await?;
+            return if pending_input.is_empty() {
+                Ok(false)
+            } else {
+                let remaining = std::mem::take(pending_input);
+                self.handle_attached_live_input_inner(attach_pid, pending_input, &remaining)
+                    .await
+            };
+        }
+
         let bytes = std::mem::take(pending_input);
+        if bytes.first() == Some(&b'\x1b') {
+            let target = self
+                .attached_input_target(attach_pid)
+                .await
+                .map_err(io_other)?;
+            let consumed_by_mode = if self
+                .target_is_in_clock_mode(&target)
+                .await
+                .map_err(io_other)?
+            {
+                self.exit_clock_mode(&target).await.map_err(io_other)?
+            } else {
+                self.handle_attached_copy_mode_key_event(
+                    attach_pid,
+                    target,
+                    PromptInputEvent::Escape,
+                )
+                .await
+                .map_err(io_other)?
+            };
+            if consumed_by_mode {
+                return if let Some(remaining) = bytes.get(1..).filter(|bytes| !bytes.is_empty()) {
+                    self.handle_attached_live_input_inner(attach_pid, pending_input, remaining)
+                        .await
+                } else {
+                    Ok(false)
+                };
+            }
+        }
         self.write_attached_bytes(attach_pid, &bytes).await?;
         pending_input.clear();
         Ok(true)
@@ -655,6 +717,21 @@ impl RequestHandler {
         Ok(mode)
     }
 
+    #[cfg(test)]
+    pub(crate) async fn start_attached_input_capture_for_test(&self, target: &PaneTarget) {
+        let state = self.state.lock().await;
+        state.start_pane_input_capture_for_test(target);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn attached_input_capture_for_test(
+        &self,
+        target: &PaneTarget,
+    ) -> Option<Vec<u8>> {
+        let state = self.state.lock().await;
+        state.pane_input_capture_for_test(target)
+    }
+
     pub(in crate::handler) async fn attached_last_mouse_event(
         &self,
         attach_pid: u32,
@@ -666,7 +743,7 @@ impl RequestHandler {
             .and_then(|active| active.mouse.current_event.as_ref().map(|event| event.raw))
     }
 
-    async fn attached_backspace_byte(&self) -> Option<u8> {
+    pub(in crate::handler) async fn attached_backspace_byte(&self) -> Option<u8> {
         let state = self.state.lock().await;
         state
             .options

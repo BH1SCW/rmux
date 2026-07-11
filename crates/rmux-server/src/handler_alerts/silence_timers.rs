@@ -94,18 +94,45 @@ impl RequestHandler {
                 self.sync_session_silence_timers(session_name).await;
             }
             OptionScopeSelector::Window(target) => {
-                self.sync_session_silence_timers(target.session_name())
-                    .await;
+                self.sync_window_family_silence_timers(
+                    target.session_name(),
+                    target.window_index(),
+                )
+                .await;
             }
             OptionScopeSelector::Pane(target) => {
-                self.sync_session_silence_timers(target.session_name())
-                    .await;
+                self.sync_window_family_silence_timers(
+                    target.session_name(),
+                    target.window_index(),
+                )
+                .await;
             }
             OptionScopeSelector::ServerGlobal
             | OptionScopeSelector::SessionGlobal
             | OptionScopeSelector::WindowGlobal => {
                 self.sync_all_silence_timers().await;
             }
+        }
+    }
+
+    async fn sync_window_family_silence_timers(
+        &self,
+        session_name: &SessionName,
+        window_index: u32,
+    ) {
+        let session_names = {
+            let state = self.state.lock().await;
+            let mut session_names = state
+                .window_linked_window_targets(session_name, window_index)
+                .into_iter()
+                .map(|target| target.session_name().clone())
+                .collect::<Vec<_>>();
+            session_names.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+            session_names.dedup_by(|left, right| left == right);
+            session_names
+        };
+        for session_name in session_names {
+            self.sync_session_silence_timers(&session_name).await;
         }
     }
 

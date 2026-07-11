@@ -66,8 +66,7 @@ fn append_cursor_position(
 #[cfg(test)]
 mod tests {
     use rmux_core::{OptionStore, PaneGeometry, TerminalPassthrough};
-    use rmux_proto::{OptionName, PaneTarget, ScopeSelector, SessionName, SetOptionMode};
-    use rmux_pty::PtyPair;
+    use rmux_proto::{OptionName, ScopeSelector, SessionName, SetOptionMode};
 
     use super::{append_cursor_position, render_passthroughs};
     use crate::outer_terminal::{OuterTerminal, OuterTerminalContext};
@@ -88,16 +87,9 @@ mod tests {
 
     #[test]
     fn render_passthroughs_wraps_kitty_apc_at_pane_cursor() {
-        let pty = PtyPair::open().expect("open pty pair");
         let pane_output = pane_output_channel();
         let target = OpenAttachTarget {
             session_name: SessionName::new("alpha").expect("valid session name"),
-            input_target: PaneTarget::with_window(
-                SessionName::new("alpha").expect("valid session name"),
-                0,
-                0,
-            ),
-            pane_master: Some(pty.into_master()),
             predicted_echo: Default::default(),
             predicted_echo_started_at: None,
             pane_output: Some(pane_output.subscribe()),
@@ -129,16 +121,9 @@ mod tests {
 
     #[test]
     fn render_passthroughs_anchors_kitty_dimension_payloads_at_pane_cursor() {
-        let pty = PtyPair::open().expect("open pty pair");
         let pane_output = pane_output_channel();
         let target = OpenAttachTarget {
             session_name: SessionName::new("alpha").expect("valid session name"),
-            input_target: PaneTarget::with_window(
-                SessionName::new("alpha").expect("valid session name"),
-                0,
-                0,
-            ),
-            pane_master: Some(pty.into_master()),
             predicted_echo: Default::default(),
             predicted_echo_started_at: None,
             pane_output: Some(pane_output.subscribe()),
@@ -173,16 +158,9 @@ mod tests {
 
     #[test]
     fn render_passthroughs_wraps_sixel_dcs_at_pane_cursor() {
-        let pty = PtyPair::open().expect("open pty pair");
         let pane_output = pane_output_channel();
         let target = OpenAttachTarget {
             session_name: SessionName::new("alpha").expect("valid session name"),
-            input_target: PaneTarget::with_window(
-                SessionName::new("alpha").expect("valid session name"),
-                0,
-                0,
-            ),
-            pane_master: Some(pty.into_master()),
             predicted_echo: Default::default(),
             predicted_echo_started_at: None,
             pane_output: Some(pane_output.subscribe()),
@@ -210,16 +188,9 @@ mod tests {
 
     #[test]
     fn render_passthroughs_wraps_raw_payload_at_pane_cursor() {
-        let pty = PtyPair::open().expect("open pty pair");
         let pane_output = pane_output_channel();
         let target = OpenAttachTarget {
             session_name: SessionName::new("alpha").expect("valid session name"),
-            input_target: PaneTarget::with_window(
-                SessionName::new("alpha").expect("valid session name"),
-                0,
-                0,
-            ),
-            pane_master: Some(pty.into_master()),
             predicted_echo: Default::default(),
             predicted_echo_started_at: None,
             pane_output: Some(pane_output.subscribe()),
@@ -260,16 +231,9 @@ mod tests {
                 SetOptionMode::Replace,
             )
             .expect("set-clipboard set succeeds");
-        let pty = PtyPair::open().expect("open pty pair");
         let pane_output = pane_output_channel();
         let target = OpenAttachTarget {
             session_name: SessionName::new("alpha").expect("valid session name"),
-            input_target: PaneTarget::with_window(
-                SessionName::new("alpha").expect("valid session name"),
-                0,
-                0,
-            ),
-            pane_master: Some(pty.into_master()),
             predicted_echo: Default::default(),
             predicted_echo_started_at: None,
             pane_output: Some(pane_output.subscribe()),
@@ -299,16 +263,9 @@ mod tests {
 
     #[test]
     fn render_passthroughs_is_empty_when_target_disables_passthrough() {
-        let pty = PtyPair::open().expect("open pty pair");
         let pane_output = pane_output_channel();
         let target = OpenAttachTarget {
             session_name: SessionName::new("alpha").expect("valid session name"),
-            input_target: PaneTarget::with_window(
-                SessionName::new("alpha").expect("valid session name"),
-                0,
-                0,
-            ),
-            pane_master: Some(pty.into_master()),
             predicted_echo: Default::default(),
             predicted_echo_started_at: None,
             pane_output: Some(pane_output.subscribe()),
@@ -340,16 +297,9 @@ mod tests {
 
     #[test]
     fn render_passthroughs_filters_by_protocol_support() {
-        let pty = PtyPair::open().expect("open pty pair");
         let pane_output = pane_output_channel();
         let target = OpenAttachTarget {
             session_name: SessionName::new("alpha").expect("valid session name"),
-            input_target: PaneTarget::with_window(
-                SessionName::new("alpha").expect("valid session name"),
-                0,
-                0,
-            ),
-            pane_master: Some(pty.into_master()),
             predicted_echo: Default::default(),
             predicted_echo_started_at: None,
             pane_output: Some(pane_output.subscribe()),

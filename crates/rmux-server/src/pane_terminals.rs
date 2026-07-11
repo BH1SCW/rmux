@@ -219,6 +219,8 @@ pub(crate) struct HandlerState {
     window_link_groups: HashMap<u64, WindowLinkGroup>,
     window_link_slots: HashMap<WindowLinkSlot, u64>,
     next_window_link_group_id: u64,
+    #[cfg(test)]
+    fail_link_window_after_attach: bool,
     #[cfg(unix)]
     pane_reader_runtime: Option<PaneReaderRuntime>,
 }

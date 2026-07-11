@@ -129,7 +129,7 @@ pub(crate) use control_support::ControlRegistration;
 use exited_output_support::RetainedExitedPaneOutputs;
 pub(in crate::handler) use hook_identity_support::{
     hook_bindings_view, lifecycle_hook_scope_identity, prune_dead_hook_identities,
-    resolve_hook_scope_identity,
+    resolve_hook_scope_identity, resolve_hook_scope_identity_for_hook,
 };
 use lifecycle_dispatch_queue::BoundedDispatchQueue;
 #[cfg(test)]
@@ -137,7 +137,9 @@ pub(in crate::handler) use lifecycle_support::after_hook_format_values;
 pub(in crate::handler) use lifecycle_support::{
     defer_lifecycle_event, prepare_deferred_lifecycle_event, prepare_lifecycle_event,
 };
-pub(crate) use lifecycle_support::{DeferredLifecycleEvent, QueuedLifecycleEvent};
+pub(crate) use lifecycle_support::{
+    DeferredLifecycleEvent, LifecycleDispatchItem, QueuedLifecycleEvent,
+};
 use option_support::option_value_u32;
 use pane_support::PaneSnapshotRevisionRegistry;
 use session_lease_support::SessionLeaseStore;
@@ -192,7 +194,7 @@ pub(crate) struct RequestHandler {
     prompt_history: Arc<Mutex<prompt_support::PromptHistoryStore>>,
     wait_for: Arc<StdMutex<WaitForStore>>,
     hook_events: broadcast::Sender<QueuedLifecycleEvent>,
-    lifecycle_dispatch: Arc<BoundedDispatchQueue<QueuedLifecycleEvent>>,
+    lifecycle_dispatch: Arc<BoundedDispatchQueue<LifecycleDispatchItem>>,
     startup_config_errors: Arc<Mutex<Vec<RmuxError>>>,
     server_socket_path: Arc<StdMutex<PathBuf>>,
     server_access: Arc<StdMutex<ServerAccessStore>>,
@@ -314,7 +316,7 @@ pub(crate) struct WeakRequestHandler {
     prompt_history: Weak<Mutex<prompt_support::PromptHistoryStore>>,
     wait_for: Weak<StdMutex<WaitForStore>>,
     hook_events: broadcast::Sender<QueuedLifecycleEvent>,
-    lifecycle_dispatch: Weak<BoundedDispatchQueue<QueuedLifecycleEvent>>,
+    lifecycle_dispatch: Weak<BoundedDispatchQueue<LifecycleDispatchItem>>,
     startup_config_errors: Weak<Mutex<Vec<RmuxError>>>,
     server_socket_path: Weak<StdMutex<PathBuf>>,
     server_access: Weak<StdMutex<ServerAccessStore>>,

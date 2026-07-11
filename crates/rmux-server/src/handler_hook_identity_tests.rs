@@ -238,6 +238,92 @@ async fn linked_and_grouped_window_aliases_share_one_binding() {
 }
 
 #[tokio::test]
+async fn explicit_pane_scope_for_window_hook_uses_containing_window_identity() {
+    let handler = RequestHandler::new();
+    let session_name = create_session(&handler, "hook-id-pane-window-class").await;
+    let pane_target = PaneTarget::with_window(session_name.clone(), 0, 0);
+    let command = "display-message pane-addressed-window-hook";
+
+    set_hook(
+        &handler,
+        ScopeSelector::Pane(pane_target.clone()),
+        HookName::WindowLayoutChanged,
+        command,
+        HookLifecycle::Persistent,
+    )
+    .await;
+    assert_eq!(
+        shown_hook(
+            &handler,
+            ScopeSelector::Pane(pane_target),
+            HookName::WindowLayoutChanged,
+        )
+        .await,
+        format!("window-layout-changed[0] {command}\n").into_bytes()
+    );
+
+    let mut state = handler.state.lock().await;
+    let event = prepare_lifecycle_event(
+        &mut state,
+        &LifecycleEvent::WindowLayoutChanged {
+            target: WindowTarget::with_window(session_name, 0),
+        },
+    );
+    assert_eq!(event.hooks.len(), 1);
+    assert_eq!(event.hooks[0].command(), command);
+}
+
+#[tokio::test]
+async fn filtered_session_show_uses_the_same_natural_identity_as_set() {
+    let handler = RequestHandler::new();
+    let session_name = create_session(&handler, "hook-id-natural-session-show").await;
+
+    for (hook, command) in [
+        (HookName::SessionRenamed, "display-message natural-session"),
+        (
+            HookName::WindowLayoutChanged,
+            "display-message natural-window",
+        ),
+        (HookName::PaneModeChanged, "display-message natural-pane"),
+    ] {
+        let set = handler
+            .handle(Request::SetHookMutation(SetHookMutationRequest {
+                scope: ScopeSelector::Session(session_name.clone()),
+                hook,
+                command: Some(command.to_owned()),
+                lifecycle: HookLifecycle::Persistent,
+                append: false,
+                unset: false,
+                run_immediately: false,
+                index: None,
+            }))
+            .await;
+        assert!(matches!(set, Response::SetHook(_)), "{set:?}");
+        assert_eq!(
+            shown_hook(&handler, ScopeSelector::Session(session_name.clone()), hook).await,
+            format!("{}[0] {command}\n", hook.as_str()).into_bytes()
+        );
+    }
+
+    let unfiltered = handler
+        .handle(Request::ShowHooks(ShowHooksRequest {
+            scope: ScopeSelector::Session(session_name),
+            window: false,
+            pane: false,
+            hook: None,
+        }))
+        .await
+        .command_output()
+        .expect("unfiltered show-hooks output")
+        .stdout()
+        .to_vec();
+    assert_eq!(
+        unfiltered,
+        b"session-renamed[0] display-message natural-session\n"
+    );
+}
+
+#[tokio::test]
 async fn pane_bindings_follow_identity_through_swap_rotate_break_join_and_move() {
     let handler = RequestHandler::new();
     let source = create_session(&handler, "hook-id-transfer-source").await;

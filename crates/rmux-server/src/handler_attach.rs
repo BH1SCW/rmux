@@ -746,15 +746,8 @@ fn attach_target_for_session_with_prompt(
         terminal_passthrough_allowed && outer_terminal.supports_kitty_graphics();
     let sixel_passthrough = terminal_passthrough_allowed && outer_terminal.supports_sixel();
 
-    let input_target = PaneTarget::with_window(
-        session_name.clone(),
-        session.active_window_index(),
-        active_pane.as_ref().map_or(0, rmux_core::Pane::index),
-    );
-
     Ok(AttachTarget {
         session_name: session_name.clone(),
-        input_target,
         pane_master: match options.master {
             AttachTargetMaster::Clone if !active_pane_is_starting => {
                 Some(state.active_pane_master(session_name)?)
@@ -869,7 +862,7 @@ mod tests {
 
     use rmux_core::{command_parser::CommandParser, OptionStore, PaneGeometry};
     use rmux_os::identity::UserIdentity;
-    use rmux_proto::{NewSessionRequest, PaneTarget, Request, Response, SessionName, TerminalSize};
+    use rmux_proto::{NewSessionRequest, Request, Response, SessionName, TerminalSize};
     use tokio::sync::mpsc;
 
     use super::{
@@ -956,7 +949,6 @@ mod tests {
         let (pane_output_start_sequence, pane_output) = pane_output.subscribe_live_from_now();
         let target = AttachTarget {
             session_name: session_name.clone(),
-            input_target: PaneTarget::new(session_name.clone(), 0),
             pane_master: None,
             pane_output,
             pane_output_start_sequence,
@@ -1044,7 +1036,6 @@ mod tests {
         let (pane_output_start_sequence, pane_output) = pane_output.subscribe_live_from_now();
         let target = AttachTarget {
             session_name: beta.clone(),
-            input_target: PaneTarget::new(beta.clone(), 0),
             pane_master: None,
             pane_output,
             pane_output_start_sequence,

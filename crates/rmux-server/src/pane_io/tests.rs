@@ -24,9 +24,9 @@ use super::wire::recv_pane_output;
 use super::{
     clear_close_pane_output_after_refresh_if_target_changed, consume_predicted_echo,
     forward_attach, is_predictable_local_echo, pane_output_channel,
-    pane_output_channel_with_limits, predictable_local_echo_prefix_len, process_socket_messages,
-    should_emit_overlay, AttachControl, AttachTarget, LiveAttachInputContext, OverlayFrame,
-    PredictedEcho,
+    pane_output_channel_with_limits, predictable_local_echo_prefix_len,
+    process_attach_data_payload, process_socket_messages, should_emit_overlay, AttachControl,
+    AttachTarget, LiveAttachInputContext, OverlayFrame, PredictedEcho,
 };
 use crate::handler::RequestHandler;
 use crate::outer_terminal::{OuterTerminal, OuterTerminalContext};
@@ -370,6 +370,63 @@ async fn mouse_keystroke_wire_does_not_error_or_drop_the_attach() {
 }
 
 #[tokio::test]
+async fn data_payload_does_not_trust_an_unversioned_cached_pane_master() {
+    let handler = Arc::new(RequestHandler::new());
+    let attach_pid = std::process::id();
+    let session_name = SessionName::new("cached-master").expect("valid session name");
+    let target = PaneTarget::with_window(session_name.clone(), 0, 0);
+
+    let created = handler
+        .handle(Request::NewSession(NewSessionRequest {
+            session_name: session_name.clone(),
+            detached: true,
+            size: Some(TerminalSize { cols: 80, rows: 24 }),
+            environment: None,
+        }))
+        .await;
+    assert!(matches!(created, Response::NewSession(_)));
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    handler
+        .register_attach(attach_pid, session_name.clone(), control_tx)
+        .await;
+    handler.start_attached_input_capture_for_test(&target).await;
+
+    // This master has the same logical target spelling but is deliberately
+    // unrelated to the current pane lifetime, as happens while a respawn
+    // switch control is still queued.
+    let mut cached_target = open_attach_target(test_attach_target(&session_name, b"", None), false)
+        .expect("open stale cached target");
+    let (stream, _peer) = tokio::net::UnixStream::pair().expect("attach stream pair");
+    let stream = AttachTransport::from(stream);
+    let live_input = LiveAttachInputContext {
+        handler: Arc::clone(&handler),
+        attach_pid,
+    };
+    let mut pending_input = Vec::new();
+    let mut active_emit_cache = None;
+    let mut locked = false;
+
+    let forwarded = process_attach_data_payload(
+        &live_input,
+        &stream,
+        Some(&mut cached_target),
+        &mut pending_input,
+        &mut active_emit_cache,
+        &mut locked,
+        b"SAFE",
+    )
+    .await
+    .expect("data payload routes through the current handler state");
+
+    assert!(forwarded);
+    assert!(pending_input.is_empty());
+    assert_eq!(
+        handler.attached_input_capture_for_test(&target).await,
+        Some(b"SAFE".to_vec())
+    );
+}
+
+#[tokio::test]
 async fn forward_attach_emits_stop_sequence_when_processing_errors() {
     let handler = Arc::new(RequestHandler::new());
     let (stream, mut peer) = tokio::net::UnixStream::pair().expect("attach stream pair");
@@ -382,11 +439,6 @@ async fn forward_attach_emits_stop_sequence_when_processing_errors() {
     let (pane_output_start_sequence, pane_output) = pane_output.subscribe_live_from_now();
     let target = AttachTarget {
         session_name: SessionName::new("alpha").expect("valid session name"),
-        input_target: PaneTarget::with_window(
-            SessionName::new("alpha").expect("valid session name"),
-            0,
-            0,
-        ),
         pane_master: Some(pane_master),
         pane_output,
         pane_output_start_sequence,
@@ -638,7 +690,6 @@ fn test_attach_target_with_protocols(
     let (pane_output_start_sequence, pane_output) = pane_output.subscribe_live_from_now();
     AttachTarget {
         session_name: session_name.clone(),
-        input_target: PaneTarget::with_window(session_name.clone(), 0, 0),
         pane_master: Some(pane_master),
         pane_output,
         pane_output_start_sequence,
@@ -1382,7 +1433,6 @@ async fn forward_attach_emits_overlay_control_frames() {
     let (pane_output_start_sequence, pane_output) = pane_output.subscribe_live_from_now();
     let target = AttachTarget {
         session_name: session_name.clone(),
-        input_target: PaneTarget::with_window(session_name.clone(), 0, 0),
         pane_master: Some(pane_master),
         pane_output,
         pane_output_start_sequence,

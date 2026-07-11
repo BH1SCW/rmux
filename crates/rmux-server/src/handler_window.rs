@@ -857,10 +857,21 @@ fn move_window_lifecycle_events(
         return Vec::new();
     }
 
+    let unlinked_target = unlinked_window.map(|window| {
+        if source.session_name() == &destination_session {
+            success
+                .target
+                .clone()
+                .unwrap_or_else(|| window.target.clone())
+        } else {
+            window.target.clone()
+        }
+    });
+
     vec![
         LifecycleEvent::WindowUnlinked {
             session_name: source.session_name().clone(),
-            target: unlinked_window.as_ref().map(|window| window.target.clone()),
+            target: unlinked_target,
             window_id: unlinked_window.map(|window| window.window_id),
             window_name: unlinked_window.map(|window| window.window_name.clone()),
         },

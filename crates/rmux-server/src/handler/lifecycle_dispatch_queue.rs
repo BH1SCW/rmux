@@ -39,11 +39,11 @@ impl<T> BoundedDispatchQueue<T> {
     pub(in crate::handler) async fn send_if_active(
         &self,
         item: T,
-    ) -> Result<(), mpsc::error::SendError<T>> {
+    ) -> Result<bool, mpsc::error::SendError<T>> {
         if !self.active.load(Ordering::Acquire) {
-            return Ok(());
+            return Ok(false);
         }
-        self.sender.send(item).await
+        self.sender.send(item).await.map(|()| true)
     }
 }
 

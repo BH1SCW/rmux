@@ -381,6 +381,7 @@ impl RequestHandler {
                 .and_then(|template| state.sessions.session(template))
                 .cloned()
             {
+                state.synchronize_window_alias_options_from_session(&template_session);
                 if let Err(error) =
                     state.synchronize_pane_alias_options_from_session(&template_session)
                 {

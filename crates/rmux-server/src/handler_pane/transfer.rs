@@ -1,6 +1,7 @@
-use rmux_core::{HookStore, LifecycleEvent};
+use rmux_core::{HookStore, LifecycleEvent, WindowId};
 use rmux_proto::{
-    CommandOutput, ErrorResponse, Response, SessionId, SessionName, Target, WindowTarget,
+    BreakPaneRequest, CommandOutput, ErrorResponse, PaneTarget, Response, SessionId, SessionName,
+    Target, WindowTarget,
 };
 
 use super::super::{
@@ -31,6 +32,55 @@ enum SourceWindowEffect {
     None,
     RemoveLinkedFamily,
     MoveGroupedSlots,
+}
+
+struct BreakSourceWindowIdentity {
+    session_name: SessionName,
+    window_id: WindowId,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PaneTransferWindowIdentity {
+    session_name: SessionName,
+    window_id: WindowId,
+}
+
+impl PaneTransferWindowIdentity {
+    fn capture(state: &HandlerState, target: &PaneTarget) -> Option<Self> {
+        let session = state.sessions.session(target.session_name())?;
+        let window = session.window_at(target.window_index())?;
+        Some(Self {
+            session_name: target.session_name().clone(),
+            window_id: window.id(),
+        })
+    }
+
+    fn resolve(&self, state: &HandlerState) -> Option<WindowTarget> {
+        let session = state.sessions.session(&self.session_name)?;
+        session.windows().iter().find_map(|(window_index, window)| {
+            (window.id() == self.window_id)
+                .then(|| WindowTarget::with_window(self.session_name.clone(), *window_index))
+        })
+    }
+}
+
+impl BreakSourceWindowIdentity {
+    fn capture(state: &HandlerState, request: &BreakPaneRequest) -> Option<Self> {
+        let source_session = state.sessions.session(request.source.session_name())?;
+        let source_window = source_session.window_at(request.source.window_index())?;
+        (source_window.pane_count() > 1).then_some(Self {
+            session_name: request.source.session_name().clone(),
+            window_id: source_window.id(),
+        })
+    }
+
+    fn resolve_after_break(&self, state: &HandlerState) -> Option<WindowTarget> {
+        let session = state.sessions.session(&self.session_name)?;
+        session.windows().iter().find_map(|(window_index, window)| {
+            (window.id() == self.window_id)
+                .then(|| WindowTarget::with_window(self.session_name.clone(), *window_index))
+        })
+    }
 }
 
 impl PaneTransferEffects {
@@ -127,24 +177,32 @@ impl RequestHandler {
             WindowTarget::with_window(source_session_name.clone(), request.source.window_index());
         let target_window =
             WindowTarget::with_window(target_session_name.clone(), request.target.window_index());
-        let response = {
+        let (response, layout_targets) = {
             let mut state = self.state.lock().await;
-            match state.swap_pane(request) {
+            let source_identity = PaneTransferWindowIdentity::capture(&state, &request.source);
+            let target_identity = PaneTransferWindowIdentity::capture(&state, &request.target);
+            let response = match state.swap_pane(request) {
                 Ok(response) => Response::SwapPane(response),
                 Err(error) => Response::Error(ErrorResponse { error }),
-            }
+            };
+            let layout_targets = matches!(response, Response::SwapPane(_))
+                .then(|| {
+                    swap_layout_targets(
+                        &state,
+                        &source_window,
+                        &target_window,
+                        source_identity.as_ref(),
+                        target_identity.as_ref(),
+                    )
+                })
+                .unwrap_or_default();
+            (response, layout_targets)
         };
 
-        if matches!(response, Response::SwapPane(_)) {
-            self.emit(LifecycleEvent::WindowLayoutChanged {
-                target: source_window.clone(),
-            })
-            .await;
-            if source_window != target_window {
-                self.emit(LifecycleEvent::WindowLayoutChanged {
-                    target: target_window,
-                })
-                .await;
+        if !layout_targets.is_empty() {
+            for target in layout_targets {
+                self.emit(LifecycleEvent::WindowLayoutChanged { target })
+                    .await;
             }
             self.refresh_attached_session(&source_session_name).await;
             if source_session_name != target_session_name {
@@ -170,8 +228,10 @@ impl RequestHandler {
         } else {
             SourceWindowEffect::RemoveLinkedFamily
         };
-        let (response, effects, removed_sessions) = {
+        let (response, effects, removed_sessions, layout_targets) = {
             let mut state = self.state.lock().await;
+            let source_identity = PaneTransferWindowIdentity::capture(&state, &request.source);
+            let target_identity = PaneTransferWindowIdentity::capture(&state, &request.target);
             let effects =
                 PaneTransferEffects::capture(&state, &request.source, source_window_effect);
             let response = match state.join_pane(request) {
@@ -179,24 +239,29 @@ impl RequestHandler {
                 Err(error) => Response::Error(ErrorResponse { error }),
             };
             let removed_sessions = effects.removed_sessions(&state, &response);
+            let layout_targets = matches!(response, Response::JoinPane(_))
+                .then(|| {
+                    join_layout_targets(
+                        &state,
+                        &source_window,
+                        &target_window,
+                        source_identity.as_ref(),
+                        target_identity.as_ref(),
+                    )
+                })
+                .unwrap_or_default();
             let effects = matches!(response, Response::JoinPane(_))
                 .then(|| effects.prepare_emitted(&mut state, &removed_sessions));
-            (response, effects, removed_sessions)
+            (response, effects, removed_sessions, layout_targets)
         };
 
         if let Some(effects) = effects {
             self.begin_pane_transfer_effects(&effects, &removed_sessions, &target_session_name)
                 .await;
             self.emit_prepared_unlinked_windows(&effects).await;
-            self.emit(LifecycleEvent::WindowLayoutChanged {
-                target: source_window.clone(),
-            })
-            .await;
-            if source_window != target_window {
-                self.emit(LifecycleEvent::WindowLayoutChanged {
-                    target: target_window,
-                })
-                .await;
+            for target in layout_targets {
+                self.emit(LifecycleEvent::WindowLayoutChanged { target })
+                    .await;
             }
             self.finish_pane_transfer_effects(effects, &removed_sessions, &target_session_name)
                 .await;
@@ -212,7 +277,7 @@ impl RequestHandler {
         let source_session_name = request.source.session_name().clone();
         let target_session_name = request.target.session_name().clone();
         let source_window =
-            WindowTarget::with_window(source_session_name, request.source.window_index());
+            WindowTarget::with_window(source_session_name.clone(), request.source.window_index());
         let target_window =
             WindowTarget::with_window(target_session_name.clone(), request.target.window_index());
         let source_window_effect = if source_window == target_window {
@@ -220,8 +285,10 @@ impl RequestHandler {
         } else {
             SourceWindowEffect::RemoveLinkedFamily
         };
-        let (response, effects, removed_sessions) = {
+        let (response, effects, removed_sessions, layout_targets) = {
             let mut state = self.state.lock().await;
+            let source_identity = PaneTransferWindowIdentity::capture(&state, &request.source);
+            let target_identity = PaneTransferWindowIdentity::capture(&state, &request.target);
             let effects =
                 PaneTransferEffects::capture(&state, &request.source, source_window_effect);
             let response = match state.move_pane(request) {
@@ -229,24 +296,29 @@ impl RequestHandler {
                 Err(error) => Response::Error(ErrorResponse { error }),
             };
             let removed_sessions = effects.removed_sessions(&state, &response);
+            let layout_targets = matches!(response, Response::MovePane(_))
+                .then(|| {
+                    join_layout_targets(
+                        &state,
+                        &source_window,
+                        &target_window,
+                        source_identity.as_ref(),
+                        target_identity.as_ref(),
+                    )
+                })
+                .unwrap_or_default();
             let effects = matches!(response, Response::MovePane(_))
                 .then(|| effects.prepare_emitted(&mut state, &removed_sessions));
-            (response, effects, removed_sessions)
+            (response, effects, removed_sessions, layout_targets)
         };
 
         if let Some(effects) = effects {
             self.begin_pane_transfer_effects(&effects, &removed_sessions, &target_session_name)
                 .await;
             self.emit_prepared_unlinked_windows(&effects).await;
-            self.emit(LifecycleEvent::WindowLayoutChanged {
-                target: source_window.clone(),
-            })
-            .await;
-            if source_window != target_window {
-                self.emit(LifecycleEvent::WindowLayoutChanged {
-                    target: target_window,
-                })
-                .await;
+            for target in layout_targets {
+                self.emit(LifecycleEvent::WindowLayoutChanged { target })
+                    .await;
             }
             self.finish_pane_transfer_effects(effects, &removed_sessions, &target_session_name)
                 .await;
@@ -259,9 +331,6 @@ impl RequestHandler {
         &self,
         request: rmux_proto::BreakPaneRequest,
     ) -> Response {
-        let source_session_name = request.source.session_name().clone();
-        let source_window =
-            WindowTarget::with_window(source_session_name, request.source.window_index());
         let target_session_name = request.target.as_ref().map_or_else(
             || request.source.session_name().clone(),
             |target| target.session_name().clone(),
@@ -269,8 +338,9 @@ impl RequestHandler {
         let print_target = request.print_target;
         let print_format = request.format.clone();
         let explicit_name = request.name.is_some();
-        let (response, effects, removed_sessions) = {
+        let (response, effects, removed_sessions, source_layout_target) = {
             let mut state = self.state.lock().await;
+            let source_window = BreakSourceWindowIdentity::capture(&state, &request);
             let effects = PaneTransferEffects::capture(
                 &state,
                 &request.source,
@@ -281,19 +351,25 @@ impl RequestHandler {
                 Err(error) => Response::Error(ErrorResponse { error }),
             };
             let removed_sessions = effects.removed_sessions(&state, &response);
+            let source_layout_target = match (&response, source_window) {
+                (Response::BreakPane(_), Some(source_window)) => {
+                    source_window.resolve_after_break(&state)
+                }
+                _ => None,
+            };
             let effects = matches!(response, Response::BreakPane(_))
                 .then(|| effects.prepare_emitted(&mut state, &removed_sessions));
-            (response, effects, removed_sessions)
+            (response, effects, removed_sessions, source_layout_target)
         };
 
         if let Some(effects) = effects {
             self.begin_pane_transfer_effects(&effects, &removed_sessions, &target_session_name)
                 .await;
             self.emit_prepared_unlinked_windows(&effects).await;
-            self.emit(LifecycleEvent::WindowLayoutChanged {
-                target: source_window.clone(),
-            })
-            .await;
+            if let Some(target) = source_layout_target {
+                self.emit(LifecycleEvent::WindowLayoutChanged { target })
+                    .await;
+            }
             if let Response::BreakPane(success) = &response {
                 let target_window = WindowTarget::with_window(
                     success.target.session_name().clone(),
@@ -304,12 +380,6 @@ impl RequestHandler {
                     target: Some(target_window.clone()),
                 })
                 .await;
-                if source_window != target_window {
-                    self.emit(LifecycleEvent::WindowLayoutChanged {
-                        target: target_window,
-                    })
-                    .await;
-                }
             }
             self.finish_pane_transfer_effects(effects, &removed_sessions, &target_session_name)
                 .await;
@@ -403,9 +473,64 @@ impl RequestHandler {
     }
 }
 
+fn swap_layout_targets(
+    state: &HandlerState,
+    source: &WindowTarget,
+    target: &WindowTarget,
+    source_identity: Option<&PaneTransferWindowIdentity>,
+    target_identity: Option<&PaneTransferWindowIdentity>,
+) -> Vec<WindowTarget> {
+    let resolved_target = target_identity
+        .and_then(|identity| identity.resolve(state))
+        .unwrap_or_else(|| target.clone());
+    if source_identity
+        .zip(target_identity)
+        .is_some_and(|(source, target)| source.window_id == target.window_id)
+    {
+        return vec![resolved_target];
+    }
+
+    let resolved_source = source_identity
+        .and_then(|identity| identity.resolve(state))
+        .unwrap_or_else(|| source.clone());
+    if source == target {
+        vec![resolved_target]
+    } else {
+        vec![resolved_source, resolved_target]
+    }
+}
+
+fn join_layout_targets(
+    state: &HandlerState,
+    source: &WindowTarget,
+    target: &WindowTarget,
+    source_identity: Option<&PaneTransferWindowIdentity>,
+    target_identity: Option<&PaneTransferWindowIdentity>,
+) -> Vec<WindowTarget> {
+    let resolved_target = target_identity
+        .and_then(|identity| identity.resolve(state))
+        .unwrap_or_else(|| target.clone());
+    let same_window_identity = source_identity
+        .zip(target_identity)
+        .is_some_and(|(source, target)| source.window_id == target.window_id);
+    let resolved_source = if same_window_identity {
+        resolved_target.clone()
+    } else {
+        source_identity
+            .and_then(|identity| identity.resolve(state))
+            .unwrap_or_else(|| resolved_target.clone())
+    };
+
+    if source == target {
+        vec![resolved_target]
+    } else {
+        vec![resolved_source, resolved_target]
+    }
+}
+
 fn unlinked_window_events(
     state: &HandlerState,
-    source: &rmux_proto::PaneTarget,
+    source: &PaneTarget,
     effect: SourceWindowEffect,
 ) -> Vec<LifecycleEvent> {
     let source_is_last_pane = state

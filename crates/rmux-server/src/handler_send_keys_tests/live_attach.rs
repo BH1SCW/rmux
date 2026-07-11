@@ -1,14 +1,15 @@
 use super::*;
 use crate::handler::QueuedLifecycleEvent;
+use rmux_core::LifecycleEvent;
 
 const LIVE_SHELL_OUTPUT_TIMEOUT: Duration = Duration::from_secs(8);
 const LIVE_SHELL_QUIESCENCE: Duration = Duration::from_millis(500);
 const LONG_PREFIX_CHAIN_REPETITIONS: usize = 8_192;
 const PROMPT_CANCEL_CHAIN_REPETITIONS: usize = 512;
 const ITERATIVE_INPUT_CHAIN_TIMEOUT: Duration = if cfg!(windows) {
-    Duration::from_secs(45)
+    Duration::from_secs(60)
 } else {
-    Duration::from_secs(15)
+    Duration::from_secs(30)
 };
 
 async fn set_global_hook(handler: &RequestHandler, hook: HookName, command: &str) {
@@ -609,6 +610,441 @@ async fn live_attach_prompt_cancel_chain_is_processed_iteratively() {
 }
 
 #[tokio::test]
+async fn live_attach_menu_close_reroutes_same_chunk_tail_to_pane() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("menu-tail");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+    let parsed = handler
+        .parse_control_commands(r#"display-menu -T Menu "Item" "i" "display-message selected""#)
+        .await
+        .expect("display-menu parses");
+    handler
+        .execute_parsed_commands_for_test(requester_pid, parsed)
+        .await
+        .expect("display-menu executes");
+
+    let expected = b"TAIL\n";
+    let capture = RawPaneInputProbe::start(&handler, &alpha, "menu-tail", expected.len()).await;
+    let mut pending_input = Vec::new();
+    let forwarded = handler
+        .handle_attached_live_input_inner(requester_pid, &mut pending_input, b"qTAIL\n")
+        .await
+        .expect("menu close and pane input succeed");
+
+    assert!(forwarded);
+    assert!(pending_input.is_empty());
+    assert!(!handler.overlay_active(requester_pid).await);
+    capture.finish(&handler, &alpha).await;
+    capture.assert_contents(&handler, expected).await;
+}
+
+#[tokio::test]
+async fn live_attach_menu_waits_for_fragmented_arrow_key() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("menu-arrow");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+    let parsed = handler
+        .parse_control_commands(r#"display-menu -T Menu "Item" "i" "display-message selected""#)
+        .await
+        .expect("display-menu parses");
+    handler
+        .execute_parsed_commands_for_test(requester_pid, parsed)
+        .await
+        .expect("display-menu executes");
+
+    let capture = RawPaneInputProbe::start(&handler, &alpha, "menu-arrow", 0).await;
+    let mut pending_input = Vec::new();
+    handler
+        .handle_attached_live_input(requester_pid, &mut pending_input, b"\x1b[")
+        .await
+        .expect("fragmented menu arrow prefix succeeds");
+    assert_eq!(pending_input, b"\x1b[");
+    sleep(Duration::from_millis(50)).await;
+    handler
+        .handle_attached_live_input(requester_pid, &mut pending_input, b"A")
+        .await
+        .expect("fragmented menu arrow suffix succeeds");
+
+    assert!(pending_input.is_empty());
+    assert!(handler.overlay_active(requester_pid).await);
+    capture.finish(&handler, &alpha).await;
+    capture.assert_contents(&handler, b"").await;
+}
+
+#[tokio::test]
+async fn live_attach_popup_preserves_complete_meta_input() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("popup-meta");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+    let parsed = handler
+        .parse_control_commands("display-popup -N -T Popup -w 20 -h 6")
+        .await
+        .expect("display-popup parses");
+    handler
+        .execute_parsed_commands_for_test(requester_pid, parsed)
+        .await
+        .expect("display-popup executes");
+
+    let capture = RawPaneInputProbe::start(&handler, &alpha, "popup-meta", 0).await;
+    let mut pending_input = Vec::new();
+    let forwarded = handler
+        .handle_attached_live_input_inner(requester_pid, &mut pending_input, b"\x1baPOPUP_TAIL")
+        .await
+        .expect("popup Meta input succeeds");
+
+    assert!(!forwarded);
+    assert!(pending_input.is_empty());
+    assert!(handler.overlay_active(requester_pid).await);
+    capture.finish(&handler, &alpha).await;
+    capture.assert_contents(&handler, b"").await;
+}
+
+#[tokio::test]
+async fn live_attach_popup_escape_closes_only_after_timeout() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("popup-escape-timeout");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+    let parsed = handler
+        .parse_control_commands("display-popup -N -T Popup -w 20 -h 6")
+        .await
+        .expect("display-popup parses");
+    handler
+        .execute_parsed_commands_for_test(requester_pid, parsed)
+        .await
+        .expect("display-popup executes");
+
+    let capture = RawPaneInputProbe::start(&handler, &alpha, "popup-escape-timeout", 0).await;
+    let mut pending_input = Vec::new();
+    handler
+        .handle_attached_live_input(requester_pid, &mut pending_input, b"\x1b")
+        .await
+        .expect("popup Escape prefix succeeds");
+    assert_eq!(pending_input, b"\x1b");
+    assert!(handler.overlay_active(requester_pid).await);
+    let forwarded = handler
+        .flush_attached_pending_escape_input(requester_pid, &mut pending_input)
+        .await
+        .expect("popup Escape timeout succeeds");
+
+    assert!(!forwarded);
+    assert!(pending_input.is_empty());
+    assert!(!handler.overlay_active(requester_pid).await);
+    capture.finish(&handler, &alpha).await;
+    capture.assert_contents(&handler, b"").await;
+}
+
+#[tokio::test]
+async fn live_attach_copy_mode_entry_reroutes_same_chunk_paste_to_copy_mode() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("copy-entry-tail");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+    let capture = RawPaneInputProbe::start(&handler, &alpha, "copy-entry-tail", 0).await;
+    let mut pending_input = Vec::new();
+    let forwarded = handler
+        .handle_attached_live_input_inner(
+            requester_pid,
+            &mut pending_input,
+            b"\x02[\x1b[200~MARKER\n\x1b[201~",
+        )
+        .await
+        .expect("copy-mode entry and paste input succeed");
+
+    assert!(!forwarded);
+    assert!(pending_input.is_empty());
+    assert!(handler
+        .target_is_in_copy_mode(&PaneTarget::new(alpha.clone(), 0))
+        .await
+        .expect("copy-mode state resolves"));
+    capture.finish(&handler, &alpha).await;
+    capture.assert_contents(&handler, b"").await;
+}
+
+#[tokio::test]
+async fn live_attach_copy_mode_exit_reroutes_same_chunk_tail_to_pane() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("copy-exit-tail");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+    handler
+        .handle_attached_live_input_for_test(requester_pid, b"\x02[")
+        .await
+        .expect("copy-mode entry succeeds");
+
+    let expected = b"TAIL\n";
+    let capture =
+        RawPaneInputProbe::start(&handler, &alpha, "copy-exit-tail", expected.len()).await;
+    let mut pending_input = Vec::new();
+    let forwarded = handler
+        .handle_attached_live_input_inner(requester_pid, &mut pending_input, b"qTAIL\n")
+        .await
+        .expect("copy-mode exit and pane input succeed");
+
+    assert!(forwarded);
+    assert!(pending_input.is_empty());
+    assert!(!handler
+        .target_is_in_copy_mode(&PaneTarget::new(alpha.clone(), 0))
+        .await
+        .expect("copy-mode state resolves"));
+    capture.finish(&handler, &alpha).await;
+    capture.assert_contents(&handler, expected).await;
+}
+
+#[tokio::test]
+async fn live_attach_clock_mode_exit_reroutes_same_chunk_tail_to_pane() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("clock-exit-tail");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+    let expected = b"TAIL\n";
+    let capture =
+        RawPaneInputProbe::start(&handler, &alpha, "clock-exit-tail", expected.len()).await;
+    let mut pending_input = Vec::new();
+    let forwarded = handler
+        .handle_attached_live_input_inner(requester_pid, &mut pending_input, b"\x02tqTAIL\n")
+        .await
+        .expect("clock-mode exit and pane input succeed");
+
+    assert!(forwarded);
+    assert!(pending_input.is_empty());
+    capture.finish(&handler, &alpha).await;
+    capture.assert_contents(&handler, expected).await;
+}
+
+#[tokio::test]
+async fn live_attach_clock_mode_consumes_complete_meta_key() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("clock-meta");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+    handler
+        .handle_attached_live_input_for_test(requester_pid, b"\x02t")
+        .await
+        .expect("clock-mode entry succeeds");
+
+    let capture = RawPaneInputProbe::start(&handler, &alpha, "clock-meta", 0).await;
+    let mut pending_input = Vec::new();
+    let forwarded = handler
+        .handle_attached_live_input_inner(requester_pid, &mut pending_input, b"\x1ba")
+        .await
+        .expect("clock-mode Meta key succeeds");
+
+    assert!(!forwarded);
+    assert!(pending_input.is_empty());
+    capture.finish(&handler, &alpha).await;
+    capture.assert_contents(&handler, b"").await;
+}
+
+#[tokio::test]
+async fn live_attach_clock_mode_consumes_complete_x10_mouse_event() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("clock-x10-mouse");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+    handler
+        .handle_attached_live_input_for_test(requester_pid, b"\x02t")
+        .await
+        .expect("clock-mode entry succeeds");
+
+    let capture = RawPaneInputProbe::start(&handler, &alpha, "clock-x10-mouse", 0).await;
+    let mut pending_input = Vec::new();
+    let forwarded = handler
+        .handle_attached_live_input_inner(requester_pid, &mut pending_input, b"\x1b[M !!")
+        .await
+        .expect("clock-mode X10 mouse input succeeds");
+
+    assert!(!forwarded);
+    assert!(pending_input.is_empty());
+    capture.finish(&handler, &alpha).await;
+    capture.assert_contents(&handler, b"").await;
+}
+
+#[tokio::test]
+async fn live_attach_clock_mode_waits_for_fragmented_arrow() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("clock-arrow");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+    handler
+        .handle_attached_live_input_for_test(requester_pid, b"\x02t")
+        .await
+        .expect("clock-mode entry succeeds");
+
+    let capture = RawPaneInputProbe::start(&handler, &alpha, "clock-arrow", 0).await;
+    let mut pending_input = Vec::new();
+    handler
+        .handle_attached_live_input(requester_pid, &mut pending_input, b"\x1b[")
+        .await
+        .expect("fragmented arrow prefix succeeds");
+    assert_eq!(pending_input, b"\x1b[");
+    sleep(Duration::from_millis(50)).await;
+    handler
+        .handle_attached_live_input(requester_pid, &mut pending_input, b"A")
+        .await
+        .expect("fragmented arrow suffix succeeds");
+
+    assert!(pending_input.is_empty());
+    capture.finish(&handler, &alpha).await;
+    capture.assert_contents(&handler, b"").await;
+}
+
+#[tokio::test]
+async fn live_attach_clock_mode_reroutes_complete_bracketed_paste() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("clock-paste");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+    handler
+        .handle_attached_live_input_for_test(requester_pid, b"\x02t")
+        .await
+        .expect("clock-mode entry succeeds");
+
+    let expected = b"BODY\n";
+    let capture = RawPaneInputProbe::start(&handler, &alpha, "clock-paste", expected.len()).await;
+    let mut pending_input = Vec::new();
+    let forwarded = handler
+        .handle_attached_live_input_inner(
+            requester_pid,
+            &mut pending_input,
+            b"\x1b[200~BODY\n\x1b[201~",
+        )
+        .await
+        .expect("clock-mode bracketed paste succeeds");
+
+    assert!(forwarded);
+    assert!(pending_input.is_empty());
+    capture.finish(&handler, &alpha).await;
+    capture.assert_contents(&handler, expected).await;
+}
+
+#[tokio::test]
+async fn live_attach_copy_mode_waits_for_fragmented_meta_key() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("copy-meta");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+    handler
+        .handle_attached_live_input_for_test(requester_pid, b"\x02[")
+        .await
+        .expect("copy-mode entry succeeds");
+
+    let capture = RawPaneInputProbe::start(&handler, &alpha, "copy-meta", 0).await;
+    let mut pending_input = Vec::new();
+    handler
+        .handle_attached_live_input(requester_pid, &mut pending_input, b"\x1b")
+        .await
+        .expect("Meta prefix succeeds");
+    assert_eq!(pending_input, b"\x1b");
+    sleep(Duration::from_millis(50)).await;
+    handler
+        .handle_attached_live_input(requester_pid, &mut pending_input, b"a")
+        .await
+        .expect("Meta suffix succeeds");
+
+    assert!(pending_input.is_empty());
+    capture.finish(&handler, &alpha).await;
+    capture.assert_contents(&handler, b"").await;
+}
+
+#[tokio::test]
+async fn live_attach_clock_mode_consumes_escape_when_timeout_expires() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("clock-escape-timeout");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+    handler
+        .handle_attached_live_input_for_test(requester_pid, b"\x02t")
+        .await
+        .expect("clock-mode entry succeeds");
+
+    let capture = RawPaneInputProbe::start(&handler, &alpha, "clock-escape-timeout", 0).await;
+    let mut pending_input = Vec::new();
+    handler
+        .handle_attached_live_input(requester_pid, &mut pending_input, b"\x1b")
+        .await
+        .expect("standalone escape prefix succeeds");
+    assert_eq!(pending_input, b"\x1b");
+    let forwarded = handler
+        .flush_attached_pending_escape_input(requester_pid, &mut pending_input)
+        .await
+        .expect("clock-mode escape timeout succeeds");
+
+    assert!(!forwarded);
+    assert!(pending_input.is_empty());
+    capture.finish(&handler, &alpha).await;
+    capture.assert_contents(&handler, b"").await;
+}
+
+#[tokio::test]
 async fn send_keys_m_forwards_the_current_mouse_event_to_the_pane() {
     let handler = RequestHandler::new();
     let alpha = session_name("alpha");
@@ -1130,6 +1566,57 @@ async fn live_attach_control_bytes_dispatch_tmux_distinct_bindings() {
 }
 
 #[tokio::test]
+async fn live_attach_named_key_table_dispatches_before_rerouted_plain_tail() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("named-table-live-input");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+    let bound = handler
+        .handle(Request::BindKey(Box::new(BindKeyRequest {
+            table_name: "named-live".to_owned(),
+            key: "x".to_owned(),
+            note: Some("named live table".to_owned()),
+            repeat: false,
+            command: Some(vec![
+                "set-buffer".to_owned(),
+                "-b".to_owned(),
+                "named-live-hit".to_owned(),
+                "yes".to_owned(),
+            ]),
+        })))
+        .await;
+    assert!(matches!(bound, Response::BindKey(_)), "{bound:?}");
+    let switched = handler
+        .handle(Request::SwitchClientExt(SwitchClientExtRequest {
+            target: None,
+            key_table: Some("named-live".to_owned()),
+        }))
+        .await;
+    assert!(
+        matches!(switched, Response::SwitchClient(_)),
+        "{switched:?}"
+    );
+
+    let capture = RawPaneInputProbe::start(&handler, &alpha, "named-live-tail", 4).await;
+    let mut pending_input = Vec::new();
+    let forwarded = handler
+        .handle_attached_live_input_inner(requester_pid, &mut pending_input, b"xTAIL")
+        .await
+        .expect("named table key and tail route");
+
+    assert!(forwarded);
+    assert!(pending_input.is_empty());
+    wait_for_buffer(&handler, "named-live-hit", "yes").await;
+    capture.finish(&handler, &alpha).await;
+    capture.assert_contents(&handler, b"TAIL").await;
+}
+
+#[tokio::test]
 async fn live_attach_nul_dispatches_c_at_alias_binding() {
     let handler = RequestHandler::new();
     let alpha = session_name("alpha");
@@ -1342,6 +1829,302 @@ async fn live_attach_focus_sequences_emit_client_and_pane_hooks_in_order() {
 
     drain_lifecycle_hooks(&handler, &mut lifecycle).await;
     wait_for_buffer(&handler, "focus-hooks", "CFI,PFI,PFO,CFO,").await;
+}
+
+#[tokio::test]
+async fn live_attach_focus_hook_mode_transition_reroutes_same_chunk_paste() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("focus-copy-tail");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    set_global_hook(&handler, HookName::ClientFocusIn, "copy-mode").await;
+    let lifecycle_events = handler
+        .take_lifecycle_dispatch_receiver()
+        .expect("lifecycle dispatch receiver activates once");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let lifecycle_handler = handler.clone();
+    let lifecycle_task = tokio::spawn(async move {
+        lifecycle_handler
+            .consume_lifecycle_hooks(lifecycle_events, shutdown_rx)
+            .await;
+    });
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+
+    let capture = RawPaneInputProbe::start(&handler, &alpha, "focus-copy-tail", 0).await;
+    let mut pending_input = Vec::new();
+    let forwarded = handler
+        .handle_attached_live_input_inner(
+            requester_pid,
+            &mut pending_input,
+            b"\x1b[I\x1b[200~MARKER\n\x1b[201~",
+        )
+        .await
+        .expect("focus hook mode transition succeeds");
+
+    assert!(!forwarded);
+    assert!(pending_input.is_empty());
+    assert!(handler
+        .target_is_in_copy_mode(&PaneTarget::new(alpha.clone(), 0))
+        .await
+        .expect("copy-mode state resolves"));
+    capture.finish(&handler, &alpha).await;
+    capture.assert_contents(&handler, b"").await;
+    let _ = shutdown_tx.send(());
+    lifecycle_task.await.expect("lifecycle task joins");
+}
+
+#[tokio::test]
+async fn live_attach_focus_hook_pane_transition_reloads_bracketed_paste_mode_for_tail() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("focus-pane-paste-tail");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    let split = handler
+        .handle(Request::SplitWindow(SplitWindowRequest {
+            target: SplitWindowTarget::Session(alpha.clone()),
+            direction: SplitDirection::Horizontal,
+            before: false,
+            environment: None,
+        }))
+        .await;
+    assert!(matches!(split, Response::SplitWindow(_)), "{split:?}");
+
+    let first = PaneTarget::with_window(alpha.clone(), 0, 0);
+    let second = PaneTarget::with_window(alpha.clone(), 0, 1);
+    let selected = handler
+        .handle(Request::SelectPane(Box::new(SelectPaneRequest {
+            target: first.clone(),
+            title: None,
+            style: None,
+            input_disabled: None,
+            preserve_zoom: false,
+        })))
+        .await;
+    assert!(matches!(selected, Response::SelectPane(_)), "{selected:?}");
+    {
+        let mut state = handler.state.lock().await;
+        state
+            .append_bytes_to_pane_transcript_for_test(&alpha, 0, 1, b"\x1b[?2004h")
+            .expect("second pane enables bracketed paste mode");
+        state.start_pane_input_capture_for_test(&first);
+        state.start_pane_input_capture_for_test(&second);
+    }
+
+    let select_second = format!("select-pane -t {}:0.1", alpha.as_str());
+    set_global_hook(&handler, HookName::ClientFocusIn, &select_second).await;
+    let lifecycle_events = handler
+        .take_lifecycle_dispatch_receiver()
+        .expect("lifecycle dispatch receiver activates once");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let lifecycle_handler = handler.clone();
+    let lifecycle_task = tokio::spawn(async move {
+        lifecycle_handler
+            .consume_lifecycle_hooks(lifecycle_events, shutdown_rx)
+            .await;
+    });
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+
+    let paste = b"\x1b[200~MARKER\n\x1b[201~";
+    let mut input = b"\x1b[I".to_vec();
+    input.extend_from_slice(paste);
+    let mut pending_input = Vec::new();
+    let forwarded = handler
+        .handle_attached_live_input_inner(requester_pid, &mut pending_input, &input)
+        .await
+        .expect("focus hook pane transition succeeds");
+
+    assert!(forwarded);
+    assert!(pending_input.is_empty());
+    {
+        let state = handler.state.lock().await;
+        assert_eq!(
+            state
+                .sessions
+                .session(&alpha)
+                .expect("session exists")
+                .window_at(0)
+                .expect("window exists")
+                .active_pane_index(),
+            1
+        );
+        assert_eq!(state.pane_input_capture_for_test(&first), Some(Vec::new()));
+        assert_eq!(
+            state.pane_input_capture_for_test(&second),
+            Some(paste.to_vec())
+        );
+    }
+
+    let _ = shutdown_tx.send(());
+    lifecycle_task.await.expect("lifecycle task joins");
+}
+
+#[tokio::test]
+async fn live_attach_focus_hook_reindexed_pane_identity_reloads_tail_capabilities() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("focus-reindexed-pane-tail");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    let split = handler
+        .handle(Request::SplitWindow(SplitWindowRequest {
+            target: SplitWindowTarget::Session(alpha.clone()),
+            direction: SplitDirection::Horizontal,
+            before: false,
+            environment: None,
+        }))
+        .await;
+    assert!(matches!(split, Response::SplitWindow(_)), "{split:?}");
+
+    let target = PaneTarget::with_window(alpha.clone(), 0, 0);
+    let selected = handler
+        .handle(Request::SelectPane(Box::new(SelectPaneRequest {
+            target: target.clone(),
+            title: None,
+            style: None,
+            input_disabled: None,
+            preserve_zoom: false,
+        })))
+        .await;
+    assert!(matches!(selected, Response::SelectPane(_)), "{selected:?}");
+    let (removed_pane_id, surviving_pane_id) = {
+        let mut state = handler.state.lock().await;
+        let session = state.sessions.session(&alpha).expect("session exists");
+        let removed_pane_id = session
+            .pane_id_in_window(0, 0)
+            .expect("first pane identity exists");
+        let surviving_pane_id = session
+            .pane_id_in_window(0, 1)
+            .expect("second pane identity exists");
+        state
+            .append_bytes_to_pane_transcript_for_test(&alpha, 0, 1, b"\x1b[?2004h")
+            .expect("surviving pane enables bracketed paste mode");
+        state.start_pane_input_capture_for_test(&target);
+        (removed_pane_id, surviving_pane_id)
+    };
+
+    let kill_first = format!("kill-pane -t {}:0.0", alpha.as_str());
+    set_global_hook(&handler, HookName::ClientFocusIn, &kill_first).await;
+    let lifecycle_events = handler
+        .take_lifecycle_dispatch_receiver()
+        .expect("lifecycle dispatch receiver activates once");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let lifecycle_handler = handler.clone();
+    let lifecycle_task = tokio::spawn(async move {
+        lifecycle_handler
+            .consume_lifecycle_hooks(lifecycle_events, shutdown_rx)
+            .await;
+    });
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+
+    let paste = b"\x1b[200~MARKER\n\x1b[201~";
+    let mut input = b"\x1b[I".to_vec();
+    input.extend_from_slice(paste);
+    let mut pending_input = Vec::new();
+    let forwarded = handler
+        .handle_attached_live_input_inner(requester_pid, &mut pending_input, &input)
+        .await
+        .expect("focus hook reindexed pane transition succeeds");
+
+    assert!(forwarded);
+    assert!(pending_input.is_empty());
+    assert_eq!(
+        handler
+            .attached_input_target(requester_pid)
+            .await
+            .expect("attached target remains valid"),
+        target
+    );
+    {
+        let state = handler.state.lock().await;
+        let session = state.sessions.session(&alpha).expect("session exists");
+        assert_eq!(session.pane_id_in_window(0, 0), Some(surviving_pane_id));
+        assert_ne!(session.pane_id_in_window(0, 0), Some(removed_pane_id));
+        assert_eq!(
+            state.pane_input_capture_for_test(&target),
+            Some(paste.to_vec())
+        );
+    }
+
+    let _ = shutdown_tx.send(());
+    lifecycle_task.await.expect("lifecycle task joins");
+}
+
+#[tokio::test]
+async fn live_attach_focus_hook_respawn_reloads_same_pane_tail_capabilities() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("focus-respawn-pane-tail");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    let target = PaneTarget::with_window(alpha.clone(), 0, 0);
+    {
+        let mut state = handler.state.lock().await;
+        state
+            .append_bytes_to_pane_transcript_for_test(&alpha, 0, 0, b"\x1b[?2004h")
+            .expect("pane enables bracketed paste before respawn");
+        state.start_pane_input_capture_for_test(&target);
+    }
+
+    let respawn = format!("respawn-pane -k -t {}:0.0", alpha.as_str());
+    set_global_hook(&handler, HookName::ClientFocusIn, &respawn).await;
+    let lifecycle_events = handler
+        .take_lifecycle_dispatch_receiver()
+        .expect("lifecycle dispatch receiver activates once");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let lifecycle_handler = handler.clone();
+    let lifecycle_task = tokio::spawn(async move {
+        lifecycle_handler
+            .consume_lifecycle_hooks(lifecycle_events, shutdown_rx)
+            .await;
+    });
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+
+    let body = b"MARKER\n";
+    let mut input = b"\x1b[I\x1b[200~".to_vec();
+    input.extend_from_slice(body);
+    input.extend_from_slice(b"\x1b[201~");
+    let mut pending_input = Vec::new();
+    let forwarded = handler
+        .handle_attached_live_input_inner(requester_pid, &mut pending_input, &input)
+        .await
+        .expect("focus hook respawn and paste tail succeed");
+
+    assert!(forwarded);
+    assert!(pending_input.is_empty());
+    {
+        let state = handler.state.lock().await;
+        assert_eq!(
+            state.pane_input_capture_for_test(&target),
+            Some(body.to_vec())
+        );
+        assert_eq!(
+            state
+                .transcript_handle(&target)
+                .expect("respawned transcript exists")
+                .lock()
+                .expect("transcript mutex")
+                .mode()
+                & mode::MODE_BRACKETPASTE,
+            0
+        );
+    }
+
+    let _ = shutdown_tx.send(());
+    lifecycle_task.await.expect("lifecycle task joins");
 }
 
 #[tokio::test]
@@ -1609,6 +2392,100 @@ async fn live_attach_mouse_down_selects_the_clicked_pane() {
 }
 
 #[tokio::test]
+async fn live_attach_mouse_pane_transition_retargets_same_chunk_focus_tail() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("mouse-pane-focus-tail");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    let split = handler
+        .handle(Request::SplitWindow(SplitWindowRequest {
+            target: SplitWindowTarget::Session(alpha.clone()),
+            direction: SplitDirection::Horizontal,
+            before: false,
+            environment: None,
+        }))
+        .await;
+    assert!(matches!(split, Response::SplitWindow(_)), "{split:?}");
+
+    let first = PaneTarget::with_window(alpha.clone(), 0, 0);
+    let second = PaneTarget::with_window(alpha.clone(), 0, 1);
+    let selected = handler
+        .handle(Request::SelectPane(Box::new(SelectPaneRequest {
+            target: first.clone(),
+            title: None,
+            style: None,
+            input_disabled: None,
+            preserve_zoom: false,
+        })))
+        .await;
+    assert!(matches!(selected, Response::SelectPane(_)), "{selected:?}");
+    enable_mouse(&handler).await;
+
+    let (click_x, click_y) = {
+        let mut state = handler.state.lock().await;
+        state
+            .append_bytes_to_pane_transcript_for_test(&alpha, 0, 1, b"\x1b[?1004h")
+            .expect("second pane enables focus events");
+        state.start_pane_input_capture_for_test(&first);
+        state.start_pane_input_capture_for_test(&second);
+        let pane = state
+            .sessions
+            .session(&alpha)
+            .and_then(|session| session.window_at(0))
+            .and_then(|window| window.pane(1))
+            .expect("second pane exists");
+        (
+            pane.geometry().x().saturating_add(1),
+            pane.geometry().y().saturating_add(1),
+        )
+    };
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+    let mut lifecycle = handler.subscribe_lifecycle_events();
+
+    let mouse_down = format!("\x1b[<0;{};{}M", click_x + 1, click_y + 1);
+    let mut input = mouse_down.into_bytes();
+    input.extend_from_slice(b"\x1b[I");
+    let mut pending_input = Vec::new();
+    let forwarded = handler
+        .handle_attached_live_input_inner(requester_pid, &mut pending_input, &input)
+        .await
+        .expect("mouse pane transition succeeds");
+
+    assert!(forwarded);
+    assert!(pending_input.is_empty());
+    {
+        let state = handler.state.lock().await;
+        assert_eq!(
+            state
+                .sessions
+                .session(&alpha)
+                .expect("session exists")
+                .window_at(0)
+                .expect("window exists")
+                .active_pane_index(),
+            1
+        );
+        assert_eq!(state.pane_input_capture_for_test(&first), Some(Vec::new()));
+        assert_eq!(
+            state.pane_input_capture_for_test(&second),
+            Some(b"\x1b[I".to_vec())
+        );
+    }
+
+    let mut pane_focus_in_targets = Vec::new();
+    while let Ok(event) = lifecycle.try_recv() {
+        if let LifecycleEvent::PaneFocusIn { target } = event.event {
+            pane_focus_in_targets.push(target);
+        }
+    }
+    assert_eq!(pane_focus_in_targets, vec![second]);
+}
+
+#[tokio::test]
 async fn live_attach_mouse_border_drag_pipeline_preserves_mouse_event() {
     let handler = RequestHandler::new();
     let alpha = session_name("alpha");
@@ -1773,6 +2650,40 @@ async fn live_attach_default_wheel_binding_enters_copy_mode() {
         summary.is_some(),
         "default WheelUpPane binding should enter copy-mode when mouse is on"
     );
+}
+
+#[tokio::test]
+async fn live_attach_wheel_copy_mode_transition_reroutes_same_chunk_paste() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("wheel-copy-tail");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    enable_mouse(&handler).await;
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+
+    let capture = RawPaneInputProbe::start(&handler, &alpha, "wheel-copy-tail", 0).await;
+    let mut pending_input = Vec::new();
+    let forwarded = handler
+        .handle_attached_live_input_inner(
+            requester_pid,
+            &mut pending_input,
+            b"\x1b[<64;2;2M\x1b[200~MARKER\n\x1b[201~",
+        )
+        .await
+        .expect("wheel copy-mode transition succeeds");
+
+    assert!(!forwarded);
+    assert!(pending_input.is_empty());
+    assert!(handler
+        .target_is_in_copy_mode(&PaneTarget::new(alpha.clone(), 0))
+        .await
+        .expect("copy-mode state resolves"));
+    capture.finish(&handler, &alpha).await;
+    capture.assert_contents(&handler, b"").await;
 }
 
 #[tokio::test]

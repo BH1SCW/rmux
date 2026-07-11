@@ -1679,6 +1679,68 @@ async fn silence_monitor_sets_flags_after_idle() {
 }
 
 #[tokio::test]
+async fn grouped_window_silence_option_synchronizes_runtime_timers_for_every_alias() {
+    let handler = RequestHandler::new();
+    let owner = create_quiet_session(&handler, "silence-group-owner").await;
+    let peer = session_name("silence-group-peer");
+    let response = handler
+        .handle(Request::NewSessionExt(Box::new(NewSessionExtRequest {
+            session_name: Some(peer.clone()),
+            working_directory: None,
+            detached: true,
+            size: Some(TerminalSize { cols: 80, rows: 24 }),
+            environment: None,
+            group_target: Some(owner.clone()),
+            attach_if_exists: false,
+            detach_other_clients: false,
+            kill_other_clients: false,
+            flags: None,
+            window_name: None,
+            print_session_info: false,
+            print_format: None,
+            command: None,
+            process_command: None,
+            client_environment: None,
+            skip_environment_update: false,
+        })))
+        .await;
+    assert!(matches!(response, Response::NewSession(_)));
+
+    set_option(
+        &handler,
+        ScopeSelector::Window(WindowTarget::with_window(peer.clone(), 0)),
+        OptionName::MonitorSilence,
+        "1",
+    )
+    .await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let both_silent = {
+            let state = handler.state.lock().await;
+            [owner.clone(), peer.clone()]
+                .into_iter()
+                .all(|session_name| {
+                    state
+                        .sessions
+                        .session(&session_name)
+                        .expect("group member exists")
+                        .winlink_alert_flags(0)
+                        .contains(WINLINK_SILENCE)
+                })
+        };
+        if both_silent {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "monitor-silence timer must fire for every grouped window alias"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
 async fn show_messages_formats_log_and_terminal_info_and_prunes_to_limit() {
     let handler = RequestHandler::new();
     let session = create_session(&handler, "messages").await;

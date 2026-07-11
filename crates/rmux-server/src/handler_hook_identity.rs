@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use rmux_core::{HookBindingView, HookScopeIdentity, LifecycleEvent, PaneId, WindowId};
-use rmux_proto::{HookName, PaneTarget, RmuxError, ScopeSelector, WindowTarget};
+use rmux_proto::{HookName, PaneTarget, RmuxError, ScopeSelector, Target, WindowTarget};
 
 use crate::pane_terminals::{session_not_found, HandlerState};
 
@@ -67,6 +67,35 @@ pub(in crate::handler) fn resolve_hook_scope_identity(
     }
 }
 
+pub(in crate::handler) fn resolve_hook_scope_identity_for_hook(
+    state: &HandlerState,
+    scope: &ScopeSelector,
+    hook: HookName,
+) -> Result<HookScopeIdentity, RmuxError> {
+    let natural_scope = match scope {
+        ScopeSelector::Global => ScopeSelector::Global,
+        ScopeSelector::Session(session_name) => {
+            let session = state
+                .sessions
+                .session(session_name)
+                .ok_or_else(|| session_not_found(session_name))?;
+            rmux_core::hook_natural_scope_for_session_target(
+                hook,
+                session_name.clone(),
+                session.active_window_index(),
+                session.active_pane_index(),
+            )
+        }
+        ScopeSelector::Window(target) => {
+            rmux_core::hook_explicit_scope_for_target(hook, Target::Window(target.clone()))
+        }
+        ScopeSelector::Pane(target) => {
+            rmux_core::hook_explicit_scope_for_target(hook, Target::Pane(target.clone()))
+        }
+    };
+    resolve_hook_scope_identity(state, &natural_scope)
+}
+
 pub(in crate::handler) fn lifecycle_hook_scope_identity(
     state: &HandlerState,
     scope: &ScopeSelector,
@@ -95,7 +124,10 @@ pub(in crate::handler) fn hook_bindings_view(
     scope: &ScopeSelector,
     hook: Option<HookName>,
 ) -> Result<Vec<HookBindingView>, RmuxError> {
-    let identity = resolve_hook_scope_identity(state, scope)?;
+    let identity = match hook {
+        Some(hook) => resolve_hook_scope_identity_for_hook(state, scope, hook)?,
+        None => resolve_hook_scope_identity(state, scope)?,
+    };
     Ok(state.hooks.bindings_view_with_identity(&identity, hook))
 }
 

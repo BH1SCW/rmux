@@ -76,6 +76,7 @@ impl HandlerState {
                 state.sync_pane_lifecycle_dimensions_for_session(&session_name);
                 state.synchronize_grouped_transfer_windows(
                     &session_name,
+                    None,
                     &[source.window_index(), target.window_index()],
                 )?;
                 state.rekey_and_synchronize_pane_options_after_session_change(
@@ -163,6 +164,7 @@ impl HandlerState {
                 state.sync_pane_lifecycle_dimensions_for_session(&session_name);
                 state.synchronize_grouped_transfer_windows(
                     &session_name,
+                    None,
                     &[request.source.window_index(), request.target.window_index()],
                 )?;
                 state.rekey_and_synchronize_pane_options_after_session_change(
@@ -288,12 +290,17 @@ impl HandlerState {
                 state.sync_pane_lifecycle_dimensions_for_session(&session_name);
                 let mut affected_window_indexes = index_map.values().copied().collect::<Vec<_>>();
                 affected_window_indexes.push(response.target.window_index());
+                let mutated_source_window_index = index_map
+                    .get(&request.source.window_index())
+                    .copied()
+                    .unwrap_or_else(|| request.source.window_index());
                 state.synchronize_grouped_window_options_from(
                     &session_name,
                     &affected_window_indexes,
                 );
                 state.synchronize_grouped_transfer_windows(
                     &session_name,
+                    Some(mutated_source_window_index),
                     &affected_window_indexes,
                 )?;
                 state.rekey_and_synchronize_pane_options_after_session_change(
@@ -311,10 +318,14 @@ impl HandlerState {
     fn synchronize_grouped_transfer_windows(
         &mut self,
         session_name: &SessionName,
+        source_window_index: Option<u32>,
         window_indexes: &[u32],
     ) -> Result<(), RmuxError> {
         let mut affected_sessions = HashSet::new();
-        for window_index in window_indexes.iter().copied().collect::<BTreeSet<_>>() {
+        let mut ordered_indexes = window_indexes.iter().copied().collect::<BTreeSet<_>>();
+        let source_window_index =
+            source_window_index.filter(|window_index| ordered_indexes.remove(window_index));
+        for window_index in source_window_index.into_iter().chain(ordered_indexes) {
             if self
                 .sessions
                 .session(session_name)

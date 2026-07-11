@@ -22,7 +22,7 @@ const ATTACH_INTERACTIVE_OUTPUT_WINDOW: Duration = Duration::from_millis(250);
 const ATTACH_EXIT_OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 #[cfg(any(unix, windows))]
 const ATTACH_INPUT_STACK_PAYLOAD: usize = 1024;
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 const MAX_PREDICTED_LOCAL_ECHO_BYTES: usize = 16;
 #[cfg(unix)]
 const PREDICTED_LOCAL_ECHO_TIMEOUT: Duration = Duration::from_millis(250);
@@ -1786,35 +1786,7 @@ async fn process_attach_data_payload(
         pending_input.clear();
         return Ok(false);
     }
-    #[cfg(windows)]
-    {
-        let _ = stream;
-        let _ = current_target;
-    }
-    #[cfg(unix)]
-    if let Some(current_target) = current_target {
-        if let Some(master) = current_target.pane_master.as_ref() {
-            if let Some(forwarded) = live_input
-                .handler
-                .try_forward_plain_attached_bytes_to_current_pane_fast(
-                    live_input.attach_pid,
-                    pending_input,
-                    bytes,
-                    &current_target.input_target,
-                    master,
-                    active_emit_cache,
-                )
-                .await?
-            {
-                if forwarded {
-                    let echo_enabled = master.local_echo_enabled().unwrap_or(false);
-                    maybe_emit_predicted_local_echo(stream, current_target, echo_enabled, bytes)
-                        .await?;
-                    return Ok(true);
-                }
-            }
-        }
-    }
+    let _ = (stream, current_target);
     live_input
         .handler
         .handle_attached_live_input_with_active_cache(
@@ -1826,42 +1798,12 @@ async fn process_attach_data_payload(
         .await
 }
 
-#[cfg(unix)]
-async fn maybe_emit_predicted_local_echo(
-    stream: &AttachTransport,
-    current_target: &mut types::OpenAttachTarget,
-    echo_enabled: bool,
-    bytes: &[u8],
-) -> io::Result<()> {
-    let prefix_len = predictable_local_echo_prefix_len(bytes);
-    expire_stale_predicted_echo(current_target);
-    if prefix_len == 0 || !current_target.predicted_echo.is_empty() || !echo_enabled {
-        return Ok(());
-    }
-    let bytes = &bytes[..prefix_len];
-
-    let Some(frame) = current_target.live_pane.as_ref().and_then(|pane| {
-        if pane.can_forward_plain_bytes(bytes) {
-            Some(bytes.to_vec())
-        } else {
-            pane.positioned_plain_echo_frame(bytes)
-        }
-    }) else {
-        return Ok(());
-    };
-
-    emit_attach_bytes(stream, &frame).await?;
-    current_target.predicted_echo.extend(bytes.iter().copied());
-    current_target.predicted_echo_started_at = Some(Instant::now());
-    Ok(())
-}
-
 #[cfg(all(test, unix))]
 fn is_predictable_local_echo(bytes: &[u8]) -> bool {
     predictable_local_echo_prefix_len(bytes) == bytes.len()
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 fn predictable_local_echo_prefix_len(bytes: &[u8]) -> usize {
     let printable_prefix = bytes
         .iter()
