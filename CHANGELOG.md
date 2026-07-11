@@ -43,6 +43,16 @@
   [ledger entry C-D50](docs/compat/tmux-3.7-divergences.md) and backed by
   [emulator reply tests](crates/rmux-core/src/input/tests/osc_dcs_misc.rs)
   (contributed by @nymph-ai).
+- Enables mouse reporting and bracketed paste on any VT outer terminal for a
+  Windows attach client, not only Windows Terminal: a session reached over a
+  non-`WT_SESSION` VT outer (OpenSSH-into-Windows, WezTerm, Alacritty, the VS
+  Code terminal) now drives the outer's mouse and bracketed-paste modes the
+  way tmux does on an xterm-like terminal, with no host-brand gating
+  (issue #93), backed by
+  [client capability tests](src/client_terminal.rs),
+  [daemon capability tests](crates/rmux-server/src/handler_client_runtime.rs),
+  and
+  [outer-terminal attach-sequence tests](crates/rmux-server/src/outer_terminal/tests.rs).
 - Ships a Windows installer that preserves the tiny/libexec package layout:
   `install.ps1` in the release zip and `scripts/install-windows.ps1` verify
   the release checksum, install the private helper before the public
