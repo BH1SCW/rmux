@@ -115,8 +115,8 @@ impl RequestHandler {
         client_name: Option<String>,
     ) -> HandleOutcome {
         match (request, client_name) {
-            (Request::RunShell(request), Some(client_name)) => HandleOutcome::response(
-                self.handle_run_shell_with_client_name(requester_pid, *request, Some(client_name))
+            (Request::RunShell(request), client_name) => HandleOutcome::response(
+                self.handle_run_shell_with_client_name(requester_pid, *request, client_name)
                     .await,
             ),
             (Request::IfShell(request), Some(client_name)) => HandleOutcome::response(
@@ -614,6 +614,14 @@ fn request_waits_for_windows_deferred_panes(request: &Request) -> bool {
             | Request::PaneKill(_)
             | Request::RespawnPane(_)
             | Request::PaneRespawn(_)
+            | Request::SelectPane(_)
+            | Request::SelectPaneAdjacent(_)
+            | Request::SelectPaneMark(_)
+            | Request::LastPane(_)
+            | Request::SelectWindow(_)
+            | Request::NextWindow(_)
+            | Request::PreviousWindow(_)
+            | Request::LastWindow(_)
             | Request::LockServer(_)
             | Request::LockSession(_)
             | Request::LockClient(_)
@@ -696,11 +704,14 @@ fn supported_capabilities() -> Vec<&'static str> {
 mod windows_deferred_wait_tests {
     use rmux_core::PaneId;
     use rmux_proto::request::{
-        KillPaneRequest, NewWindowRequest, PaneKillRequest, PaneRespawnRequest, Request,
-        RespawnPaneRequest, SplitWindowExtRequest, SplitWindowTargetActionRequest,
+        KillPaneRequest, LastPaneRequest, LastWindowRequest, NewWindowRequest, NextWindowRequest,
+        PaneKillRequest, PaneRespawnRequest, PreviousWindowRequest, Request, RespawnPaneRequest,
+        SelectPaneAdjacentRequest, SelectPaneDirection, SelectPaneMarkRequest, SelectPaneRequest,
+        SelectWindowRequest, SplitWindowExtRequest, SplitWindowTargetActionRequest,
     };
     use rmux_proto::{
         PaneTarget, PaneTargetRef, ProcessCommand, SessionName, SplitDirection, SplitWindowTarget,
+        WindowTarget,
     };
 
     use super::request_waits_for_windows_deferred_panes;
@@ -796,6 +807,14 @@ mod windows_deferred_wait_tests {
         }))
     }
 
+    fn pane_target() -> PaneTarget {
+        PaneTarget::with_window(session_name("bench"), 0, 0)
+    }
+
+    fn window_target() -> WindowTarget {
+        WindowTarget::with_window(session_name("bench"), 0)
+    }
+
     #[test]
     fn detached_new_window_does_not_wait_for_windows_deferred_panes() {
         assert!(!request_waits_for_windows_deferred_panes(&new_window(true)));
@@ -809,6 +828,56 @@ mod windows_deferred_wait_tests {
         assert!(!request_waits_for_windows_deferred_panes(
             &pane_respawn_by_id()
         ));
+    }
+
+    #[test]
+    fn pane_and_window_selection_never_wait_for_unrelated_deferred_panes() {
+        let selection_requests = [
+            Request::SelectPane(Box::new(SelectPaneRequest {
+                target: pane_target(),
+                title: None,
+                input_disabled: None,
+                preserve_zoom: false,
+                style: None,
+            })),
+            Request::SelectPaneAdjacent(SelectPaneAdjacentRequest {
+                target: pane_target(),
+                direction: SelectPaneDirection::Right,
+                preserve_zoom: false,
+            }),
+            Request::SelectPaneMark(SelectPaneMarkRequest {
+                target: pane_target(),
+                clear: false,
+                title: None,
+            }),
+            Request::LastPane(LastPaneRequest {
+                target: window_target(),
+                preserve_zoom: false,
+                input_disabled: None,
+            }),
+            Request::SelectWindow(SelectWindowRequest {
+                target: window_target(),
+            }),
+            Request::NextWindow(NextWindowRequest {
+                target: session_name("bench"),
+                alerts_only: false,
+            }),
+            Request::PreviousWindow(PreviousWindowRequest {
+                target: session_name("bench"),
+                alerts_only: false,
+            }),
+            Request::LastWindow(LastWindowRequest {
+                target: session_name("bench"),
+            }),
+        ];
+
+        for request in selection_requests {
+            assert!(
+                !request_waits_for_windows_deferred_panes(&request),
+                "{} must not wait for unrelated deferred panes",
+                request.command_name()
+            );
+        }
     }
 
     #[test]

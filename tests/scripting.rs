@@ -140,6 +140,78 @@ fn targeted_run_shell_falls_back_to_the_caller_if_the_target_disappears(
 }
 
 #[test]
+fn targeted_run_shell_does_not_deliver_to_a_replacement_in_the_same_pane_slot(
+) -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("run-shell-target-replaced")?;
+    let _daemon = harness.start_hidden_daemon()?;
+
+    for (session, source_file) in [("direct-reused", false), ("sourced-reused", true)] {
+        assert_success(&harness.run(&["new-session", "-d", "-s", session])?);
+        assert_success(&harness.run(&["split-window", "-d", "-t", session])?);
+        let target = format!("{session}:0.1");
+        let original_pane_id = stdout(&harness.run(&[
+            "display-message",
+            "-p",
+            "-t",
+            target.as_str(),
+            "#{pane_id}",
+        ])?);
+        let marker = harness.tmpdir().join(format!("{session}-started"));
+        let shell_command = format!(
+            "printf '%s' \"$RMUX_PANE\" > {}; sleep 1; printf replacement-safe",
+            shell_quote(&marker)
+        );
+        let config = harness
+            .tmpdir()
+            .join(format!("{session}-target-reused.conf"));
+        if source_file {
+            fs::write(
+                &config,
+                format!(
+                    "run-shell -t {target} {}\n",
+                    shell_quote_str(&shell_command)
+                ),
+            )?;
+        }
+
+        let mut command = harness.base_command();
+        if source_file {
+            command.args(["source-file", config.to_str().expect("utf-8 config path")]);
+        } else {
+            command.args(["run-shell", "-t", target.as_str(), shell_command.as_str()]);
+        }
+        let caller = std::thread::spawn(move || command.output());
+        wait_for_file(&marker)?;
+        assert_eq!(
+            fs::read_to_string(&marker)?,
+            original_pane_id.trim(),
+            "run-shell must start with the original pane identity"
+        );
+        assert_success(&harness.run(&["kill-pane", "-t", target.as_str()])?);
+        assert_success(&harness.run(&["split-window", "-d", "-t", session])?);
+        let replacement_pane_id = stdout(&harness.run(&[
+            "display-message",
+            "-p",
+            "-t",
+            target.as_str(),
+            "#{pane_id}",
+        ])?);
+        assert_ne!(
+            replacement_pane_id, original_pane_id,
+            "replacement must have a distinct stable pane identity"
+        );
+        let output = caller
+            .join()
+            .map_err(|_| "run-shell caller thread panicked")??;
+
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(stdout(&output), "replacement-safe\n");
+        assert!(stderr(&output).is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn run_shell_exports_tmux_env_matching_mux_socket() -> Result<(), Box<dyn Error>> {
     let harness = CliHarness::new("run-shell-tmux-env")?;
     let _daemon = harness.start_hidden_daemon()?;
@@ -1974,6 +2046,47 @@ fn source_file_hook_preserves_double_quotes_and_backslashes_exactly() -> Result<
     assert_eq!(shown.status.code(), Some(0));
     assert_eq!(stdout(&shown), r#"a"b\\c"#);
     assert!(stderr(&shown).is_empty());
+    Ok(())
+}
+
+#[test]
+fn source_file_nested_assignments_apply_once_at_parse_time_across_all_command_blocks(
+) -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("source-nested-parse-time-assignments")?;
+    let _daemon = harness.start_hidden_daemon()?;
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
+    let config = harness.tmpdir().join("nested-assignments.conf");
+    fs::write(
+        &config,
+        "set-hook -g after-new-window { HOOK_NESTED=hooked }\n\
+         if-shell -F 0 { FALSE_BRANCH=parsed }\n\
+         if-shell -F 1 { TRUE_BRANCH=parsed } { ELSE_BRANCH=parsed }\n",
+    )?;
+
+    assert_success(&harness.run(&["source-file", config.to_str().expect("utf-8 config path")])?);
+    for (name, value) in [
+        ("HOOK_NESTED", "hooked"),
+        ("FALSE_BRANCH", "parsed"),
+        ("TRUE_BRANCH", "parsed"),
+        ("ELSE_BRANCH", "parsed"),
+    ] {
+        let shown = harness.run(&["show-environment", "-g", name])?;
+        assert_eq!(shown.status.code(), Some(0));
+        assert!(stderr(&shown).is_empty());
+        assert_eq!(stdout(&shown), format!("{name}={value}\n"));
+    }
+
+    assert_success(&harness.run(&[
+        "set-environment",
+        "-g",
+        "HOOK_NESTED",
+        "changed-after-parse",
+    ])?);
+    assert_success(&harness.run(&["new-window", "-d", "-t", "alpha"])?);
+    let shown = harness.run(&["show-environment", "-g", "HOOK_NESTED"])?;
+    assert_eq!(shown.status.code(), Some(0));
+    assert!(stderr(&shown).is_empty());
+    assert_eq!(stdout(&shown), "HOOK_NESTED=changed-after-parse\n");
     Ok(())
 }
 

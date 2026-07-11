@@ -1,6 +1,9 @@
-use rmux_core::formats::{
-    is_truthy, render_list_panes_line, FormatContext, DEFAULT_DISPLAY_MESSAGE_FORMAT,
-    DEFAULT_LIST_PANES_SESSION_FORMAT, DEFAULT_LIST_PANES_WINDOW_FORMAT,
+use rmux_core::{
+    formats::{
+        is_truthy, render_list_panes_line, FormatContext, DEFAULT_DISPLAY_MESSAGE_FORMAT,
+        DEFAULT_LIST_PANES_SESSION_FORMAT, DEFAULT_LIST_PANES_WINDOW_FORMAT,
+    },
+    PaneId,
 };
 use rmux_proto::{
     CommandOutput, DisplayMessageResponse, ErrorResponse, ListPanesResponse, Response, RmuxError,
@@ -23,6 +26,15 @@ use list_panes_default::{
     push_default_list_panes_line, DefaultListPanesFormat, DefaultListPanesLineContext,
 };
 
+struct DisplayMessageInvocation {
+    target: Option<Target>,
+    print: bool,
+    message: Option<String>,
+    target_client: Option<String>,
+    expected_pane_id: Option<PaneId>,
+    empty_target_context: bool,
+}
+
 impl RequestHandler {
     pub(in crate::handler) async fn handle_display_message(
         &self,
@@ -31,11 +43,14 @@ impl RequestHandler {
     ) -> Response {
         self.handle_display_message_inner(
             requester_pid,
-            request.target,
-            request.print,
-            request.message,
-            None,
-            request.empty_target_context,
+            DisplayMessageInvocation {
+                target: request.target,
+                print: request.print,
+                message: request.message,
+                target_client: None,
+                expected_pane_id: None,
+                empty_target_context: request.empty_target_context,
+            },
         )
         .await
     }
@@ -47,11 +62,34 @@ impl RequestHandler {
     ) -> Response {
         self.handle_display_message_inner(
             requester_pid,
-            request.target,
-            request.print,
-            request.message,
-            request.target_client,
-            request.empty_target_context,
+            DisplayMessageInvocation {
+                target: request.target,
+                print: request.print,
+                message: request.message,
+                target_client: request.target_client,
+                expected_pane_id: None,
+                empty_target_context: request.empty_target_context,
+            },
+        )
+        .await
+    }
+
+    pub(in crate::handler) async fn handle_display_message_for_stable_pane(
+        &self,
+        requester_pid: u32,
+        pane_id: PaneId,
+        request: rmux_proto::DisplayMessageRequest,
+    ) -> Response {
+        self.handle_display_message_inner(
+            requester_pid,
+            DisplayMessageInvocation {
+                target: request.target,
+                print: request.print,
+                message: request.message,
+                target_client: None,
+                expected_pane_id: Some(pane_id),
+                empty_target_context: request.empty_target_context,
+            },
         )
         .await
     }
@@ -59,12 +97,16 @@ impl RequestHandler {
     async fn handle_display_message_inner(
         &self,
         requester_pid: u32,
-        target: Option<Target>,
-        print: bool,
-        message: Option<String>,
-        target_client: Option<String>,
-        empty_target_context: bool,
+        invocation: DisplayMessageInvocation,
     ) -> Response {
+        let DisplayMessageInvocation {
+            target,
+            print,
+            message,
+            target_client,
+            expected_pane_id,
+            empty_target_context,
+        } = invocation;
         let target_attach_pid = match target_client.as_deref() {
             Some(target_client) => match self
                 .find_target_attach_client_pid(requester_pid, target_client, "display-message")
@@ -224,6 +266,15 @@ impl RequestHandler {
 
         let (expanded, overlay_frame, clear_frame, duration) = {
             let mut state = self.state.lock().await;
+            if expected_pane_id.is_some_and(|pane_id| {
+                !target_resolves_to_pane_id(&state, &context_target, pane_id)
+            }) {
+                return Response::Error(ErrorResponse {
+                    error: RmuxError::Server(
+                        "target pane changed before message delivery".to_owned(),
+                    ),
+                });
+            }
             if let Err(error) = state.refresh_format_target_exit_status(&context_target) {
                 return Response::Error(ErrorResponse { error });
             }
@@ -370,6 +421,21 @@ fn display_message_context_target(
     target
         .or(requester_environment_target)
         .unwrap_or_else(|| Target::Session(session_name.clone()))
+}
+
+fn target_resolves_to_pane_id(
+    state: &HandlerState,
+    target: &Target,
+    expected_pane_id: PaneId,
+) -> bool {
+    let Target::Pane(target) = target else {
+        return false;
+    };
+    state
+        .sessions
+        .session(target.session_name())
+        .and_then(|session| session.pane_id_in_window(target.window_index(), target.pane_index()))
+        == Some(expected_pane_id)
 }
 
 pub(in crate::handler) fn display_message_context<'a>(

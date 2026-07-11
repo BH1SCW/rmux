@@ -9,6 +9,7 @@ use rmux_proto::{
 
 #[cfg(windows)]
 use super::super::pane_support::format_references_pane_pid;
+use super::super::target_support::{pane_id_target, requester_environment_pane_id};
 use super::super::RequestHandler;
 use super::command_args::CommandListArgument;
 use super::format_context::{format_context_for_target_with_server_values, global_format_context};
@@ -28,16 +29,38 @@ impl RequestHandler {
         requester_pid: u32,
         request: RunShellRequest,
     ) -> Response {
-        self.handle_run_shell_with_client_name(requester_pid, request, None)
-            .await
+        let explicit_target = match request.target.as_ref() {
+            Some(target) => self
+                .pane_id_for_slot_target(target)
+                .await
+                .map(|pane_id| (target.clone(), pane_id)),
+            None => None,
+        };
+        let mut response = self
+            .handle_run_shell_with_client_name(requester_pid, request, None)
+            .await;
+        if let Some((target, pane_id)) = explicit_target {
+            if self
+                .deliver_targeted_run_shell_output(requester_pid, &target, pane_id, &response)
+                .await
+            {
+                if let Response::RunShell(response) = &mut response {
+                    response.output = None;
+                }
+            }
+        }
+        response
     }
 
     pub(in crate::handler) async fn handle_run_shell_with_client_name(
         &self,
         requester_pid: u32,
-        request: RunShellRequest,
+        mut request: RunShellRequest,
         client_name: Option<String>,
     ) -> Response {
+        if request.target.is_none() {
+            request.target = self.inherited_run_shell_target(requester_pid).await;
+        }
         if request.background {
             if let Some(delay_seconds) = request.delay_seconds {
                 if let Err(error) = run_shell_delay_duration(delay_seconds.as_secs_f64()) {
@@ -90,6 +113,15 @@ impl RequestHandler {
             }) => Response::RunShell(RunShellResponse::from_exit_status(exit_status)),
             Ok(RunShellTaskOutput::NoOutput) => Response::RunShell(RunShellResponse::background()),
             Err(error) => Response::Error(ErrorResponse { error }),
+        }
+    }
+
+    async fn inherited_run_shell_target(&self, requester_pid: u32) -> Option<PaneTarget> {
+        let pane_id = requester_environment_pane_id(requester_pid, &self.socket_path())?;
+        let state = self.state.lock().await;
+        match pane_id_target(&state.sessions, pane_id) {
+            Some(Target::Pane(target)) => Some(target),
+            _ => None,
         }
     }
 
