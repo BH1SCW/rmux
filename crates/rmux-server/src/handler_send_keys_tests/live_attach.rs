@@ -1838,12 +1838,6 @@ async fn live_attach_focus_hook_mode_transition_reroutes_same_chunk_paste() {
     let requester_pid = std::process::id();
 
     create_send_keys_test_session(&handler, &alpha).await;
-    {
-        let mut state = handler.state.lock().await;
-        state
-            .append_bytes_to_pane_transcript_for_test(&alpha, 0, 0, b"\x1b[?1004l")
-            .expect("focus mode reset transcript update");
-    }
     set_global_hook(&handler, HookName::ClientFocusIn, "copy-mode").await;
     let lifecycle_events = handler
         .take_lifecycle_dispatch_receiver()
@@ -1859,8 +1853,14 @@ async fn live_attach_focus_hook_mode_transition_reroutes_same_chunk_paste() {
     let _attach_id = handler
         .register_attach(requester_pid, alpha.clone(), control_tx)
         .await;
-
     let capture = RawPaneInputProbe::start(&handler, &alpha, "focus-copy-tail", 0).await;
+    {
+        let mut state = handler.state.lock().await;
+        state
+            .append_bytes_to_pane_transcript_for_test(&alpha, 0, 0, b"\x1b[?1004l")
+            .expect("focus mode reset transcript update");
+    }
+
     let mut pending_input = Vec::new();
     let forwarded = handler
         .handle_attached_live_input_inner(
@@ -1915,9 +1915,6 @@ async fn live_attach_focus_hook_pane_transition_reloads_bracketed_paste_mode_for
     {
         let mut state = handler.state.lock().await;
         state
-            .append_bytes_to_pane_transcript_for_test(&alpha, 0, 0, b"\x1b[?1004l")
-            .expect("first pane focus mode reset transcript update");
-        state
             .append_bytes_to_pane_transcript_for_test(&alpha, 0, 1, b"\x1b[?2004h")
             .expect("second pane enables bracketed paste mode");
         state.start_pane_input_capture_for_test(&first);
@@ -1940,6 +1937,12 @@ async fn live_attach_focus_hook_pane_transition_reloads_bracketed_paste_mode_for
     let _attach_id = handler
         .register_attach(requester_pid, alpha.clone(), control_tx)
         .await;
+    {
+        let mut state = handler.state.lock().await;
+        state
+            .append_bytes_to_pane_transcript_for_test(&alpha, 0, 0, b"\x1b[?1004l")
+            .expect("first pane focus mode reset transcript update");
+    }
 
     let paste = b"\x1b[200~MARKER\n\x1b[201~";
     let mut input = b"\x1b[I".to_vec();
@@ -2013,9 +2016,6 @@ async fn live_attach_focus_hook_reindexed_pane_identity_reloads_tail_capabilitie
             .pane_id_in_window(0, 1)
             .expect("second pane identity exists");
         state
-            .append_bytes_to_pane_transcript_for_test(&alpha, 0, 0, b"\x1b[?1004l")
-            .expect("first pane focus mode reset transcript update");
-        state
             .append_bytes_to_pane_transcript_for_test(&alpha, 0, 1, b"\x1b[?2004h")
             .expect("surviving pane enables bracketed paste mode");
         state.start_pane_input_capture_for_test(&target);
@@ -2038,6 +2038,12 @@ async fn live_attach_focus_hook_reindexed_pane_identity_reloads_tail_capabilitie
     let _attach_id = handler
         .register_attach(requester_pid, alpha.clone(), control_tx)
         .await;
+    {
+        let mut state = handler.state.lock().await;
+        state
+            .append_bytes_to_pane_transcript_for_test(&alpha, 0, 0, b"\x1b[?1004l")
+            .expect("first pane focus mode reset transcript update");
+    }
 
     let paste = b"\x1b[200~MARKER\n\x1b[201~";
     let mut input = b"\x1b[I".to_vec();
@@ -2083,9 +2089,6 @@ async fn live_attach_focus_hook_respawn_reloads_same_pane_tail_capabilities() {
     {
         let mut state = handler.state.lock().await;
         state
-            .append_bytes_to_pane_transcript_for_test(&alpha, 0, 0, b"\x1b[?1004l")
-            .expect("pane focus mode reset transcript update");
-        state
             .append_bytes_to_pane_transcript_for_test(&alpha, 0, 0, b"\x1b[?2004h")
             .expect("pane enables bracketed paste before respawn");
         state.start_pane_input_capture_for_test(&target);
@@ -2107,6 +2110,12 @@ async fn live_attach_focus_hook_respawn_reloads_same_pane_tail_capabilities() {
     let _attach_id = handler
         .register_attach(requester_pid, alpha.clone(), control_tx)
         .await;
+    {
+        let mut state = handler.state.lock().await;
+        state
+            .append_bytes_to_pane_transcript_for_test(&alpha, 0, 0, b"\x1b[?1004l")
+            .expect("pane focus mode reset transcript update");
+    }
 
     let body = b"MARKER\n";
     let mut input = b"\x1b[I\x1b[200~".to_vec();
