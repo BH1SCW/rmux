@@ -104,6 +104,11 @@ pub(crate) struct PaneAlertEvent {
     pub(crate) title_changed: bool,
     pub(crate) title_change: Option<(String, String)>,
     pub(crate) clipboard_set: bool,
+    /// Decoded payloads of the inbound OSC 52 clipboard writes in this batch, in
+    /// arrival order. Each becomes a paste buffer under `set-clipboard on`
+    /// (tmux's `paste_add` in input_osc_52); empty for a query or for panes that
+    /// emitted no clipboard write.
+    pub(crate) clipboard_writes: Vec<Vec<u8>>,
     pub(crate) queue_activity_alert: bool,
     pub(crate) generation: Option<u64>,
 }

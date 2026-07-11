@@ -34,6 +34,30 @@ pub(super) fn decode_bracketed_paste(input: &[u8]) -> BracketedPasteDecode {
     BracketedPasteDecode::NotPaste
 }
 
+/// Removes complete bracketed-paste markers from `input`, leaving the pasted
+/// body as literal bytes. Used when routing input to an overlay such as the
+/// command prompt, which treats a paste as literal text: without stripping, the
+/// leading `ESC` of `ESC[200~` cancels the overlay and the body leaks to the
+/// pane. Only whole `ESC[200~` / `ESC[201~` sequences are removed; any other
+/// bytes (including the pasted content's own control characters) are preserved.
+#[cfg(windows)]
+pub(super) fn strip_bracketed_paste_markers(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut index = 0;
+    while index < input.len() {
+        let rest = &input[index..];
+        if rest.starts_with(BRACKETED_PASTE_START) {
+            index += BRACKETED_PASTE_START.len();
+        } else if rest.starts_with(BRACKETED_PASTE_END) {
+            index += BRACKETED_PASTE_END.len();
+        } else {
+            out.push(input[index]);
+            index += 1;
+        }
+    }
+    out
+}
+
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())

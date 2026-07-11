@@ -181,7 +181,14 @@ impl RequestHandler {
                     PendingInlineHookFormat::AfterCommand,
                 );
             }
-            self.refresh_attached_session(&session_name).await;
+            // A select-pane on a session with no attached or control client has
+            // nothing to draw, so skip the refresh — and, on Windows, its
+            // deferred-pane wait — instead of stalling ~2s on the session's own
+            // just-spawned pane while it is still starting
+            // (unrelated_starting_pane_does_not_block_a_stable_session_refresh).
+            if self.attached_count(&session_name).await > 0 {
+                self.refresh_attached_session(&session_name).await;
+            }
         }
 
         response

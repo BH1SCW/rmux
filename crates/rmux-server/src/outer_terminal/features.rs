@@ -38,6 +38,10 @@ impl OuterTerminal {
                 options.resolve(None, OptionName::SetClipboard),
                 Some("on" | "external")
             ),
+            app_clipboard_writes_enabled: matches!(
+                options.resolve(None, OptionName::SetClipboard),
+                Some("on")
+            ),
             mouse_reporting_enabled: matches!(
                 options.resolve(session_name, OptionName::Mouse),
                 Some("on")

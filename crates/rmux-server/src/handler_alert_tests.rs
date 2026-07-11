@@ -630,6 +630,7 @@ async fn pane_alert_event_sets_bell_and_activity_flags_and_emits_alert_hooks() {
         title_changed: false,
         title_change: None,
         clipboard_set: false,
+        clipboard_writes: Vec::new(),
         queue_activity_alert: true,
         generation: None,
     });
@@ -695,6 +696,7 @@ async fn pane_alert_callback_can_be_invoked_from_reader_thread() {
             title_changed: false,
             title_change: None,
             clipboard_set: false,
+            clipboard_writes: Vec::new(),
             queue_activity_alert: true,
             generation: None,
         });
@@ -727,6 +729,7 @@ async fn pane_title_change_output_emits_lifecycle_hook_event() {
         title_changed: true,
         title_change: None,
         clipboard_set: false,
+        clipboard_writes: Vec::new(),
         queue_activity_alert: false,
         generation: None,
     });
@@ -774,6 +777,7 @@ async fn pane_state_title_alert_ignores_stale_generation() {
         title_changed: true,
         title_change: Some(("old".to_owned(), "current".to_owned())),
         clipboard_set: false,
+        clipboard_writes: Vec::new(),
         queue_activity_alert: false,
         generation: Some(generation),
     });
@@ -832,6 +836,7 @@ async fn pane_state_title_alert_ignores_stale_generation() {
         title_changed: true,
         title_change: Some(("current".to_owned(), "stale".to_owned())),
         clipboard_set: false,
+        clipboard_writes: Vec::new(),
         queue_activity_alert: false,
         generation: Some(generation.saturating_add(1)),
     });
@@ -1075,6 +1080,7 @@ async fn pane_output_updates_activity_for_originating_pane_only() {
             title_changed: false,
             title_change: None,
             clipboard_set: false,
+            clipboard_writes: Vec::new(),
             queue_activity_alert: false,
             generation: None,
         })
@@ -1120,6 +1126,7 @@ async fn pane_set_clipboard_output_emits_hook_without_activity() {
             title_changed: false,
             title_change: None,
             clipboard_set: true,
+            clipboard_writes: Vec::new(),
             queue_activity_alert: false,
             generation: None,
         })
@@ -1158,6 +1165,7 @@ async fn pane_set_clipboard_hook_requires_set_clipboard_on() {
             title_changed: false,
             title_change: None,
             clipboard_set: true,
+            clipboard_writes: Vec::new(),
             queue_activity_alert: false,
             generation: None,
         })
@@ -1166,6 +1174,79 @@ async fn pane_set_clipboard_hook_requires_set_clipboard_on() {
     drain_lifecycle_hooks(&handler, &mut lifecycle).await;
     let state = handler.state.lock().await;
     assert!(state.buffers.show(Some("clipboard-hook")).is_err());
+}
+
+#[tokio::test]
+async fn inbound_osc52_write_creates_paste_buffer_under_set_clipboard_on() {
+    // tmux's input_osc_52 calls paste_add under `set-clipboard on`, so an
+    // application's inbound OSC 52 write lands in a paste buffer a detached
+    // client keeps and `list-buffers` shows (issue #91).
+    let handler = RequestHandler::new();
+    let session = create_quiet_session(&handler, "osc52-buffer-on").await;
+    set_server_option_by_name(&handler, "set-clipboard", "on").await;
+    let pane_id = {
+        let state = handler.state.lock().await;
+        state
+            .sessions
+            .session(&session)
+            .and_then(|session| session.window_at(0))
+            .and_then(|window| window.pane(0).map(|pane| pane.id()))
+            .expect("window pane exists")
+    };
+
+    handler
+        .handle_pane_alert_event(crate::pane_io::PaneAlertEvent {
+            session_name: session,
+            pane_id,
+            bell_count: 0,
+            title_changed: false,
+            title_change: None,
+            clipboard_set: true,
+            clipboard_writes: vec![b"hello".to_vec()],
+            queue_activity_alert: false,
+            generation: None,
+        })
+        .await;
+
+    wait_for_buffer(&handler, "buffer0", "hello").await;
+}
+
+#[tokio::test]
+async fn inbound_osc52_write_creates_no_buffer_without_set_clipboard_on() {
+    // Under the `external` default tmux ignores an application's inbound OSC 52
+    // entirely (input_osc_52 requires set-clipboard == 2), so no buffer appears.
+    let handler = RequestHandler::new();
+    let session = create_quiet_session(&handler, "osc52-buffer-external").await;
+    set_server_option_by_name(&handler, "set-clipboard", "external").await;
+    let pane_id = {
+        let state = handler.state.lock().await;
+        state
+            .sessions
+            .session(&session)
+            .and_then(|session| session.window_at(0))
+            .and_then(|window| window.pane(0).map(|pane| pane.id()))
+            .expect("window pane exists")
+    };
+
+    handler
+        .handle_pane_alert_event(crate::pane_io::PaneAlertEvent {
+            session_name: session,
+            pane_id,
+            bell_count: 0,
+            title_changed: false,
+            title_change: None,
+            clipboard_set: true,
+            clipboard_writes: vec![b"hello".to_vec()],
+            queue_activity_alert: false,
+            generation: None,
+        })
+        .await;
+
+    let state = handler.state.lock().await;
+    assert!(
+        state.buffers.show(None).is_err(),
+        "external must not create a paste buffer from inbound OSC 52"
+    );
 }
 
 #[tokio::test]
@@ -1282,6 +1363,7 @@ async fn pane_alert_callback_coalesces_inactive_pane_refreshes_by_session() {
             title_changed: false,
             title_change: None,
             clipboard_set: false,
+            clipboard_writes: Vec::new(),
             queue_activity_alert: false,
             generation: None,
         });
@@ -1363,6 +1445,7 @@ async fn pane_alert_event_updates_automatic_window_name_without_disabling_auto_r
         title_changed: false,
         title_change: None,
         clipboard_set: false,
+        clipboard_writes: Vec::new(),
         queue_activity_alert: true,
         generation: None,
     });
@@ -1427,6 +1510,7 @@ async fn pane_alert_event_respects_automatic_rename_off() {
             title_changed: false,
             title_change: None,
             clipboard_set: false,
+            clipboard_writes: Vec::new(),
             queue_activity_alert: true,
             generation: None,
         })
@@ -1494,6 +1578,7 @@ async fn pane_alert_event_updates_grouped_session_window_names() {
             title_changed: false,
             title_change: None,
             clipboard_set: false,
+            clipboard_writes: Vec::new(),
             queue_activity_alert: true,
             generation: None,
         })

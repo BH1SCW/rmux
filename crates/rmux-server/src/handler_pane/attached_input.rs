@@ -251,6 +251,15 @@ impl RequestHandler {
         pending_input: &mut Vec<u8>,
         bytes: &[u8],
     ) -> io::Result<()> {
+        // On Windows the attach client wraps a console-input burst in
+        // bracketed-paste markers (issue #92). The command prompt treats a paste
+        // as literal text, so strip the markers before decoding — otherwise the
+        // leading ESC of ESC[200~ cancels the prompt and the pasted text leaks
+        // to the pane's shell.
+        #[cfg(windows)]
+        let stripped = bracketed_paste::strip_bracketed_paste_markers(bytes);
+        #[cfg(windows)]
+        let bytes = stripped.as_slice();
         pending_input.extend_from_slice(bytes);
         let mut deferred_refresh = false;
 

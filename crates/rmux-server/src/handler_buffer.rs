@@ -417,7 +417,7 @@ impl RequestHandler {
         Ok(outcome.new_name().to_owned())
     }
 
-    async fn store_buffer(
+    pub(in crate::handler) async fn store_buffer(
         &self,
         name: Option<String>,
         content: Vec<u8>,

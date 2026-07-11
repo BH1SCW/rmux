@@ -308,7 +308,7 @@ impl RequestHandler {
         &self,
         event: PaneAlertEvent,
     ) -> Vec<SessionName> {
-        let (target, pane_target, inactive_output_refresh, clipboard_hook_enabled) = {
+        let (target, pane_target, inactive_output_refresh, set_clipboard_on) = {
             let mut state = self.state.lock().await;
             let Some(runtime_session_name) = state.resolve_pane_event_runtime_session(
                 &event.session_name,
@@ -360,11 +360,20 @@ impl RequestHandler {
             })
             .await;
         }
-        if event.clipboard_set && clipboard_hook_enabled {
+        if event.clipboard_set && set_clipboard_on {
             self.emit(LifecycleEvent::PaneSetClipboard {
                 target: pane_target,
             })
             .await;
+        }
+        // Under `set-clipboard on`, an inbound OSC 52 write also lands in a paste
+        // buffer (tmux's paste_add in input_osc_52), so a detached client keeps
+        // the copied text and it shows in `list-buffers`. `external`/`off` create
+        // nothing, matching tmux's on-only gate on application clipboard writes.
+        if set_clipboard_on {
+            for content in event.clipboard_writes {
+                let _ = self.store_buffer(None, content).await;
+            }
         }
         if !event.queue_activity_alert && event.bell_count == 0 {
             return inactive_output_refresh;

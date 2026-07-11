@@ -50,6 +50,48 @@
   [ledger entry C-D50](docs/compat/tmux-3.7-divergences.md) and backed by
   [emulator reply tests](crates/rmux-core/src/input/tests/osc_dcs_misc.rs)
   (contributed by @nymph-ai).
+- Enables mouse reporting and bracketed paste on any VT outer terminal for a
+  Windows attach client, not only Windows Terminal: a session reached over a
+  non-`WT_SESSION` VT outer (OpenSSH-into-Windows, WezTerm, Alacritty, the VS
+  Code terminal) now drives the outer's mouse and bracketed-paste modes the
+  way tmux does on an xterm-like terminal, with no host-brand gating
+  (issue #93), backed by
+  [client capability tests](src/client_terminal.rs),
+  [daemon capability tests](crates/rmux-server/src/handler_client_runtime.rs),
+  and
+  [outer-terminal attach-sequence tests](crates/rmux-server/src/outer_terminal/tests.rs).
+- Fixes a Windows-only stall where `select-pane` blocked for up to two seconds:
+  the command waited for every session's panes to finish starting, so an
+  unrelated session's still-starting pane delayed it, and on a detached session
+  `select-pane` also waited on its own just-spawned pane with no client to draw.
+  Single-pane commands now scope that wait to their own target pane, and
+  `select-pane` skips the attached-client refresh entirely when no client is
+  attached to the session, backed by
+  [the deferred-pane session-scope test](tests/windows_terminal_matrix.rs).
+- Delivers OSC 52 clipboard writes from panes to the outer terminal on Windows:
+  under `set-clipboard on` an application's OSC 52 write now reaches the outer
+  terminal's clipboard and is stored in a paste buffer (kept for a detached
+  client, shown in `list-buffers`, and firing the pane-set-clipboard hook),
+  while the `external` default and `off` create nothing so untrusted pane output
+  cannot drive the clipboard — matching tmux's on-only gate on application
+  clipboard writes; `set-buffer -w` also reaches the outer clipboard on Windows
+  now. This advertises the clipboard (OSC 52) capability for every Windows
+  attach, recorded in
+  [tmux divergence ledger entry C-D52](docs/compat/tmux-3.7-divergences.md) and
+  backed by
+  [outer-terminal gate tests](crates/rmux-server/src/outer_terminal/tests.rs),
+  [client and daemon capability tests](src/client_terminal.rs), and
+  [inbound clipboard buffer tests](crates/rmux-server/src/handler_alert_tests.rs)
+  (issue #91).
+- Delivers bracketed paste to Windows attach panes: a paste into a pane that
+  enabled bracketed-paste mode now arrives wrapped in `ESC[200~`/`ESC[201~`
+  (and is stripped for a pane that did not), matching tmux, by detecting the
+  console-input burst a paste produces. The Windows-specific detection
+  heuristic is recorded in
+  [tmux divergence ledger entry C-D51](docs/compat/tmux-3.7-divergences.md) and
+  backed by
+  [console input tests](crates/rmux-client/src/attach_windows/input.rs)
+  (issue #92).
 - Ships a Windows installer that preserves the tiny/libexec package layout:
   `install.ps1` in the release zip and `scripts/install-windows.ps1` verify
   the release checksum, install the private helper before the public

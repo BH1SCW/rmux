@@ -252,11 +252,14 @@ mod tests {
     #[test]
     fn render_passthroughs_forwards_clipboard_without_cursor_motion() {
         let mut options = OptionStore::new();
+        // Relaying an application's inbound OSC 52 to the outer requires
+        // `set-clipboard on`; tmux gates it on set-clipboard == 2 and no longer
+        // forwards under the `external` default (input.c input_osc_52).
         options
             .set(
                 ScopeSelector::Global,
                 OptionName::SetClipboard,
-                "external".to_owned(),
+                "on".to_owned(),
                 SetOptionMode::Replace,
             )
             .expect("set-clipboard set succeeds");

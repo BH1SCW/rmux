@@ -135,7 +135,14 @@ pub(crate) struct OuterTerminal {
     vt100_like: bool,
     focus_events_enabled: bool,
     extended_keys_enabled: bool,
+    // `set-clipboard on|external`: forwards tmux's own selections (copy-mode
+    // yank, `set-buffer -w`) to the outer terminal.
     clipboard_writes_enabled: bool,
+    // `set-clipboard on` only: relays an application's inbound OSC 52 to the
+    // outer terminal. tmux gates this stricter than its own selections
+    // (input.c input_osc_52 requires set-clipboard == 2), so untrusted pane
+    // output cannot drive the system clipboard under the `external` default.
+    app_clipboard_writes_enabled: bool,
     xt_flag: bool,
     tc_flag: bool,
     title_open: Option<String>,
@@ -389,7 +396,7 @@ impl OuterTerminal {
     }
 
     pub(crate) fn clipboard_passthrough_enabled(&self) -> bool {
-        self.clipboard_writes_enabled && self.clipboard_template.is_some()
+        self.app_clipboard_writes_enabled && self.clipboard_template.is_some()
     }
 
     fn focus_sequence(&self) -> Option<String> {
