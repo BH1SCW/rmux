@@ -53,6 +53,13 @@
   [daemon capability tests](crates/rmux-server/src/handler_client_runtime.rs),
   and
   [outer-terminal attach-sequence tests](crates/rmux-server/src/outer_terminal/tests.rs).
+- Fixes a Windows-only stall where a targeted command such as `select-pane`
+  blocked for up to two seconds: it waited for every session's panes to finish
+  starting, so an unrelated session's still-starting pane — or its own detached
+  session's starting pane with no client to draw — delayed the command. The
+  deferred-pane wait is now scoped to the command's target pane and skipped when
+  no client is attached to render, backed by
+  [the deferred-pane session-scope test](tests/windows_terminal_matrix.rs).
 - Delivers OSC 52 clipboard writes from panes to the outer terminal on Windows:
   under `set-clipboard on` an application's OSC 52 write now reaches the outer
   terminal's clipboard and is stored in a paste buffer (kept for a detached

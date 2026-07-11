@@ -587,9 +587,37 @@ impl RequestHandler {
 #[cfg(windows)]
 impl RequestHandler {
     async fn wait_for_windows_deferred_request(&self, request: &Request) {
-        if request_waits_for_windows_deferred_panes(request) {
-            self.wait_for_windows_deferred_all_pane_pids().await;
+        if !request_waits_for_windows_deferred_panes(request) {
+            return;
         }
+        // Scope the wait to the request's own target so a still-starting pane in
+        // an unrelated session cannot block a targeted command — e.g. a
+        // select-pane on session alpha must not wait on session beta's deferred
+        // pane. Commands without a single determinable target keep the
+        // conservative wait across every session.
+        match request_deferred_wait_target(request) {
+            Some(target) => {
+                self.wait_for_windows_deferred_target_pane_pids(&target)
+                    .await
+            }
+            None => self.wait_for_windows_deferred_all_pane_pids().await,
+        }
+    }
+}
+
+// Single-pane commands whose deferred-pane wait can be scoped to just their
+// target pane's session. Commands that reference a second location (move-pane,
+// swap-pane) keep the conservative all-session wait so a still-starting
+// destination is not skipped.
+#[cfg(windows)]
+fn request_deferred_wait_target(request: &Request) -> Option<rmux_proto::Target> {
+    use rmux_proto::Target;
+    match request {
+        Request::SelectPane(request) => Some(Target::Pane(request.target.clone())),
+        Request::ResizePane(request) => Some(Target::Pane(request.target.clone())),
+        Request::PipePane(request) => Some(Target::Pane(request.target.clone())),
+        Request::PasteBuffer(request) => Some(Target::Pane(request.target.clone())),
+        _ => None,
     }
 }
 
