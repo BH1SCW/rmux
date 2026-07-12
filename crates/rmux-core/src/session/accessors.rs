@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use rmux_proto::{SessionName, TerminalSize};
@@ -22,6 +22,80 @@ fn window_index_for_id(
         .filter_map(|(window_index, window)| (window.id() == window_id).then_some(*window_index));
     let only_match = matches.next()?;
     matches.next().is_none().then_some(only_match)
+}
+
+fn remap_local_winlink_alert_flags(
+    previous_windows: &BTreeMap<u32, Window>,
+    previous_flags: &BTreeMap<u32, AlertFlags>,
+    synchronized_windows: &BTreeMap<u32, Window>,
+    source_flags: &BTreeMap<u32, AlertFlags>,
+    explicit_index_map: Option<&BTreeMap<u32, u32>>,
+) -> BTreeMap<u32, AlertFlags> {
+    let mut synchronized_indices = BTreeMap::new();
+    let mut claimed = BTreeSet::new();
+
+    if let Some(explicit_index_map) = explicit_index_map {
+        for (&previous_index, previous_window) in previous_windows {
+            let Some(&next_index) = explicit_index_map.get(&previous_index) else {
+                continue;
+            };
+            if synchronized_windows
+                .get(&next_index)
+                .is_some_and(|window| window.id() == previous_window.id())
+                && claimed.insert(next_index)
+            {
+                synchronized_indices.insert(previous_index, next_index);
+            }
+        }
+    }
+
+    // Reserve every surviving exact slot before falling back by WindowId. In
+    // particular, a removed duplicate alias must not steal the surviving
+    // alias's index merely because both aliases share one WindowId.
+    for (&previous_index, previous_window) in previous_windows {
+        if synchronized_indices.contains_key(&previous_index) {
+            continue;
+        }
+        if synchronized_windows
+            .get(&previous_index)
+            .is_some_and(|window| window.id() == previous_window.id())
+            && claimed.insert(previous_index)
+        {
+            synchronized_indices.insert(previous_index, previous_index);
+        }
+    }
+
+    for (&previous_index, previous_window) in previous_windows {
+        if synchronized_indices.contains_key(&previous_index) {
+            continue;
+        }
+        let next_index = synchronized_windows.iter().find_map(|(&index, window)| {
+            (window.id() == previous_window.id() && !claimed.contains(&index)).then_some(index)
+        });
+        if let Some(next_index) = next_index {
+            claimed.insert(next_index);
+            synchronized_indices.insert(previous_index, next_index);
+        }
+    }
+
+    let mut remapped = previous_flags
+        .iter()
+        .filter_map(|(&previous_index, &flags)| {
+            synchronized_indices
+                .get(&previous_index)
+                .copied()
+                .map(|next_index| (next_index, flags))
+        })
+        .collect::<BTreeMap<_, _>>();
+    for &window_index in synchronized_windows.keys() {
+        remapped.entry(window_index).or_insert_with(|| {
+            source_flags
+                .get(&window_index)
+                .copied()
+                .unwrap_or_else(AlertFlags::empty)
+        });
+    }
+    remapped
 }
 
 impl Session {
@@ -158,7 +232,7 @@ impl Session {
                     && source.windows.contains_key(&previous_active))
                 .then_some(previous_active)
             });
-        self.synchronize_group_windows(source, synchronized_active, synchronized_last);
+        self.synchronize_group_windows(source, synchronized_active, synchronized_last, None);
     }
 
     /// Synchronizes grouped window state while remapping selected source slots explicitly.
@@ -189,7 +263,12 @@ impl Session {
             .filter(|window_index| {
                 *window_index != synchronized_active && source.windows.contains_key(window_index)
             });
-        self.synchronize_group_windows(source, synchronized_active, synchronized_last);
+        self.synchronize_group_windows(
+            source,
+            synchronized_active,
+            synchronized_last,
+            Some(index_map),
+        );
     }
 
     fn synchronize_group_windows(
@@ -197,9 +276,17 @@ impl Session {
         source: &Session,
         active_window: u32,
         last_window: Option<u32>,
+        explicit_index_map: Option<&BTreeMap<u32, u32>>,
     ) {
+        let synchronized_alert_flags = remap_local_winlink_alert_flags(
+            &self.windows,
+            &self.winlink_alert_flags,
+            &source.windows,
+            &source.winlink_alert_flags,
+            explicit_index_map,
+        );
         self.windows = source.windows.clone();
-        self.winlink_alert_flags = source.winlink_alert_flags.clone();
+        self.winlink_alert_flags = synchronized_alert_flags;
         self.next_pane_id = source.next_pane_id;
         self.cwd = source.cwd.clone();
         self.active_window = active_window;

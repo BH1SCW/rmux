@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use rmux_proto::{
     MoveWindowRequest, MoveWindowResponse, MoveWindowTarget, OptionName, RmuxError,
@@ -213,7 +213,10 @@ impl HandlerState {
                 self.restore_session_after_resize_error(&session_name, previous_session, &error)?;
                 return Err(error);
             }
-            self.synchronize_session_group_from(&session_name)?;
+            self.synchronize_session_group_from_with_window_selection_map(
+                &session_name,
+                &BTreeMap::new(),
+            )?;
 
             return Ok(SwapWindowResponse { source, target });
         }
@@ -230,14 +233,20 @@ impl HandlerState {
         let session_name = target.session_name().clone();
         let window_index = target.window_index();
 
-        self.mutate_session_and_resize_terminals(&session_name, |session| {
+        let response = self.mutate_session_and_resize_terminals(&session_name, |session| {
             if restore_zoom {
                 session.rotate_window_with_zoom(window_index, direction, true)?;
             } else {
                 session.rotate_window(window_index, direction)?;
             }
             Ok(RotateWindowResponse { target })
-        })
+        })?;
+        let synchronized =
+            self.synchronize_linked_window_family_from_slot(&session_name, window_index)?;
+        for session_name in synchronized {
+            self.sync_pane_lifecycle_dimensions_for_session(&session_name);
+        }
+        Ok(response)
     }
 
     fn reindex_windows(

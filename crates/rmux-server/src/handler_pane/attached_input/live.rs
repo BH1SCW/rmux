@@ -504,7 +504,6 @@ impl RequestHandler {
             .await
             .map_err(io_other)?;
         let target_mode = self.target_pane_mode(&target).await.map_err(io_other)?;
-        let target_bracketed_paste = target_mode & mode::MODE_BRACKETPASTE != 0;
         let target_focus_events = target_mode & mode::MODE_FOCUSON != 0;
         let backspace = self.attached_backspace_byte().await;
 
@@ -580,14 +579,11 @@ impl RequestHandler {
                         self.write_attached_bytes(attach_pid, &pending_input[raw_start..offset])
                             .await?;
                     }
-                    let payload = if target_bracketed_paste {
-                        &pending_input[offset..offset + size]
-                    } else {
-                        &pending_input[offset + body_start..offset + body_end]
-                    };
-                    if !payload.is_empty() {
-                        self.write_attached_bytes(attach_pid, payload).await?;
-                    }
+                    self.write_attached_bracketed_paste(
+                        attach_pid,
+                        &pending_input[offset + body_start..offset + body_end],
+                    )
+                    .await?;
                     forwarded_to_pane = true;
                     offset += size;
                     raw_start = offset;

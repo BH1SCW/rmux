@@ -13,6 +13,8 @@ mod cross_session;
 mod grouped;
 #[path = "pane_transfer/linked_last.rs"]
 mod linked_last;
+#[path = "pane_transfer/window_metadata.rs"]
+mod window_metadata;
 
 impl HandlerState {
     pub(crate) fn last_pane(

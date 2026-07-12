@@ -3,7 +3,17 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 pub(super) fn is_pending_escape(input: &[u8]) -> bool {
+    const CONSUMED_OSC_PREFIXES: &[&[u8]] = &[
+        b"\x1b]4;",
+        b"\x1b]10;",
+        b"\x1b]11;",
+        b"\x1b]12;",
+        b"\x1b]52;",
+    ];
     matches!(input, b"\x1b" | b"\x1b[" | b"\x1bO")
+        || CONSUMED_OSC_PREFIXES.iter().any(|prefix| {
+            !input.is_empty() && input.len() < prefix.len() && prefix.starts_with(input)
+        })
 }
 
 #[derive(Debug, Default)]
@@ -51,6 +61,10 @@ mod tests {
         assert!(flush.deadline().is_some());
         flush.sync(b"\x1bO", Duration::from_millis(500));
         assert!(flush.deadline().is_some());
+        flush.sync(b"\x1b]52", Duration::from_millis(500));
+        assert!(flush.deadline().is_some());
+        flush.sync(b"\x1b]52;", Duration::from_millis(500));
+        assert!(flush.deadline().is_none());
         flush.sync(b"\x1b[12", Duration::from_millis(500));
         assert!(flush.deadline().is_none());
     }

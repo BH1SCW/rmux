@@ -10,6 +10,7 @@ use super::cross_session::transaction::{
     restore_pane_options_after_transfer, sync_pane_lifecycle_for_sessions,
     synchronize_cross_session_transfer_families, window_ids_by_index,
 };
+use super::window_metadata::PaneTransferWindowMetadata;
 use super::{join_pane_internal_direction, pane_index_for_id};
 
 impl HandlerState {
@@ -162,6 +163,7 @@ impl HandlerState {
         let source_pane_options = self.pane_explicit_option_entries(&request.source)?;
         let source_window_target =
             WindowTarget::with_window(source_session_name.clone(), request.source.window_index());
+        let source_window_metadata = PaneTransferWindowMetadata::capture(self, &request.source)?;
         let source_group_members = self.sessions.session_group_members(&source_session_name);
         let destination_slot_before = request
             .target
@@ -231,6 +233,9 @@ impl HandlerState {
             for group_member in &destination_group_members {
                 self.remap_reindexed_window_metadata(group_member, &destination_index_map)?;
             }
+            let destination_window =
+                WindowTarget::with_window(destination_session_name.clone(), destination_index);
+            source_window_metadata.move_to_surviving_window(self, &destination_window)?;
             self.move_window_link_slot(
                 &source_session_name,
                 request.source.window_index(),
@@ -319,6 +324,7 @@ impl HandlerState {
                 next_runtime_owner.as_ref(),
             )?;
         }
+        source_window_metadata.prune_removed_aliases(self);
         self.clear_marked_pane_if_id(source_pane_id);
         Ok(BreakPaneResponse {
             target: moved_target,

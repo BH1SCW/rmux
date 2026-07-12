@@ -12,7 +12,7 @@ impl RequestHandler {
         session_name: &SessionName,
         detached: bool,
     ) {
-        self.sync_session_silence_timers(session_name).await;
+        self.sync_new_session_silence_timers(session_name).await;
         let current_target = {
             let state = self.state.lock().await;
             active_session_target(&state.sessions, session_name)

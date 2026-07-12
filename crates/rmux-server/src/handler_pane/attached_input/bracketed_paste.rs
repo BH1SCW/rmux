@@ -1,6 +1,19 @@
 const BRACKETED_PASTE_START: &[u8] = b"\x1b[200~";
 const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
 
+pub(super) fn encode_bracketed_paste_for_mode(body: &[u8], bracketed: bool) -> Vec<u8> {
+    if !bracketed {
+        return body.to_vec();
+    }
+
+    let mut encoded =
+        Vec::with_capacity(BRACKETED_PASTE_START.len() + body.len() + BRACKETED_PASTE_END.len());
+    encoded.extend_from_slice(BRACKETED_PASTE_START);
+    encoded.extend_from_slice(body);
+    encoded.extend_from_slice(BRACKETED_PASTE_END);
+    encoded
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BracketedPasteDecode {
     NotPaste,
@@ -57,8 +70,19 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_bracketed_paste, decode_bracketed_paste_after_append, BracketedPasteDecode,
+        decode_bracketed_paste, decode_bracketed_paste_after_append,
+        encode_bracketed_paste_for_mode, BracketedPasteDecode,
     };
+
+    #[test]
+    fn pane_mode_controls_bracketed_paste_wrappers() {
+        let body = b"line one\nline two";
+        assert_eq!(encode_bracketed_paste_for_mode(body, false), body);
+        assert_eq!(
+            encode_bracketed_paste_for_mode(body, true),
+            b"\x1b[200~line one\nline two\x1b[201~"
+        );
+    }
 
     #[test]
     fn detects_chunked_start_as_partial() {

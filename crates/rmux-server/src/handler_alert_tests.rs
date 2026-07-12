@@ -1902,6 +1902,108 @@ async fn grouped_window_silence_option_synchronizes_runtime_timers_for_every_ali
 }
 
 #[tokio::test]
+async fn new_group_peer_inherits_existing_silence_deadline() {
+    let handler = RequestHandler::new();
+    let owner = create_quiet_session(&handler, "silence-deadline-owner").await;
+    set_option(
+        &handler,
+        ScopeSelector::Global,
+        OptionName::MonitorSilence,
+        "60",
+    )
+    .await;
+    let owner_target = WindowTarget::with_window(owner.clone(), 0);
+    let owner_deadline = handler
+        .silence_timer_snapshot_for_test(&owner_target)
+        .expect("owner silence timer is armed")
+        .1;
+
+    let peer = create_grouped_session(&handler, "silence-deadline-peer", &owner).await;
+    let peer_deadline = handler
+        .silence_timer_snapshot_for_test(&WindowTarget::with_window(peer, 0))
+        .expect("new peer silence timer is inherited")
+        .1;
+
+    assert_eq!(peer_deadline, owner_deadline);
+}
+
+#[tokio::test]
+async fn new_group_peer_does_not_rearm_expired_silence_state() {
+    let handler = RequestHandler::new();
+    let owner = create_quiet_session(&handler, "silence-expired-owner").await;
+    set_option(
+        &handler,
+        ScopeSelector::Global,
+        OptionName::MonitorSilence,
+        "60",
+    )
+    .await;
+    let owner_target = WindowTarget::with_window(owner.clone(), 0);
+    let (session_id, window_id, generation) = handler
+        .silence_timer_identity_for_test(&owner_target)
+        .expect("owner silence timer is armed");
+    handler
+        .expire_silence_timer_for_test(owner_target.clone(), session_id, window_id, generation)
+        .await;
+    assert!(handler
+        .silence_timer_snapshot_for_test(&owner_target)
+        .is_none());
+
+    let peer = create_grouped_session(&handler, "silence-expired-peer", &owner).await;
+    assert!(handler
+        .silence_timer_snapshot_for_test(&WindowTarget::with_window(peer, 0))
+        .is_none());
+}
+
+#[tokio::test]
+async fn new_group_peer_inherits_duplicate_alias_timer_state_by_slot() {
+    let handler = RequestHandler::new();
+    let owner = create_quiet_session(&handler, "silence-duplicate-owner").await;
+    let linked = handler
+        .handle(Request::LinkWindow(LinkWindowRequest {
+            source: WindowTarget::with_window(owner.clone(), 0),
+            target: WindowTarget::with_window(owner.clone(), 1),
+            after: false,
+            before: false,
+            kill_destination: false,
+            detached: true,
+        }))
+        .await;
+    assert!(matches!(linked, Response::LinkWindow(_)), "{linked:?}");
+    set_option(
+        &handler,
+        ScopeSelector::Global,
+        OptionName::MonitorSilence,
+        "60",
+    )
+    .await;
+    let first = WindowTarget::with_window(owner.clone(), 0);
+    let second = WindowTarget::with_window(owner.clone(), 1);
+    let (session_id, window_id, generation) = handler
+        .silence_timer_identity_for_test(&first)
+        .expect("first duplicate timer is armed");
+    handler
+        .expire_silence_timer_for_test(first.clone(), session_id, window_id, generation)
+        .await;
+    let second_deadline = handler
+        .silence_timer_snapshot_for_test(&second)
+        .expect("second duplicate timer remains armed")
+        .1;
+
+    let peer = create_grouped_session(&handler, "silence-duplicate-peer", &owner).await;
+    assert!(handler
+        .silence_timer_snapshot_for_test(&WindowTarget::with_window(peer.clone(), 0))
+        .is_none());
+    assert_eq!(
+        handler
+            .silence_timer_snapshot_for_test(&WindowTarget::with_window(peer, 1))
+            .expect("second peer duplicate inherits its matching timer")
+            .1,
+        second_deadline
+    );
+}
+
+#[tokio::test]
 async fn new_window_insertion_preserves_group_timer_deadlines_and_arms_new_peers() {
     let handler = RequestHandler::new();
     let owner = create_quiet_session(&handler, "silence-new-window-owner").await;

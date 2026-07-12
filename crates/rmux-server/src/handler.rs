@@ -1033,6 +1033,10 @@ mod hook_dispatch_tests;
 mod hook_identity_tests;
 
 #[cfg(test)]
+#[path = "handler_lifecycle_target_tests.rs"]
+mod lifecycle_target_tests;
+
+#[cfg(test)]
 #[path = "handler_zoom_tests.rs"]
 mod zoom_tests;
 
@@ -1089,14 +1093,24 @@ mod prompt_tests;
 mod pane_command_tests;
 
 #[cfg(test)]
+#[path = "handler_pane_family_lifecycle_tests.rs"]
+mod pane_family_lifecycle_tests;
+
+#[cfg(test)]
 #[path = "handler_pane_group_linked_transfer_tests.rs"]
 mod pane_group_linked_transfer_tests;
+#[cfg(test)]
+#[path = "handler_pane_group_refresh_tests.rs"]
+mod pane_group_refresh_tests;
 #[cfg(test)]
 #[path = "handler_pane_group_transfer_tests.rs"]
 mod pane_group_transfer_tests;
 #[cfg(test)]
 #[path = "handler_pane_transfer_hook_tests.rs"]
 mod pane_transfer_hook_tests;
+#[cfg(test)]
+#[path = "handler_pane_window_metadata_tests.rs"]
+mod pane_window_metadata_tests;
 
 #[cfg(test)]
 #[path = "handler_pane_pipe_tests.rs"]

@@ -5,6 +5,7 @@ use rmux_proto::{
 };
 
 use super::super::{session_not_found, HandlerState};
+use super::window_metadata::PaneTransferWindowMetadata;
 use super::{join_pane_internal_direction, pane_id_for_target, pane_index_for_id};
 
 #[path = "cross_session/transaction.rs"]
@@ -165,6 +166,7 @@ impl HandlerState {
                 removal_plan,
             );
         }
+        let source_window_metadata = PaneTransferWindowMetadata::capture(self, &request.source)?;
         let slots = [
             (source_session_name.clone(), request.source.window_index()),
             (target_session_name.clone(), request.target.window_index()),
@@ -311,6 +313,7 @@ impl HandlerState {
             }
         }
 
+        source_window_metadata.prune_removed_aliases(self);
         sync_pane_lifecycle_for_sessions(self, &lifecycle_sessions);
         self.clear_marked_pane_if_id(source_pane_id);
         Ok(JoinPaneResponse {
@@ -343,6 +346,7 @@ impl HandlerState {
                 source_pane_id,
             );
         }
+        let source_window_metadata = PaneTransferWindowMetadata::capture(self, &request.source)?;
         let destination_slot_before = request
             .target
             .as_ref()
@@ -418,6 +422,14 @@ impl HandlerState {
                 transfer_snapshot.restore(self);
                 return Err(error);
             }
+        }
+        let destination_window =
+            WindowTarget::with_window(destination_session_name.clone(), destination_index);
+        if let Err(error) =
+            source_window_metadata.move_to_surviving_window(self, &destination_window)
+        {
+            transfer_snapshot.restore(self);
+            return Err(error);
         }
         let destination_runtime =
             self.runtime_session_name_for_window(&destination_session_name, destination_index);
@@ -501,6 +513,7 @@ impl HandlerState {
             }
         }
 
+        source_window_metadata.prune_removed_aliases(self);
         sync_pane_lifecycle_for_sessions(self, &lifecycle_sessions);
         self.clear_marked_pane_if_id(source_pane_id);
         Ok(BreakPaneResponse {

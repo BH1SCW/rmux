@@ -123,6 +123,12 @@ fn decode_osc_sequence(input: &[u8], new_input_at: usize) -> TerminalResponseDec
         b"\x1b]12;",
         b"\x1b]52;",
     ];
+    if CONSUMED_OSC_PREFIXES
+        .iter()
+        .any(|prefix| input.len() < prefix.len() && prefix.starts_with(input))
+    {
+        return TerminalResponseDecode::Partial;
+    }
     if !CONSUMED_OSC_PREFIXES
         .iter()
         .any(|prefix| input.starts_with(prefix))
@@ -348,14 +354,26 @@ mod tests {
     }
 
     #[test]
-    fn attached_terminal_control_preserves_alt_right_bracket_input() {
+    fn attached_terminal_control_retains_ambiguous_alt_right_bracket_prefix() {
         assert_eq!(
             decode_attached_terminal_control(b"\x1b]", false),
-            TerminalResponseDecode::NotResponse
+            TerminalResponseDecode::Partial
         );
         assert_eq!(
             decode_attached_terminal_control(b"\x1b]X\x07", false),
             TerminalResponseDecode::NotResponse
         );
+    }
+
+    #[test]
+    fn attached_terminal_control_retains_every_fragmented_osc52_prefix() {
+        let response = b"\x1b]52;c;AAAA\x07";
+        for split in 2..b"\x1b]52;".len() {
+            assert_eq!(
+                decode_attached_terminal_control(&response[..split], false),
+                TerminalResponseDecode::Partial,
+                "OSC52 prefix split at byte {split}"
+            );
+        }
     }
 }

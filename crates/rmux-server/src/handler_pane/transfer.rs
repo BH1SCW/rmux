@@ -17,13 +17,14 @@ const DEFAULT_BREAK_PANE_FORMAT: &str = "#{session_name}:#{window_index}.#{pane_
 
 struct PaneTransferEffects {
     source_family_sessions: Vec<SessionName>,
+    refresh_sessions: Vec<SessionName>,
     hook_snapshot: HookStore,
     unlinked_windows: Vec<DeferredLifecycleEvent>,
     closed_sessions: Vec<(SessionName, SessionId, DeferredLifecycleEvent)>,
 }
 
 struct PreparedPaneTransferEffects {
-    source_family_sessions: Vec<SessionName>,
+    refresh_sessions: Vec<SessionName>,
     unlinked_windows: Vec<QueuedLifecycleEvent>,
     closed_sessions: Vec<(SessionName, SessionId, QueuedLifecycleEvent)>,
 }
@@ -88,10 +89,14 @@ impl PaneTransferEffects {
     fn capture(
         state: &HandlerState,
         source: &rmux_proto::PaneTarget,
+        target: Option<&WindowTarget>,
         source_window_effect: SourceWindowEffect,
     ) -> Self {
         let source_family_sessions =
             state.window_linked_session_family_list(source.session_name(), source.window_index());
+        let source_window =
+            WindowTarget::with_window(source.session_name().clone(), source.window_index());
+        let refresh_sessions = pane_transfer_refresh_sessions(state, &source_window, target);
         let unlinked_windows = unlinked_window_events(state, source, source_window_effect)
             .into_iter()
             .map(|event| defer_lifecycle_event(state, &event))
@@ -113,6 +118,7 @@ impl PaneTransferEffects {
             .collect();
         Self {
             source_family_sessions,
+            refresh_sessions,
             hook_snapshot: state.hooks.clone(),
             unlinked_windows,
             closed_sessions,
@@ -139,10 +145,11 @@ impl PaneTransferEffects {
         removed_sessions: &[SessionName],
     ) -> PreparedPaneTransferEffects {
         let Self {
-            source_family_sessions,
+            refresh_sessions,
             mut hook_snapshot,
             unlinked_windows,
             closed_sessions,
+            ..
         } = self;
         let unlinked_windows = unlinked_windows
             .into_iter()
@@ -160,7 +167,7 @@ impl PaneTransferEffects {
             })
             .collect();
         PreparedPaneTransferEffects {
-            source_family_sessions,
+            refresh_sessions,
             unlinked_windows,
             closed_sessions,
         }
@@ -178,10 +185,12 @@ impl RequestHandler {
             WindowTarget::with_window(source_session_name.clone(), request.source.window_index());
         let target_window =
             WindowTarget::with_window(target_session_name.clone(), request.target.window_index());
-        let (response, layout_targets) = {
+        let (response, layout_targets, refresh_sessions) = {
             let mut state = self.state.lock().await;
             let source_identity = PaneTransferWindowIdentity::capture(&state, &request.source);
             let target_identity = PaneTransferWindowIdentity::capture(&state, &request.target);
+            let refresh_sessions =
+                pane_transfer_refresh_sessions(&state, &source_window, Some(&target_window));
             let response = match state.swap_pane(request) {
                 Ok(response) => Response::SwapPane(response),
                 Err(error) => Response::Error(ErrorResponse { error }),
@@ -197,7 +206,7 @@ impl RequestHandler {
                     )
                 })
                 .unwrap_or_default();
-            (response, layout_targets)
+            (response, layout_targets, refresh_sessions)
         };
 
         if !layout_targets.is_empty() {
@@ -205,9 +214,8 @@ impl RequestHandler {
                 self.emit(LifecycleEvent::WindowLayoutChanged { target })
                     .await;
             }
-            self.refresh_attached_session(&source_session_name).await;
-            if source_session_name != target_session_name {
-                self.refresh_attached_session(&target_session_name).await;
+            for session_name in refresh_sessions {
+                self.refresh_attached_session(&session_name).await;
             }
         }
 
@@ -234,8 +242,12 @@ impl RequestHandler {
             let timer_mutation = self.plan_all_window_mutation_silence_timers_locked(&state);
             let source_identity = PaneTransferWindowIdentity::capture(&state, &request.source);
             let target_identity = PaneTransferWindowIdentity::capture(&state, &request.target);
-            let effects =
-                PaneTransferEffects::capture(&state, &request.source, source_window_effect);
+            let effects = PaneTransferEffects::capture(
+                &state,
+                &request.source,
+                Some(&target_window),
+                source_window_effect,
+            );
             let response = match state.join_pane(request) {
                 Ok(response) => {
                     self.apply_window_mutation_silence_timers_and_arm_all_locked(
@@ -298,8 +310,12 @@ impl RequestHandler {
             let timer_mutation = self.plan_all_window_mutation_silence_timers_locked(&state);
             let source_identity = PaneTransferWindowIdentity::capture(&state, &request.source);
             let target_identity = PaneTransferWindowIdentity::capture(&state, &request.target);
-            let effects =
-                PaneTransferEffects::capture(&state, &request.source, source_window_effect);
+            let effects = PaneTransferEffects::capture(
+                &state,
+                &request.source,
+                Some(&target_window),
+                source_window_effect,
+            );
             let response = match state.move_pane(request) {
                 Ok(response) => {
                     self.apply_window_mutation_silence_timers_and_arm_all_locked(
@@ -361,6 +377,7 @@ impl RequestHandler {
             let effects = PaneTransferEffects::capture(
                 &state,
                 &request.source,
+                request.target.as_ref(),
                 SourceWindowEffect::MoveGroupedSlots,
             );
             let response = match state.break_pane(request) {
@@ -478,18 +495,37 @@ impl RequestHandler {
             self.cancel_session_silence_timers(session_name).await;
             self.refresh_control_session(session_name).await;
         }
-        for session_name in &effects.source_family_sessions {
+        for session_name in &effects.refresh_sessions {
             if !removed_sessions.contains(session_name) {
                 self.refresh_attached_session(session_name).await;
             }
         }
-        if !effects.source_family_sessions.contains(target_session_name) {
+        if !effects.refresh_sessions.contains(target_session_name) {
             self.refresh_attached_session(target_session_name).await;
         }
         if !removed_sessions.is_empty() {
             let _ = self.queue_shutdown_if_server_empty().await;
         }
     }
+}
+
+fn pane_transfer_refresh_sessions(
+    state: &HandlerState,
+    source: &WindowTarget,
+    target: Option<&WindowTarget>,
+) -> Vec<SessionName> {
+    let mut sessions =
+        state.window_linked_session_family_list(source.session_name(), source.window_index());
+    if let Some(target) = target {
+        for session_name in
+            state.window_linked_session_family_list(target.session_name(), target.window_index())
+        {
+            if !sessions.contains(&session_name) {
+                sessions.push(session_name);
+            }
+        }
+    }
+    sessions
 }
 
 fn swap_layout_targets(

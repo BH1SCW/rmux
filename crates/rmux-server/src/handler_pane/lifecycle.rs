@@ -7,6 +7,7 @@ use rmux_proto::{OptionName, PaneStateClosedReason, PaneTarget, RmuxError, Targe
 use super::super::{
     prepare_lifecycle_event, scripting_support::format_context_for_target, RequestHandler,
 };
+use super::pane_kill_effects::KillPaneLifecycleBatch;
 use crate::format_runtime::render_runtime_template;
 use crate::pane_io::{PaneExitCallback, PaneExitEvent, PaneOutputReceiver, PaneOutputSender};
 use crate::pane_state_journal::PaneStateChange;
@@ -36,8 +37,7 @@ enum PaneExitPlan {
         destroyed_sessions: Vec<(rmux_proto::SessionName, u32)>,
         removed_pane_ids: Vec<rmux_core::PaneId>,
         pane_event: super::super::QueuedLifecycleEvent,
-        window_event: Option<super::super::QueuedLifecycleEvent>,
-        session_events: Vec<super::super::QueuedLifecycleEvent>,
+        lifecycle_events: Vec<super::super::QueuedLifecycleEvent>,
         output: ExitedPaneOutput,
     },
     RemoveSession {
@@ -46,8 +46,7 @@ enum PaneExitPlan {
         target: PaneTarget,
         removed_pane_ids: Vec<rmux_core::PaneId>,
         pane_event: super::super::QueuedLifecycleEvent,
-        window_event: super::super::QueuedLifecycleEvent,
-        session_event: super::super::QueuedLifecycleEvent,
+        lifecycle_events: Vec<super::super::QueuedLifecycleEvent>,
         output: ExitedPaneOutput,
     },
 }
@@ -170,9 +169,10 @@ impl RequestHandler {
                         let only_window_remaining = session.windows().len() == 1;
                         let only_pane_remaining = window.pane_count() == 1;
                         let linked_window = only_pane_remaining
-                            && state
-                                .window_link_count(target.session_name(), target.window_index())
-                                > 1;
+                            && state.window_linked_session_count(
+                                target.session_name(),
+                                target.window_index(),
+                            ) > 1;
                         let pane_id = window
                             .pane(target.pane_index())
                             .map(|pane| pane.id().as_u32())
@@ -180,22 +180,8 @@ impl RequestHandler {
                         let window_id = window.id();
                         let window_name = window.name().unwrap_or_default().to_owned();
                         let _ = (session, window);
-                        let window_event = if only_pane_remaining {
-                            Some(prepare_lifecycle_event(
-                                &mut state,
-                                &LifecycleEvent::WindowUnlinked {
-                                    session_name: target.session_name().clone(),
-                                    target: Some(WindowTarget::with_window(
-                                        target.session_name().clone(),
-                                        target.window_index(),
-                                    )),
-                                    window_id: Some(window_id.as_u32()),
-                                    window_name: Some(window_name.clone()),
-                                },
-                            ))
-                        } else {
-                            None
-                        };
+                        let lifecycle_batch =
+                            KillPaneLifecycleBatch::capture(&state, &target, false);
                         let pane_event = prepare_lifecycle_event(
                             &mut state,
                             &LifecycleEvent::PaneExited {
@@ -226,16 +212,14 @@ impl RequestHandler {
                                         return;
                                     }
                                 };
-                            let session_event = prepare_lifecycle_event(
-                                &mut state,
-                                &LifecycleEvent::SessionClosed {
-                                    session_name: target.session_name().clone(),
-                                    session_id: Some(removed_session.id().as_u32()),
-                                },
-                            );
+                            let destroyed_sessions = vec![(
+                                target.session_name().clone(),
+                                removed_session.id().as_u32(),
+                            )];
+                            let lifecycle_events =
+                                lifecycle_batch.prepare_committed(&mut state, &destroyed_sessions);
                             let _ = state.options.remove_session(target.session_name());
                             let _ = state.environment.remove_session(target.session_name());
-                            let _ = state.hooks.remove_session(target.session_name());
                             if let Err(error) = state.remove_session_terminals(
                                 target.session_name(),
                                 current_runtime_owner.as_ref(),
@@ -271,9 +255,7 @@ impl RequestHandler {
                                 target,
                                 removed_pane_ids: vec![event.pane_id],
                                 pane_event,
-                                window_event: window_event
-                                    .expect("last pane must unlink its window"),
-                                session_event,
+                                lifecycle_events,
                                 output,
                             })
                         } else {
@@ -304,19 +286,8 @@ impl RequestHandler {
                                         },
                                     );
                                     self.prune_web_panes(&result.removed_pane_ids);
-                                    let session_events = result
-                                        .destroyed_sessions
-                                        .iter()
-                                        .map(|(destroyed_session, session_id)| {
-                                            prepare_lifecycle_event(
-                                                &mut state,
-                                                &LifecycleEvent::SessionClosed {
-                                                    session_name: destroyed_session.clone(),
-                                                    session_id: Some(*session_id),
-                                                },
-                                            )
-                                        })
-                                        .collect::<Vec<_>>();
+                                    let lifecycle_events = lifecycle_batch
+                                        .prepare_committed(&mut state, &result.destroyed_sessions);
                                     for (destroyed_session, session_id) in
                                         &result.destroyed_sessions
                                     {
@@ -334,8 +305,7 @@ impl RequestHandler {
                                         destroyed_sessions: result.destroyed_sessions,
                                         removed_pane_ids: result.removed_pane_ids,
                                         pane_event,
-                                        window_event,
-                                        session_events,
+                                        lifecycle_events,
                                         output,
                                     })
                                 }
@@ -430,8 +400,7 @@ impl RequestHandler {
                 destroyed_sessions,
                 removed_pane_ids,
                 pane_event,
-                window_event,
-                session_events,
+                lifecycle_events,
                 output,
             } => {
                 self.retain_removed_pane_output(
@@ -447,11 +416,8 @@ impl RequestHandler {
                 self.cleanup_exited_pane_output_subscription(&runtime_session_name, event.pane_id)
                     .await;
                 self.emit_prepared(pane_event).await;
-                if let Some(window_event) = window_event {
-                    self.emit_prepared(window_event).await;
-                }
-                for session_event in session_events {
-                    self.emit_prepared(session_event).await;
+                for lifecycle_event in lifecycle_events {
+                    self.emit_prepared(lifecycle_event).await;
                 }
                 if !window_destroyed {
                     self.emit(LifecycleEvent::WindowLayoutChanged {
@@ -487,8 +453,7 @@ impl RequestHandler {
                 target,
                 removed_pane_ids,
                 pane_event,
-                window_event,
-                session_event,
+                lifecycle_events,
                 output,
             } => {
                 self.retain_removed_pane_output(
@@ -507,8 +472,9 @@ impl RequestHandler {
                 self.exit_attached_session(&session_name).await;
                 self.cancel_session_silence_timers(&session_name).await;
                 self.emit_prepared(pane_event).await;
-                self.emit_prepared(window_event).await;
-                self.emit_prepared(session_event).await;
+                for lifecycle_event in lifecycle_events {
+                    self.emit_prepared(lifecycle_event).await;
+                }
                 self.refresh_control_session(&session_name).await;
                 let _ = self.request_shutdown_if_server_empty().await;
             }

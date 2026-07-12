@@ -7,6 +7,7 @@ use rmux_proto::{
 };
 
 use super::super::{session_not_found, HandlerState};
+use super::window_metadata::PaneTransferWindowMetadata;
 use super::{join_pane_internal_direction, pane_id_for_target, pane_index_for_id};
 
 impl HandlerState {
@@ -95,6 +96,7 @@ impl HandlerState {
         let session_name = request.target.session_name().clone();
         let before_pane_options = self.pane_option_slots_for_session(&session_name)?;
         let source_pane_options = self.pane_explicit_option_entries(&request.source)?;
+        let source_window_metadata = PaneTransferWindowMetadata::capture(self, &request.source)?;
         let session = self
             .sessions
             .session(&session_name)
@@ -172,6 +174,7 @@ impl HandlerState {
                     &session_name,
                 )?;
                 state.restore_transferred_pane_options(&response.target, &source_pane_options)?;
+                source_window_metadata.prune_removed_aliases(state);
                 Ok(destroyed_sessions)
             },
         )?;

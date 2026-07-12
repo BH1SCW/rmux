@@ -32,6 +32,12 @@ pub(in crate::pane_terminals) use linked_kill::LinkedWindowTransferRemovalPlan;
 
 use preview::preview_kill_pane;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GroupedLastPaneAction {
+    KillSharedPane,
+    RemoveAddressedAlias,
+}
+
 pub(in crate::pane_terminals) struct PreparedWindowTerminal {
     terminal: PaneTerminal,
     output: PaneOutputSpawn,
@@ -409,6 +415,31 @@ impl HandlerState {
         target: PaneTarget,
         kill_all_except: bool,
     ) -> Result<KilledPaneResult, RmuxError> {
+        self.kill_pane_with_grouped_last_pane_action(
+            target,
+            kill_all_except,
+            GroupedLastPaneAction::KillSharedPane,
+        )
+    }
+
+    pub(crate) fn remove_pane_alias_with_options(
+        &mut self,
+        target: PaneTarget,
+        kill_all_except: bool,
+    ) -> Result<KilledPaneResult, RmuxError> {
+        self.kill_pane_with_grouped_last_pane_action(
+            target,
+            kill_all_except,
+            GroupedLastPaneAction::RemoveAddressedAlias,
+        )
+    }
+
+    fn kill_pane_with_grouped_last_pane_action(
+        &mut self,
+        target: PaneTarget,
+        kill_all_except: bool,
+        grouped_last_pane_action: GroupedLastPaneAction,
+    ) -> Result<KilledPaneResult, RmuxError> {
         let session_name = target.session_name().clone();
         let previous_session = self
             .sessions
@@ -446,8 +477,14 @@ impl HandlerState {
                     && window.pane_count() == 1,
             )
         };
+        let linked_window_family = self.window_link_count(&session_name, target.window_index()) > 1;
+        let grouped_session_family =
+            self.window_linked_session_count(&session_name, target.window_index()) > 1;
+        let remove_complete_family = linked_window_family
+            || (grouped_session_family
+                && grouped_last_pane_action == GroupedLastPaneAction::KillSharedPane);
         if !kill_all_except
-            && self.window_link_count(&session_name, target.window_index()) > 1
+            && remove_complete_family
             && previous_session
                 .window_at(target.window_index())
                 .is_some_and(|window| window.pane_count() == 1)
