@@ -501,6 +501,7 @@ impl RequestHandler {
         .await
     }
 
+    #[cfg(test)]
     pub(super) async fn set_control_session_identity(
         &self,
         requester_pid: u32,

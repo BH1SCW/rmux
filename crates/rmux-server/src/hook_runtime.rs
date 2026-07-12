@@ -30,6 +30,7 @@ pub(crate) struct PendingInlineHook {
     pub(crate) scope: ScopeSelector,
     pub(crate) current_target: Option<Target>,
     pub(crate) exact_pane_target: Option<ExactPaneHookTarget>,
+    pub(crate) exact_session_id: Option<SessionId>,
     pub(crate) skip_dispatch: bool,
     pub(crate) format_mode: PendingInlineHookFormat,
 }

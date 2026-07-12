@@ -384,12 +384,19 @@ impl RequestHandler {
 
         if request.attach_if_exists && request.group_target.is_none() {
             if let Some(existing) = request.session_name.as_ref() {
-                let session_exists = {
+                let existing_session_id = {
                     let state = self.state.lock().await;
-                    state.sessions.contains_session(existing)
+                    state.sessions.session(existing).map(rmux_core::Session::id)
                 };
-                if session_exists {
+                if let Some(session_id) = existing_session_id {
                     let session_name = existing.clone();
+                    self.queue_exact_session_inline_hook(
+                        rmux_proto::HookName::AfterNewSession,
+                        session_name.clone(),
+                        session_id,
+                        None,
+                        crate::hook_runtime::PendingInlineHookFormat::AfterCommand,
+                    );
                     if !request.skip_environment_update {
                         let mut state = self.state.lock().await;
                         if let Some(client_environment) = client_environment.as_ref() {
@@ -407,6 +414,26 @@ impl RequestHandler {
                             &session_name,
                             requester_pid,
                             request.kill_other_clients,
+                        )
+                        .await;
+                    }
+                    self.pause_before_created_session_control_attach(&session_name)
+                        .await;
+                    if self
+                        .prepare_created_session_control_attach(
+                            requester_pid,
+                            &session_name,
+                            session_id,
+                        )
+                        .await
+                    {
+                        self.emit_for_session_identity(
+                            LifecycleEvent::ClientSessionChanged {
+                                session_name: session_name.clone(),
+                                client_name: Some(requester_pid.to_string()),
+                            },
+                            &session_name,
+                            session_id,
                         )
                         .await;
                     }
@@ -467,7 +494,7 @@ impl RequestHandler {
         let socket_path = self.socket_path();
         #[cfg(windows)]
         let mut deferred_initial_spawn = None;
-        let (response, silence_template_session) = {
+        let (response, silence_template_session, created_session_id) = {
             let mut state = self.state.lock().await;
             let creation_options = resolve_session_creation_options(
                 &state.options,
@@ -660,6 +687,11 @@ impl RequestHandler {
                 }
             }
 
+            let created_session_id = state
+                .sessions
+                .session(&session_name)
+                .expect("newly created session must still exist")
+                .id();
             let silence_template_session =
                 created_group.and_then(|created| created.template_session);
             (
@@ -669,6 +701,7 @@ impl RequestHandler {
                     output: None,
                 }),
                 silence_template_session,
+                created_session_id,
             )
         };
 
@@ -691,6 +724,7 @@ impl RequestHandler {
         self.finish_new_session_lifecycle(
             requester_pid,
             &session_name,
+            created_session_id,
             silence_template_session.as_ref(),
             detached,
         )

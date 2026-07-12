@@ -1,4 +1,4 @@
-use rmux_proto::{SessionName, WindowTarget};
+use rmux_proto::{SessionId, SessionName, WindowTarget};
 
 use super::{desired_silence_timers, monitor_silence_seconds, RequestHandler, SilenceTimerState};
 
@@ -6,11 +6,16 @@ impl RequestHandler {
     pub(in crate::handler) async fn sync_new_session_silence_timers(
         &self,
         session_name: &SessionName,
+        session_id: SessionId,
         template_session: Option<&SessionName>,
     ) {
+        let state = self.state.lock().await;
         let (desired, inherited_from) = {
-            let state = self.state.lock().await;
-            let Some(session) = state.sessions.session(session_name) else {
+            let Some(session) = state
+                .sessions
+                .session(session_name)
+                .filter(|session| session.id() == session_id)
+            else {
                 return;
             };
             let targets = session
@@ -120,5 +125,6 @@ impl RequestHandler {
         for desired in configure_fresh {
             self.configure_silence_timer(desired);
         }
+        drop(state);
     }
 }

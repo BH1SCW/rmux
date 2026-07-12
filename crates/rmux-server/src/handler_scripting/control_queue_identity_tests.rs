@@ -1,10 +1,12 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::time::Duration;
 
 use rmux_core::command_parser::CommandParser;
 use rmux_proto::{
-    AttachSessionRequest, ControlMode, KillSessionRequest, NewSessionRequest, Request, Response,
-    SessionName, TerminalSize, WaitForMode, WaitForRequest,
+    AttachSessionRequest, ControlMode, HookLifecycle, HookName, KillSessionRequest,
+    NewSessionRequest, Request, Response, ScopeSelector, SessionName, SetHookRequest, TerminalSize,
+    WaitForMode, WaitForRequest,
 };
 use tokio::sync::mpsc;
 
@@ -252,6 +254,292 @@ async fn stale_new_session_outcome_cannot_bind_a_reused_control_pid() {
     assert_replacement_control_is_unbound(&handler, requester_pid, replacement_control_id).await;
 }
 
+#[tokio::test]
+async fn control_queue_new_session_rejects_same_name_replacement_before_attach() {
+    let handler = RequestHandler::new();
+    let requester_pid = 93_778;
+    let session_name =
+        SessionName::new("control-queue-new-session-aba").expect("valid session name");
+    let hook_response = handler
+        .handle(Request::SetHook(SetHookRequest {
+            scope: ScopeSelector::Global,
+            hook: HookName::AfterNewSession,
+            command: "set-environment -g CONTROL_NEW_SESSION_HOOK ran".to_owned(),
+            lifecycle: HookLifecycle::Persistent,
+        }))
+        .await;
+    assert!(
+        matches!(hook_response, Response::SetHook(_)),
+        "{hook_response:?}"
+    );
+    let pause = handler.install_created_session_control_attach_pause(session_name.clone());
+    let (control_id, mut control_events) = register_control(&handler, requester_pid).await;
+    let commands = CommandParser::new()
+        .parse(&format!("new-session -s {session_name}"))
+        .expect("new-session command parses");
+    let queued_handler = handler.clone();
+    let queued = tokio::spawn(async move {
+        queued_handler
+            .execute_control_commands_identity(requester_pid, control_id, commands)
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(1), pause.reached.notified())
+        .await
+        .expect("new-session reaches the pre-attach pause");
+    let original_session_id = session_id(&handler, &session_name).await;
+    let killed = handler
+        .handle(Request::KillSession(KillSessionRequest {
+            target: session_name.clone(),
+            kill_all_except_target: false,
+            clear_alerts: false,
+            kill_group: false,
+        }))
+        .await;
+    assert!(matches!(killed, Response::KillSession(_)), "{killed:?}");
+    crate::hook_runtime::with_hook_execution(
+        Vec::new(),
+        create_session(&handler, session_name.clone()),
+    )
+    .await;
+    let replacement_session_id = session_id(&handler, &session_name).await;
+    let replacement_window_id = active_window_id(&handler, &session_name).await;
+    assert_ne!(replacement_session_id, original_session_id);
+
+    pause.release.notify_one();
+    let result = queued.await.expect("control queue joins");
+    assert!(
+        result.error.is_some(),
+        "stale new-session identity must fail closed"
+    );
+
+    {
+        let state = handler.state.lock().await;
+        assert_eq!(
+            state
+                .sessions
+                .session(&session_name)
+                .expect("replacement session survives")
+                .last_attached_at(),
+            None,
+            "the stale new-session must not touch the replacement"
+        );
+        assert_eq!(
+            state.environment.global_value("CONTROL_NEW_SESSION_HOOK"),
+            None,
+            "the exact inline hook must not run against the replacement"
+        );
+    }
+    {
+        let active_control = handler.active_control.lock().await;
+        let active = active_control
+            .by_pid
+            .get(&requester_pid)
+            .expect("control client remains registered");
+        assert_eq!(active.id, control_id);
+        assert_eq!(active.session_name, None);
+        assert_eq!(active.session_id, None);
+    }
+    while let Ok(event) = control_events.try_recv() {
+        match event {
+            ControlServerEvent::SessionChanged(Some(changed_session)) => {
+                assert_ne!(
+                    changed_session, session_name,
+                    "replacement must stay unbound"
+                );
+            }
+            ControlServerEvent::Notification(line) => {
+                assert_ne!(
+                    line,
+                    format!("%window-add @{replacement_window_id}"),
+                    "replacement window must not be announced by the stale new-session"
+                );
+            }
+            ControlServerEvent::SessionChanged(None)
+            | ControlServerEvent::Refresh
+            | ControlServerEvent::Exit(_) => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn control_queue_new_session_attach_existing_rejects_same_name_replacement() {
+    let handler = RequestHandler::new();
+    let requester_pid = 93_779;
+    let session_name =
+        SessionName::new("control-queue-new-session-attach-aba").expect("valid session name");
+    create_session(&handler, session_name.clone()).await;
+    let original_session_id = session_id(&handler, &session_name).await;
+    let pause = handler.install_created_session_control_attach_pause(session_name.clone());
+    let (control_id, mut control_events) = register_control(&handler, requester_pid).await;
+    let commands = CommandParser::new()
+        .parse(&format!("new-session -A -s {session_name}"))
+        .expect("new-session attach command parses");
+    let queued_handler = handler.clone();
+    let queued = tokio::spawn(async move {
+        queued_handler
+            .execute_control_commands_identity(requester_pid, control_id, commands)
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(1), pause.reached.notified())
+        .await
+        .expect("attach-if-exists reaches the pre-attach pause");
+    let killed = handler
+        .handle(Request::KillSession(KillSessionRequest {
+            target: session_name.clone(),
+            kill_all_except_target: false,
+            clear_alerts: false,
+            kill_group: false,
+        }))
+        .await;
+    assert!(matches!(killed, Response::KillSession(_)), "{killed:?}");
+    create_session(&handler, session_name.clone()).await;
+    let replacement_session_id = session_id(&handler, &session_name).await;
+    let replacement_window_id = active_window_id(&handler, &session_name).await;
+    assert_ne!(replacement_session_id, original_session_id);
+
+    pause.release.notify_one();
+    let result = queued.await.expect("control queue joins");
+    assert!(
+        result.error.is_some(),
+        "stale attach-if-exists identity must fail closed"
+    );
+
+    {
+        let state = handler.state.lock().await;
+        assert_eq!(
+            state
+                .sessions
+                .session(&session_name)
+                .expect("replacement session survives")
+                .last_attached_at(),
+            None,
+            "stale attach-if-exists must not touch the replacement"
+        );
+    }
+    {
+        let active_control = handler.active_control.lock().await;
+        let active = active_control
+            .by_pid
+            .get(&requester_pid)
+            .expect("control client remains registered");
+        assert_eq!(active.id, control_id);
+        assert_eq!(active.session_name, None);
+        assert_eq!(active.session_id, None);
+    }
+    while let Ok(event) = control_events.try_recv() {
+        match event {
+            ControlServerEvent::SessionChanged(Some(changed_session)) => {
+                assert_ne!(
+                    changed_session, session_name,
+                    "replacement must stay unbound"
+                );
+            }
+            ControlServerEvent::Notification(line) => {
+                assert_ne!(
+                    line,
+                    format!("%window-add @{replacement_window_id}"),
+                    "replacement window must not be announced by stale attach-if-exists"
+                );
+            }
+            ControlServerEvent::SessionChanged(None)
+            | ControlServerEvent::Refresh
+            | ControlServerEvent::Exit(_) => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn control_queue_new_session_binds_captured_identity() {
+    let handler = RequestHandler::new();
+    let requester_pid = 93_780;
+    let session_name =
+        SessionName::new("control-queue-new-session-bind").expect("valid session name");
+    let (control_id, _control_events) = register_control(&handler, requester_pid).await;
+    let commands = CommandParser::new()
+        .parse(&format!("new-session -s {session_name}"))
+        .expect("new-session command parses");
+
+    let result = handler
+        .execute_control_commands_identity(requester_pid, control_id, commands)
+        .await;
+    assert_eq!(result.error, None, "{result:?}");
+
+    let expected_session_id = session_id(&handler, &session_name).await;
+    let active_control = handler.active_control.lock().await;
+    let active = active_control
+        .by_pid
+        .get(&requester_pid)
+        .expect("control client remains registered");
+    assert_eq!(active.id, control_id);
+    assert_eq!(active.session_name.as_ref(), Some(&session_name));
+    assert_eq!(active.session_id, Some(expected_session_id));
+}
+
+#[tokio::test]
+async fn control_queue_new_session_attach_existing_binds_captured_identity() {
+    let handler = RequestHandler::new();
+    let requester_pid = 93_781;
+    let session_name =
+        SessionName::new("control-queue-new-session-attach").expect("valid session name");
+    create_session(&handler, session_name.clone()).await;
+    let expected_session_id = session_id(&handler, &session_name).await;
+    let expected_window_id = active_window_id(&handler, &session_name).await;
+    let (control_id, mut control_events) = register_control(&handler, requester_pid).await;
+    let commands = CommandParser::new()
+        .parse(&format!("new-session -A -s {session_name}"))
+        .expect("new-session attach command parses");
+
+    let result = handler
+        .execute_control_commands_identity(requester_pid, control_id, commands)
+        .await;
+    assert_eq!(result.error, None, "{result:?}");
+
+    {
+        let state = handler.state.lock().await;
+        assert!(
+            state
+                .sessions
+                .session(&session_name)
+                .expect("session survives")
+                .last_attached_at()
+                .is_some(),
+            "the selected session is touched exactly during the stable bind"
+        );
+    }
+    {
+        let active_control = handler.active_control.lock().await;
+        let active = active_control
+            .by_pid
+            .get(&requester_pid)
+            .expect("control client remains registered");
+        assert_eq!(active.id, control_id);
+        assert_eq!(active.session_name.as_ref(), Some(&session_name));
+        assert_eq!(active.session_id, Some(expected_session_id));
+    }
+    let mut saw_session_changed = false;
+    let mut saw_window_add = false;
+    while let Ok(event) = control_events.try_recv() {
+        match event {
+            ControlServerEvent::SessionChanged(Some(changed_session)) => {
+                saw_session_changed |= changed_session == session_name;
+            }
+            ControlServerEvent::Notification(line) => {
+                saw_window_add |= line == format!("%window-add @{expected_window_id}");
+            }
+            ControlServerEvent::SessionChanged(None)
+            | ControlServerEvent::Refresh
+            | ControlServerEvent::Exit(_) => {}
+        }
+    }
+    assert!(
+        saw_session_changed,
+        "control binding event must be delivered"
+    );
+    assert!(saw_window_add, "selected window must be announced");
+}
+
 async fn create_session(handler: &RequestHandler, session_name: SessionName) {
     let response = handler
         .handle(Request::NewSession(NewSessionRequest {
@@ -271,6 +559,19 @@ async fn session_id(handler: &RequestHandler, session_name: &SessionName) -> rmu
         .session(session_name)
         .expect("session exists")
         .id()
+}
+
+async fn active_window_id(handler: &RequestHandler, session_name: &SessionName) -> u32 {
+    let state = handler.state.lock().await;
+    let session = state
+        .sessions
+        .session(session_name)
+        .expect("session exists");
+    session
+        .window_at(session.active_window_index())
+        .expect("session has an active window")
+        .id()
+        .as_u32()
 }
 
 async fn register_control(

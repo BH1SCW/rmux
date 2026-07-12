@@ -1,7 +1,7 @@
 use rmux_core::{
     command_parser::{CommandArgument, CommandParseError, ParsedCommand, ParsedCommands},
     command_queue::CommandQueue,
-    LifecycleEvent, PaneGeometry, PaneId, ENVIRON_HIDDEN,
+    PaneGeometry, PaneId, ENVIRON_HIDDEN,
 };
 use rmux_proto::request::Request;
 use rmux_proto::{
@@ -1158,20 +1158,9 @@ impl RequestHandler {
 
         if matches!(request, Request::NewSession(_) | Request::NewSessionExt(_)) {
             if let Response::NewSession(response) = &outcome.response {
-                if !response.detached
-                    && self
-                        .attach_control_session_for_queue(
-                            control_identity,
-                            &response.session_name,
-                            None,
-                        )
-                        .await?
-                {
-                    self.emit(LifecycleEvent::ClientSessionChanged {
-                        session_name: response.session_name.clone(),
-                        client_name: Some(requester_pid.to_string()),
-                    })
-                    .await;
+                if !response.detached {
+                    self.validate_control_session_for_queue(control_identity)
+                        .await?;
                 }
             }
         }

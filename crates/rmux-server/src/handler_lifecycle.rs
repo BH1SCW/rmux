@@ -72,6 +72,7 @@ enum HookDispatchCurrentTarget {
     Dynamic(Option<Target>),
     Stable(StableLifecycleTargetIdentity),
     ExactPane(ExactPaneHookTarget),
+    ExactSession(SessionId),
     MissingStable,
 }
 
@@ -730,6 +731,7 @@ impl RequestHandler {
             scope,
             current_target,
             exact_pane_target: None,
+            exact_session_id: None,
             skip_dispatch: false,
             format_mode,
         });
@@ -747,6 +749,26 @@ impl RequestHandler {
             scope: ScopeSelector::Pane(target.clone()),
             current_target: Some(Target::Pane(target)),
             exact_pane_target: Some(identity),
+            exact_session_id: None,
+            skip_dispatch: false,
+            format_mode,
+        });
+    }
+
+    pub(in crate::handler) fn queue_exact_session_inline_hook(
+        &self,
+        hook: HookName,
+        session_name: rmux_proto::SessionName,
+        session_id: SessionId,
+        current_target: Option<Target>,
+        format_mode: PendingInlineHookFormat,
+    ) {
+        queue_inline_hook(PendingInlineHook {
+            hook,
+            scope: ScopeSelector::Session(session_name),
+            current_target,
+            exact_pane_target: None,
+            exact_session_id: Some(session_id),
             skip_dispatch: false,
             format_mode,
         });
@@ -762,6 +784,7 @@ impl RequestHandler {
             scope: ScopeSelector::Global,
             current_target: None,
             exact_pane_target: None,
+            exact_session_id: None,
             skip_dispatch: true,
             format_mode,
         });
@@ -783,10 +806,14 @@ impl RequestHandler {
                     after_hook_format_values(pending.hook, parsed_command)
                 }
             };
-            let current_target = pending.exact_pane_target.map_or_else(
-                || HookDispatchCurrentTarget::Dynamic(pending.current_target),
-                HookDispatchCurrentTarget::ExactPane,
-            );
+            let current_target = match (pending.exact_pane_target, pending.exact_session_id) {
+                (Some(identity), None) => HookDispatchCurrentTarget::ExactPane(identity),
+                (None, Some(session_id)) => HookDispatchCurrentTarget::ExactSession(session_id),
+                (None, None) => HookDispatchCurrentTarget::Dynamic(pending.current_target),
+                (Some(_), Some(_)) => {
+                    unreachable!("inline hook cannot carry pane and session identities")
+                }
+            };
             self.run_built_in_hook_dispatch_with_target(
                 requester_pid,
                 pending.hook,
@@ -924,6 +951,12 @@ impl RequestHandler {
                     };
                     target_to_scope(&target)
                 }
+                HookDispatchCurrentTarget::ExactSession(session_id) => {
+                    let Some(target) = resolve_stable_session_target(&state, *session_id) else {
+                        return;
+                    };
+                    target_to_scope(&target)
+                }
                 _ => scope,
             };
             match super::resolve_hook_scope_identity(&state, &scope) {
@@ -980,6 +1013,21 @@ impl RequestHandler {
                                     hook = ?hook_name,
                                     source,
                                     "stopping inline hook dispatch because its exact pane target no longer exists"
+                                );
+                                break;
+                            };
+                            Some(target)
+                        }
+                        HookDispatchCurrentTarget::ExactSession(session_id) => {
+                            let identity = StableLifecycleTargetIdentity::Session {
+                                session_id: *session_id,
+                            };
+                            let Some(target) = self.stable_hook_command_target(&identity).await
+                            else {
+                                warn!(
+                                    hook = ?hook_name,
+                                    source,
+                                    "stopping inline hook dispatch because its exact session target no longer exists"
                                 );
                                 break;
                             };
