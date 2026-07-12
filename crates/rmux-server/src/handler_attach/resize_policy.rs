@@ -374,30 +374,30 @@ impl RequestHandler {
         &self,
         session_name: &SessionName,
     ) -> Vec<u32> {
-        let stale_pids = {
+        let stale_clients = {
             let active_attach = self.active_attach.lock().await;
             active_attach
                 .by_pid
                 .iter()
-                .filter_map(|(pid, active)| {
-                    (&active.session_name == session_name
+                .filter(|(_, active)| {
+                    &active.session_name == session_name
                         && (active.control_tx.is_closed()
                             || active.control_backlog.load(Ordering::Acquire)
-                                >= super::ATTACH_CONTROL_BACKLOG_LIMIT))
-                        .then_some(*pid)
+                                >= super::ATTACH_CONTROL_BACKLOG_LIMIT)
                 })
+                .map(|(pid, active)| active.identity(*pid))
                 .collect::<Vec<_>>()
         };
-        self.remove_attached_clients_for_session(session_name, stale_pids)
+        self.remove_attached_clients_for_session(session_name, stale_clients)
             .await
     }
 
     pub(in crate::handler) async fn remove_attached_clients_for_session(
         &self,
         session_name: &SessionName,
-        attach_pids: Vec<u32>,
+        attach_identities: Vec<super::ActiveAttachIdentity>,
     ) -> Vec<u32> {
-        if attach_pids.is_empty() {
+        if attach_identities.is_empty() {
             return Vec::new();
         }
         let (removed, key_tables, overlays) = {
@@ -405,11 +405,12 @@ impl RequestHandler {
             let mut removed = Vec::new();
             let mut key_tables = Vec::new();
             let mut overlays = Vec::new();
-            for pid in attach_pids {
+            for identity in attach_identities {
+                let pid = identity.attach_pid();
                 let remove = active_attach
                     .by_pid
                     .get(&pid)
-                    .is_some_and(|active| &active.session_name == session_name);
+                    .is_some_and(|active| identity.matches(pid, session_name, active));
                 if remove {
                     let mut active = active_attach
                         .remove_attached_client(pid)

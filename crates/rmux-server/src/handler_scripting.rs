@@ -417,6 +417,10 @@ impl RequestHandler {
         mode: QueueMode,
     ) -> Result<QueueCommandAction, RmuxError> {
         let command_for_hooks = command.clone();
+        if mode == QueueMode::Control {
+            self.validate_control_queue_session_identity(requester_pid)
+                .await?;
+        }
         let attached_session = self.current_session_candidate(requester_pid).await;
         let socket_path = self.socket_path();
         let requester_pane_id = context

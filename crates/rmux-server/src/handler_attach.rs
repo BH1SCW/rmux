@@ -81,7 +81,8 @@ pub(in crate::handler) use resize_policy::{
 };
 pub(crate) use state::AttachRegistration;
 pub(super) use state::{
-    ActiveAttach, ActiveAttachState, DisplayPanesClientState, DisplayPanesLabel,
+    ActiveAttach, ActiveAttachIdentity, ActiveAttachState, DisplayPanesClientState,
+    DisplayPanesLabel,
 };
 
 impl RequestHandler {

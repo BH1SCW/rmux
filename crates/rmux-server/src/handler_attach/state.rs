@@ -69,6 +69,41 @@ pub(in crate::handler) struct ActiveAttach {
     pub(in crate::handler) display_panes: Option<DisplayPanesClientState>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::handler) struct ActiveAttachIdentity {
+    attach_pid: u32,
+    attach_id: u64,
+    session_id: SessionId,
+}
+
+impl ActiveAttachIdentity {
+    pub(in crate::handler) const fn attach_pid(self) -> u32 {
+        self.attach_pid
+    }
+
+    pub(in crate::handler) fn matches(
+        self,
+        attach_pid: u32,
+        session_name: &rmux_proto::SessionName,
+        active: &ActiveAttach,
+    ) -> bool {
+        self.attach_pid == attach_pid
+            && self.attach_id == active.id
+            && self.session_id == active.session_id
+            && &active.session_name == session_name
+    }
+}
+
+impl ActiveAttach {
+    pub(in crate::handler) const fn identity(&self, attach_pid: u32) -> ActiveAttachIdentity {
+        ActiveAttachIdentity {
+            attach_pid,
+            attach_id: self.id,
+            session_id: self.session_id,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::handler) struct DisplayPanesClientState {
     pub(in crate::handler) id: u64,
@@ -219,9 +254,17 @@ impl ActiveAttachState {
         &self,
         attach_pid: u32,
     ) -> Result<Option<rmux_proto::SessionName>, rmux_proto::RmuxError> {
+        self.last_session_identity_for_client(attach_pid)
+            .map(|identity| identity.map(|(session_name, _)| session_name))
+    }
+
+    pub(in crate::handler) fn last_session_identity_for_client(
+        &self,
+        attach_pid: u32,
+    ) -> Result<Option<(rmux_proto::SessionName, SessionId)>, rmux_proto::RmuxError> {
         self.by_pid
             .get(&attach_pid)
-            .map(|active| active.last_session.clone())
+            .map(|active| active.last_session.clone().zip(active.last_session_id))
             .ok_or_else(|| rmux_proto::RmuxError::Server("attached client disappeared".to_owned()))
     }
 

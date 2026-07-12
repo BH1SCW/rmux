@@ -535,6 +535,7 @@ impl RequestHandler {
                 .await;
         }
         if hooks_disabled() {
+            self.dispatch_lifecycle_control_effects(&event).await;
             return;
         }
         let queued = {
@@ -546,6 +547,7 @@ impl RequestHandler {
 
     pub(in crate::handler) async fn emit_without_attached_refresh(&self, event: LifecycleEvent) {
         if hooks_disabled() {
+            self.dispatch_lifecycle_control_effects(&event).await;
             return;
         }
         let queued = {
@@ -557,6 +559,7 @@ impl RequestHandler {
 
     pub(in crate::handler) async fn emit_prepared(&self, event: QueuedLifecycleEvent) {
         if hooks_disabled() {
+            self.dispatch_lifecycle_control_effects(&event.event).await;
             return;
         }
         let _ = self.hook_events.send(event.clone());
@@ -575,6 +578,7 @@ impl RequestHandler {
                 .await;
         }
         if hooks_disabled() {
+            self.dispatch_lifecycle_control_effects(&event).await;
             return;
         }
         let queued = {
@@ -622,8 +626,7 @@ impl RequestHandler {
     }
 
     pub(in crate::handler) async fn dispatch_lifecycle_hook(&self, event: QueuedLifecycleEvent) {
-        self.dispatch_control_notifications(&event.event).await;
-        self.refresh_control_sessions_for_event(&event.event).await;
+        self.dispatch_lifecycle_control_effects(&event.event).await;
 
         if event.hooks.is_empty() {
             return;
@@ -653,6 +656,11 @@ impl RequestHandler {
             "lifecycle",
         )
         .await;
+    }
+
+    async fn dispatch_lifecycle_control_effects(&self, event: &LifecycleEvent) {
+        self.dispatch_control_notifications(event).await;
+        self.refresh_control_sessions_for_event(event).await;
     }
 
     pub(in crate::handler) fn queue_inline_hook(

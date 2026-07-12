@@ -450,11 +450,15 @@ impl RequestHandler {
         };
         active.suspended = true;
         let session_name = active.session_name.clone();
-        let remove = active.control_tx.send(AttachControl::Suspend).is_err();
+        let stale_client = active
+            .control_tx
+            .send(AttachControl::Suspend)
+            .is_err()
+            .then(|| active.identity(attach_pid));
         drop(active_attach);
-        if remove {
+        if let Some(stale_client) = stale_client {
             let removed_stale_clients = self
-                .remove_attached_clients_for_session(&session_name, vec![attach_pid])
+                .remove_attached_clients_for_session(&session_name, vec![stale_client])
                 .await;
             if !removed_stale_clients.is_empty() {
                 let _ = self

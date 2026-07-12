@@ -3,11 +3,11 @@ use std::sync::Arc;
 
 use super::RequestHandler;
 use crate::control::{ControlModeUpgrade, ControlServerEvent, CONTROL_SERVER_EVENT_CAPACITY};
-use rmux_core::LifecycleEvent;
+use rmux_core::{command_parser::CommandParser, LifecycleEvent};
 use rmux_proto::{
     ClientTerminalContext, ControlMode, KillSessionRequest, KillWindowRequest, NewSessionRequest,
     NewWindowRequest, OptionName, Request, Response, ScopeSelector, SessionName, SetOptionMode,
-    TerminalSize, WindowTarget,
+    TerminalSize, WaitForMode, WaitForRequest, WindowTarget,
 };
 use tokio::sync::mpsc;
 
@@ -146,6 +146,173 @@ async fn control_client_exits_when_its_target_session_is_killed() {
     assert!(matches!(response, Response::KillSession(_)));
 
     assert_has_exit(&drain_control_events(&mut rx));
+}
+
+#[tokio::test]
+async fn hook_execution_kill_session_still_exits_control_without_requeueing_hooks() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("hook-control-close-alpha");
+    let requester_pid = 42_457;
+    new_session(&handler, &alpha).await;
+    let mut rx = register_control_session(&handler, requester_pid, alpha.clone()).await;
+    let _ = drain_control_events(&mut rx);
+    let mut lifecycle_events = handler.subscribe_lifecycle_events();
+
+    let outcome = crate::hook_runtime::with_hook_execution(Vec::new(), async {
+        handler
+            .dispatch(
+                requester_pid,
+                Request::KillSession(KillSessionRequest {
+                    target: alpha,
+                    kill_all_except_target: false,
+                    clear_alerts: false,
+                    kill_group: false,
+                }),
+            )
+            .await
+    })
+    .await;
+
+    assert!(matches!(outcome.response, Response::KillSession(_)));
+    assert!(matches!(
+        lifecycle_events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    assert_has_exit(&drain_control_events(&mut rx));
+}
+
+#[tokio::test]
+async fn closing_control_queue_rejects_follow_on_mutation_after_session_name_reuse() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("closing-control-queue-alpha");
+    let requester_pid = 42_458;
+    let wait_channel = "closing-control-queue-wait";
+    new_session(&handler, &alpha).await;
+    let original_session_id = handler
+        .state
+        .lock()
+        .await
+        .sessions
+        .session(&alpha)
+        .expect("original session exists")
+        .id();
+    let mut rx = register_control_session(&handler, requester_pid, alpha.clone()).await;
+    let _ = drain_control_events(&mut rx);
+    let command = format!("wait-for {wait_channel}; set-environment CONTROL_AFTER_CLOSE mutated");
+    let commands = CommandParser::new()
+        .parse(&command)
+        .expect("control commands parse");
+    let queued_handler = handler.clone();
+    let queued = tokio::spawn(async move {
+        queued_handler
+            .execute_control_commands(requester_pid, commands)
+            .await
+    });
+    wait_until_wait_for_count(&handler, wait_channel, 1).await;
+
+    let killed = handler
+        .handle(Request::KillSession(KillSessionRequest {
+            target: alpha.clone(),
+            kill_all_except_target: false,
+            clear_alerts: false,
+            kill_group: false,
+        }))
+        .await;
+    assert!(matches!(killed, Response::KillSession(_)), "{killed:?}");
+    assert_has_exit(&drain_control_events(&mut rx));
+    new_session(&handler, &alpha).await;
+    let replacement_session_id = handler
+        .state
+        .lock()
+        .await
+        .sessions
+        .session(&alpha)
+        .expect("replacement session exists")
+        .id();
+    assert_ne!(replacement_session_id, original_session_id);
+
+    let signaled = handler
+        .handle(Request::WaitFor(WaitForRequest {
+            channel: wait_channel.to_owned(),
+            mode: WaitForMode::Signal,
+        }))
+        .await;
+    assert!(matches!(signaled, Response::WaitFor(_)), "{signaled:?}");
+    let result = queued.await.expect("control queue task joins");
+    assert!(
+        result.error.is_some(),
+        "the closing control queue must reject its follow-on command"
+    );
+    let state = handler.state.lock().await;
+    assert_eq!(
+        state
+            .environment
+            .session_value(&alpha, "CONTROL_AFTER_CLOSE"),
+        None,
+        "the follow-on command must not mutate the replacement session"
+    );
+}
+
+#[tokio::test]
+async fn nonclosing_control_queue_revalidates_session_id_before_implicit_mutation() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("stale-control-candidate-alpha");
+    let requester_pid = 42_459;
+    new_session(&handler, &alpha).await;
+    let _rx = register_control_session(&handler, requester_pid, alpha.clone()).await;
+    let original_session_id = handler
+        .state
+        .lock()
+        .await
+        .sessions
+        .session(&alpha)
+        .expect("original session exists")
+        .id();
+    let replacement_session_id = {
+        let mut state = handler.state.lock().await;
+        state
+            .sessions
+            .remove_session(&alpha)
+            .expect("original session removal succeeds");
+        state
+            .sessions
+            .create_session(alpha.clone(), TerminalSize { cols: 80, rows: 24 })
+            .expect("replacement session creation succeeds");
+        state
+            .sessions
+            .session(&alpha)
+            .expect("replacement session exists")
+            .id()
+    };
+    assert_ne!(replacement_session_id, original_session_id);
+    assert_eq!(handler.current_session_candidate(requester_pid).await, None);
+
+    let commands = CommandParser::new()
+        .parse("set-environment CONTROL_STALE_ID mutated")
+        .expect("control command parses");
+    let result = handler
+        .execute_control_commands(requester_pid, commands)
+        .await;
+
+    assert!(matches!(
+        result.error,
+        Some(rmux_proto::RmuxError::SessionNotFound(_))
+    ));
+    let state = handler.state.lock().await;
+    assert_eq!(
+        state.environment.session_value(&alpha, "CONTROL_STALE_ID"),
+        None
+    );
+}
+
+async fn wait_until_wait_for_count(handler: &RequestHandler, channel: &str, expected: usize) {
+    for _ in 0..200 {
+        if handler.wait_for_counts(channel).0 == expected {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(handler.wait_for_counts(channel).0, expected);
 }
 
 #[tokio::test]

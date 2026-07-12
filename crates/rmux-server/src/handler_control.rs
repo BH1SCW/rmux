@@ -228,8 +228,49 @@ impl RequestHandler {
             }
         }
 
+        let candidate = {
+            let active_control = self.active_control.lock().await;
+            active_control.current_session_candidate(requester_pid)
+        }?;
+        let state = self.state.lock().await;
+        state
+            .sessions
+            .session(&candidate.0)
+            .is_some_and(|session| session.id() == candidate.1)
+            .then_some(candidate.0)
+    }
+
+    pub(super) async fn validate_control_queue_session_identity(
+        &self,
+        requester_pid: u32,
+    ) -> Result<(), rmux_proto::RmuxError> {
+        let state = self.state.lock().await;
         let active_control = self.active_control.lock().await;
-        active_control.current_session_candidate(requester_pid)
+        let Some(active) = active_control.by_pid.get(&requester_pid) else {
+            return Ok(());
+        };
+        if active.closing.load(Ordering::SeqCst) {
+            return Err(rmux_proto::RmuxError::Server(
+                "control client is closing".to_owned(),
+            ));
+        }
+        match (active.session_name.as_ref(), active.session_id) {
+            (None, None) => Ok(()),
+            (Some(session_name), Some(session_id))
+                if state
+                    .sessions
+                    .session(session_name)
+                    .is_some_and(|session| session.id() == session_id) =>
+            {
+                Ok(())
+            }
+            (Some(session_name), _) => Err(rmux_proto::RmuxError::SessionNotFound(
+                session_name.to_string(),
+            )),
+            (None, Some(_)) => Err(rmux_proto::RmuxError::Server(
+                "control client has an invalid session identity".to_owned(),
+            )),
+        }
     }
 
     pub(super) async fn resolve_managed_client(
@@ -624,16 +665,25 @@ impl RequestHandler {
         &self,
         requester_pid: u32,
     ) -> Option<rmux_proto::SessionName> {
+        self.control_last_session_identity(requester_pid)
+            .await
+            .map(|(session_name, _)| session_name)
+    }
+
+    pub(crate) async fn control_last_session_identity(
+        &self,
+        requester_pid: u32,
+    ) -> Option<(rmux_proto::SessionName, SessionId)> {
         let state = self.state.lock().await;
         let active_control = self.active_control.lock().await;
         let active = active_control.by_pid.get(&requester_pid)?;
-        let session_name = active.last_session.as_ref()?;
+        let session_name = active.last_session.clone()?;
         let session_id = active.last_session_id?;
         state
             .sessions
-            .session(session_name)
+            .session(&session_name)
             .is_some_and(|session| session.id() == session_id)
-            .then(|| session_name.clone())
+            .then_some((session_name, session_id))
     }
 
     pub(crate) async fn control_session_panes(
@@ -728,9 +778,15 @@ impl ActiveControlState {
             .count()
     }
 
-    fn current_session_candidate(&self, requester_pid: u32) -> Option<rmux_proto::SessionName> {
+    fn current_session_candidate(
+        &self,
+        requester_pid: u32,
+    ) -> Option<(rmux_proto::SessionName, SessionId)> {
         if let Some(active) = self.by_pid.get(&requester_pid) {
-            return active.session_name.clone();
+            if active.closing.load(Ordering::SeqCst) {
+                return None;
+            }
+            return active.session_name.clone().zip(active.session_id);
         }
 
         if self.by_pid.len() == 1 {
@@ -738,7 +794,8 @@ impl ActiveControlState {
                 .by_pid
                 .values()
                 .next()
-                .and_then(|active| active.session_name.clone());
+                .filter(|active| !active.closing.load(Ordering::SeqCst))
+                .and_then(|active| active.session_name.clone().zip(active.session_id));
         }
 
         None
