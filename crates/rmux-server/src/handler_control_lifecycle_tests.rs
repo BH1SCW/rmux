@@ -6,8 +6,8 @@ use crate::control::{ControlModeUpgrade, ControlServerEvent, CONTROL_SERVER_EVEN
 use rmux_core::{command_parser::CommandParser, LifecycleEvent};
 use rmux_proto::{
     ClientTerminalContext, ControlMode, KillSessionRequest, KillWindowRequest, NewSessionRequest,
-    NewWindowRequest, OptionName, Request, Response, ScopeSelector, SessionName, SetOptionMode,
-    TerminalSize, WaitForMode, WaitForRequest, WindowTarget,
+    NewWindowRequest, OptionName, RenameSessionRequest, Request, Response, ScopeSelector,
+    SessionName, SetOptionMode, TerminalSize, WaitForMode, WaitForRequest, WindowTarget,
 };
 use tokio::sync::mpsc;
 
@@ -75,6 +75,78 @@ async fn register_control_session(
         .await
         .expect("control session set succeeds");
     event_rx
+}
+
+#[tokio::test]
+async fn rename_session_commits_control_identity_before_a_concurrent_kill() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("rename-control-atomic-alpha");
+    let beta = session_name("rename-control-atomic-beta");
+    new_session(&handler, &alpha).await;
+    let requester_pid = 42_456;
+    let mut events = register_control_session(&handler, requester_pid, alpha.clone()).await;
+    assert!(matches!(
+        events.try_recv(),
+        Ok(ControlServerEvent::SessionChanged(Some(ref session_name)))
+            if session_name == &alpha
+    ));
+    let pause = handler.install_rename_session_control_commit_pause(alpha.clone());
+
+    let rename_handler = handler.clone();
+    let rename_alpha = alpha.clone();
+    let rename_beta = beta.clone();
+    let rename = tokio::spawn(async move {
+        rename_handler
+            .handle(Request::RenameSession(RenameSessionRequest {
+                target: rename_alpha,
+                new_name: rename_beta,
+            }))
+            .await
+    });
+
+    pause.reached.notified().await;
+    let kill_handler = handler.clone();
+    let kill_beta = beta.clone();
+    let kill = tokio::spawn(async move {
+        kill_handler
+            .handle(Request::KillSession(KillSessionRequest {
+                target: kill_beta,
+                kill_all_except_target: false,
+                clear_alerts: false,
+                kill_group: false,
+            }))
+            .await
+    });
+    tokio::task::yield_now().await;
+    pause.release.notify_one();
+
+    assert!(matches!(
+        rename.await.expect("rename task joins"),
+        Response::RenameSession(_)
+    ));
+    assert!(matches!(
+        kill.await.expect("kill task joins"),
+        Response::KillSession(_)
+    ));
+
+    let mut renamed = false;
+    let mut exited = false;
+    while let Ok(event) = events.try_recv() {
+        renamed |= matches!(
+            event,
+            ControlServerEvent::SessionChanged(Some(ref session_name)) if session_name == &beta
+        );
+        exited |= matches!(event, ControlServerEvent::Exit(_));
+    }
+    assert!(renamed, "control must observe the committed rename");
+    assert!(exited, "concurrent kill must exit the renamed control");
+    let active_control = handler.active_control.lock().await;
+    let active = active_control
+        .by_pid
+        .get(&requester_pid)
+        .expect("closing control remains until its transport finishes");
+    assert_eq!(active.session_name.as_ref(), Some(&beta));
+    assert!(active.closing.load(std::sync::atomic::Ordering::SeqCst));
 }
 
 async fn dispatch_as(handler: &RequestHandler, requester_pid: u32, request: Request) -> Response {

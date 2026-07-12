@@ -33,7 +33,7 @@ pub(super) struct SwitchSessionIdentity {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SwitchManagedClientIdentity {
+pub(super) enum SwitchManagedClientIdentity {
     Attach { pid: u32, attach_id: u64 },
     Control { pid: u32, control_id: u64 },
 }
@@ -73,7 +73,7 @@ fn install_switch_target_identity_pause(
 }
 
 #[cfg(test)]
-async fn pause_after_switch_target_identity_capture(session_name: &SessionName) {
+pub(super) async fn pause_after_switch_target_identity_capture(session_name: &SessionName) {
     let pause = SWITCH_TARGET_IDENTITY_PAUSE
         .lock()
         .expect("switch target identity pause lock")
@@ -459,38 +459,6 @@ impl RequestHandler {
         }
     }
 
-    async fn switch_managed_client_identity(
-        &self,
-        client: ManagedClient,
-    ) -> Result<SwitchManagedClientIdentity, RmuxError> {
-        match client {
-            ManagedClient::Attach(pid) => {
-                let active_attach = self.active_attach.lock().await;
-                let attach_id = active_attach
-                    .by_pid
-                    .get(&pid)
-                    .map(|active| active.id)
-                    .ok_or_else(|| attached_client_required("switch-client"))?;
-                Ok(SwitchManagedClientIdentity::Attach { pid, attach_id })
-            }
-            ManagedClient::Control(pid) => {
-                let expected_control_id =
-                    current_control_queue_identity(pid).map(|identity| identity.control_id());
-                let active_control = self.active_control.lock().await;
-                let control_id = active_control
-                    .by_pid
-                    .get(&pid)
-                    .filter(|active| {
-                        !active.closing.load(Ordering::SeqCst)
-                            && expected_control_id.is_none_or(|expected| active.id == expected)
-                    })
-                    .map(|active| active.id)
-                    .ok_or_else(|| attached_client_required("switch-client"))?;
-                Ok(SwitchManagedClientIdentity::Control { pid, control_id })
-            }
-        }
-    }
-
     async fn resolve_switch_managed_client_identity(
         &self,
         requester_pid: u32,
@@ -671,16 +639,12 @@ impl RequestHandler {
     pub(super) async fn switch_managed_client_to_session(
         &self,
         requester_pid: u32,
-        client: ManagedClient,
+        client: SwitchManagedClientIdentity,
         session_name: rmux_proto::SessionName,
         skip_environment_update: bool,
     ) -> Response {
         let target_session = match self.switch_session_identity(session_name).await {
             Ok(identity) => identity,
-            Err(error) => return Response::Error(ErrorResponse { error }),
-        };
-        let client = match self.switch_managed_client_identity(client).await {
-            Ok(client) => client,
             Err(error) => return Response::Error(ErrorResponse { error }),
         };
         self.switch_managed_client_to_session_identity(
@@ -822,11 +786,12 @@ impl RequestHandler {
                     .await
                 {
                     Ok(_previous_session_name) => {
-                        self.emit(LifecycleEvent::ClientSessionChanged {
+                        let event = LifecycleEvent::ClientSessionChanged {
                             session_name: session_name.clone(),
                             client_name: Some(attach_pid.to_string()),
-                        })
-                        .await;
+                        };
+                        self.emit_for_session_identity(event, &session_name, session_id)
+                            .await;
                         Response::SwitchClient(SwitchClientResponse { session_name })
                     }
                     Err(error) => Response::Error(ErrorResponse { error }),
@@ -846,11 +811,12 @@ impl RequestHandler {
                     .await
                 {
                     Ok(_previous_session_name) => {
-                        self.emit(LifecycleEvent::ClientSessionChanged {
+                        let event = LifecycleEvent::ClientSessionChanged {
                             session_name: session_name.clone(),
                             client_name: Some(control_pid.to_string()),
-                        })
-                        .await;
+                        };
+                        self.emit_for_session_identity(event, &session_name, session_id)
+                            .await;
                         Response::SwitchClient(SwitchClientResponse { session_name })
                     }
                     Err(error) => Response::Error(ErrorResponse { error }),
@@ -1155,8 +1121,8 @@ mod tests {
     use crate::client_flags::ClientFlags;
     use crate::control::{ControlModeUpgrade, ControlServerEvent, CONTROL_SERVER_EVENT_CAPACITY};
     use rmux_proto::{
-        ControlMode, KillSessionRequest, NewSessionRequest, NewWindowRequest, Request, Response,
-        TerminalSize,
+        AttachSessionExtRequest, ControlMode, KillSessionRequest, NewSessionRequest,
+        NewWindowRequest, Request, Response, TerminalSize,
     };
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
@@ -1340,6 +1306,67 @@ mod tests {
         assert_eq!(replacement.id, replacement_id);
         assert_eq!(replacement.session_name, alpha);
         assert_eq!(replacement.key_table_name, None);
+        assert!(!replacement.flags.contains(ClientFlags::READONLY));
+    }
+
+    #[tokio::test]
+    async fn attach_session_fails_closed_when_attach_pid_is_reregistered() {
+        let handler = RequestHandler::new();
+        let alpha = session_name("attach-generation-alpha");
+        let beta = session_name("attach-generation-beta");
+        create_session(&handler, alpha.clone()).await;
+        create_session(&handler, beta.clone()).await;
+
+        let attach_pid = 91_345;
+        let (old_tx, _old_rx) = mpsc::unbounded_channel();
+        let old_id = handler
+            .register_attach(attach_pid, alpha.clone(), old_tx)
+            .await;
+        let pause = install_switch_target_identity_pause(beta.clone());
+
+        let attach_handler = handler.clone();
+        let attach_beta = beta.clone();
+        let attach = tokio::spawn(async move {
+            attach_handler
+                .dispatch(
+                    attach_pid,
+                    Request::AttachSessionExt(AttachSessionExtRequest {
+                        target: Some(attach_beta),
+                        detach_other_clients: false,
+                        kill_other_clients: false,
+                        read_only: true,
+                        skip_environment_update: true,
+                        flags: None,
+                    }),
+                )
+                .await
+        });
+
+        pause.reached.notified().await;
+        let (replacement_tx, mut replacement_rx) = mpsc::unbounded_channel();
+        let replacement_id = handler
+            .register_attach(attach_pid, alpha.clone(), replacement_tx)
+            .await;
+        assert_ne!(replacement_id, old_id);
+        pause.release.notify_one();
+
+        assert_eq!(
+            attach.await.expect("attach task joins").response,
+            Response::Error(ErrorResponse {
+                error: attached_client_required("attach-session"),
+            })
+        );
+        assert!(matches!(
+            replacement_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let active_attach = handler.active_attach.lock().await;
+        let replacement = active_attach
+            .by_pid
+            .get(&attach_pid)
+            .expect("replacement attach survives");
+        assert_eq!(replacement.id, replacement_id);
+        assert_eq!(replacement.session_name, alpha);
         assert!(!replacement.flags.contains(ClientFlags::READONLY));
     }
 

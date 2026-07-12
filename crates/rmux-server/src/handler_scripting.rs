@@ -1147,8 +1147,12 @@ impl RequestHandler {
                     Some(session_id),
                 )
                 .await?;
-                self.emit_client_attached(requester_pid, response.session_name.clone())
-                    .await;
+                self.emit_client_attached_identity(
+                    requester_pid,
+                    response.session_name.clone(),
+                    session_id,
+                )
+                .await;
             }
         }
 

@@ -1,5 +1,7 @@
 use super::*;
 
+use super::super::mode_tree_model::ChooseTreeTarget;
+
 #[tokio::test]
 async fn choose_tree_kill_pane_drains_after_kill_pane_inline_hook() {
     let handler = RequestHandler::new();
@@ -386,6 +388,92 @@ async fn create_mode_tree_test_window(
             .await,
         Response::NewWindow(_)
     ));
+}
+
+#[tokio::test]
+async fn choose_tree_default_switch_rejects_a_reconnected_host_at_the_send_lock() {
+    let handler = RequestHandler::new();
+    let host = SessionName::new("choose-tree-host-generation-alpha").expect("valid session");
+    let target = SessionName::new("choose-tree-host-generation-beta").expect("valid session");
+    create_mode_tree_test_session(&handler, &host).await;
+    create_mode_tree_test_session(&handler, &target).await;
+    let target_session_id = handler
+        .state
+        .lock()
+        .await
+        .sessions
+        .session(&target)
+        .expect("target session exists")
+        .id();
+
+    let attach_pid = std::process::id().saturating_add(651);
+    let (old_tx, _old_rx) = mpsc::unbounded_channel();
+    let old_attach_id = handler
+        .register_attach(attach_pid, host.clone(), old_tx)
+        .await;
+    let parsed = CommandParser::new()
+        .parse_arguments(["choose-tree", "-s"])
+        .expect("choose-tree parses");
+    let command = RequestHandler::parse_mode_tree_queue_command(parsed.commands()[0].clone())
+        .expect("mode-tree command parses")
+        .expect("mode-tree command recognized");
+    handler
+        .execute_queued_mode_tree(
+            attach_pid,
+            command,
+            &QueueExecutionContext::without_caller_cwd(),
+        )
+        .await
+        .expect("choose-tree opens");
+
+    let pause =
+        super::super::super::attach_support::install_attach_control_identity_pause(attach_pid);
+    let switch_handler = handler.clone();
+    let switch_target = target.clone();
+    let switch = tokio::spawn(async move {
+        switch_handler
+            .apply_choose_tree_default_target(
+                attach_pid,
+                old_attach_id,
+                ChooseTreeTarget {
+                    session_name: switch_target,
+                    session_id: target_session_id,
+                    window_index: None,
+                    window_id: None,
+                    window_occurrence_id: None,
+                    pane_index: None,
+                    pane_id: None,
+                },
+            )
+            .await
+    });
+
+    pause.reached.notified().await;
+    let (replacement_tx, mut replacement_rx) = mpsc::unbounded_channel();
+    let replacement_attach_id = handler
+        .register_attach(attach_pid, host.clone(), replacement_tx)
+        .await;
+    assert_ne!(replacement_attach_id, old_attach_id);
+    pause.release.notify_one();
+
+    assert!(
+        switch.await.expect("switch task joins").is_err(),
+        "stale host generation must fail closed"
+    );
+    let active_attach = handler.active_attach.lock().await;
+    let replacement = active_attach
+        .by_pid
+        .get(&attach_pid)
+        .expect("replacement host survives");
+    assert_eq!(replacement.id, replacement_attach_id);
+    assert_eq!(replacement.session_name, host);
+    drop(active_attach);
+    while let Ok(control) = replacement_rx.try_recv() {
+        assert!(
+            !matches!(control, crate::pane_io::AttachControl::Switch(_)),
+            "stale choose-tree switch reached the replacement host"
+        );
+    }
 }
 
 #[tokio::test]

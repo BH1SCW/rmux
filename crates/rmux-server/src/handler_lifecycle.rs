@@ -613,16 +613,41 @@ impl RequestHandler {
         }
     }
 
-    pub(crate) async fn emit_client_attached(
+    pub(in crate::handler) async fn emit_for_session_identity(
+        &self,
+        event: LifecycleEvent,
+        session_name: &rmux_proto::SessionName,
+        session_id: rmux_proto::SessionId,
+    ) {
+        let prepared = {
+            let mut state = self.state.lock().await;
+            if state
+                .sessions
+                .session(session_name)
+                .is_none_or(|session| session.id() != session_id)
+            {
+                return;
+            }
+            prepare_lifecycle_event_if_enabled(&mut state, &event)
+        };
+        match prepared {
+            Some(prepared) => self.emit_prepared(prepared).await,
+            None => self.emit_without_attached_refresh(event).await,
+        }
+    }
+
+    pub(crate) async fn emit_client_attached_identity(
         &self,
         requester_pid: u32,
         session_name: rmux_proto::SessionName,
+        session_id: rmux_proto::SessionId,
     ) {
-        self.emit(LifecycleEvent::ClientAttached {
-            session_name,
+        let event = LifecycleEvent::ClientAttached {
+            session_name: session_name.clone(),
             client_name: Some(requester_pid.to_string()),
-        })
-        .await;
+        };
+        self.emit_for_session_identity(event, &session_name, session_id)
+            .await;
     }
 
     pub(in crate::handler) async fn dispatch_lifecycle_hook(&self, event: QueuedLifecycleEvent) {

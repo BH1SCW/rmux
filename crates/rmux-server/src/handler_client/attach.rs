@@ -8,9 +8,10 @@ use tokio::sync::mpsc;
 
 use super::super::{
     attach_support::attach_target_for_session, client_environment_snapshot,
-    control_support::ManagedClient, effective_client_terminal_context, parse_client_flags,
-    update_environment_from_client, RequestHandler,
+    effective_client_terminal_context, parse_client_flags, update_environment_from_client,
+    RequestHandler,
 };
+use super::switching::SwitchManagedClientIdentity;
 use crate::outer_terminal::OuterTerminalContext;
 use crate::pane_io::HandleOutcome;
 
@@ -158,8 +159,17 @@ impl RequestHandler {
             return HandleOutcome::response(Response::Error(ErrorResponse { error }));
         }
         if let Some(client) = self.managed_client_for_pid(requester_pid).await {
-            if let ManagedClient::Attach(attach_pid) = client {
-                if let Err(error) = self.set_attached_client_flags(attach_pid, flags).await {
+            #[cfg(test)]
+            super::switching::pause_after_switch_target_identity_capture(&session_name).await;
+            if let SwitchManagedClientIdentity::Attach {
+                pid: attach_pid,
+                attach_id,
+            } = client
+            {
+                if let Err(error) = self
+                    .set_attached_client_flags(attach_pid, attach_id, flags)
+                    .await
+                {
                     return HandleOutcome::response(Response::Error(ErrorResponse { error }));
                 }
             } else if request.read_only || request.flags.is_some() {

@@ -56,6 +56,18 @@ static RENAME_SESSION_IDENTITY_PAUSE: std::sync::Mutex<
 
 #[cfg(test)]
 #[derive(Debug, Default)]
+pub(in crate::handler) struct RenameSessionControlCommitPause {
+    pub(in crate::handler) reached: tokio::sync::Notify,
+    pub(in crate::handler) release: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+static RENAME_SESSION_CONTROL_COMMIT_PAUSE: std::sync::Mutex<
+    Vec<(SessionName, std::sync::Arc<RenameSessionControlCommitPause>)>,
+> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+#[derive(Debug, Default)]
 pub(in crate::handler) struct KillSessionWebPrunePause {
     pub(in crate::handler) reached: tokio::sync::Notify,
     pub(in crate::handler) release: tokio::sync::Notify,
@@ -100,6 +112,41 @@ use super::{
 };
 
 impl RequestHandler {
+    #[cfg(test)]
+    pub(in crate::handler) fn install_rename_session_control_commit_pause(
+        &self,
+        session_name: SessionName,
+    ) -> std::sync::Arc<RenameSessionControlCommitPause> {
+        let pause = std::sync::Arc::new(RenameSessionControlCommitPause::default());
+        let mut pauses = RENAME_SESSION_CONTROL_COMMIT_PAUSE
+            .lock()
+            .expect("rename-session control commit pause lock");
+        pauses.retain(|(paused_session, _)| paused_session != &session_name);
+        pauses.push((session_name, pause.clone()));
+        pause
+    }
+
+    #[cfg(test)]
+    async fn pause_before_rename_session_control_commit(&self, session_name: &SessionName) {
+        let pause = RENAME_SESSION_CONTROL_COMMIT_PAUSE
+            .lock()
+            .expect("rename-session control commit pause lock")
+            .iter()
+            .find(|(paused_session, _)| paused_session == session_name)
+            .map(|(_, pause)| pause.clone());
+        let Some(pause) = pause else {
+            return;
+        };
+        pause.reached.notify_one();
+        pause.release.notified().await;
+        RENAME_SESSION_CONTROL_COMMIT_PAUSE
+            .lock()
+            .expect("rename-session control commit pause lock")
+            .retain(|(paused_session, current)| {
+                paused_session != session_name || !std::sync::Arc::ptr_eq(current, &pause)
+            });
+    }
+
     #[cfg(test)]
     pub(in crate::handler) fn install_kill_session_selection_identity_pause(
         &self,
@@ -1209,7 +1256,6 @@ impl RequestHandler {
         if session_name == new_name {
             return Response::RenameSession(rmux_proto::RenameSessionResponse { session_name });
         }
-        let mut renamed = false;
         let response = {
             let mut state = self.state.lock().await;
             if state
@@ -1240,7 +1286,11 @@ impl RequestHandler {
                     let mut active_attach = self.active_attach.lock().await;
                     active_attach.rename_session(&session_name, session_id, &new_name);
                     drop(active_attach);
-                    renamed = true;
+                    #[cfg(test)]
+                    self.pause_before_rename_session_control_commit(&session_name)
+                        .await;
+                    self.rename_control_session(&session_name, session_id, &new_name)
+                        .await;
                     Response::RenameSession(rmux_proto::RenameSessionResponse {
                         session_name: new_name.clone(),
                     })
@@ -1248,11 +1298,6 @@ impl RequestHandler {
                 Err(error) => Response::Error(ErrorResponse { error }),
             }
         };
-
-        if renamed {
-            self.rename_control_session(&session_name, session_id, &new_name)
-                .await;
-        }
         if matches!(response, Response::RenameSession(_)) {
             self.emit(LifecycleEvent::SessionRenamed {
                 session_name: new_name.clone(),

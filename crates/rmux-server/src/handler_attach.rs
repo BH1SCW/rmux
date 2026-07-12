@@ -225,6 +225,7 @@ impl RequestHandler {
         .await
     }
 
+    #[cfg(test)]
     pub(super) async fn send_attach_control_for_session_identity(
         &self,
         attach_pid: u32,

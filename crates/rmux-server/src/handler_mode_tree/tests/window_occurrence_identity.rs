@@ -10,6 +10,7 @@ use super::super::mode_tree_order::{pane_item_id, window_item_id};
 struct LinkedOccurrenceFixture {
     session_name: SessionName,
     attach_pid: u32,
+    attach_id: u64,
     session_id: rmux_proto::SessionId,
     window_id: rmux_proto::WindowId,
     pane_id: rmux_proto::PaneId,
@@ -57,7 +58,7 @@ async fn linked_occurrence_fixture(
 
     let attach_pid = std::process::id().saturating_add(attach_pid_offset);
     let (control_tx, control_rx) = mpsc::unbounded_channel();
-    handler
+    let attach_id = handler
         .register_attach(attach_pid, session_name.clone(), control_tx)
         .await;
     let parsed = CommandParser::new()
@@ -78,6 +79,7 @@ async fn linked_occurrence_fixture(
     LinkedOccurrenceFixture {
         session_name,
         attach_pid,
+        attach_id,
         session_id,
         window_id,
         pane_id,
@@ -351,7 +353,7 @@ async fn choose_tree_default_accept_revalidates_occurrence_at_selection_lock() {
     let replacement_occurrence_id = replace_linked_occurrence(&handler, &fixture).await;
 
     let error = handler
-        .apply_choose_tree_default_target(fixture.attach_pid, stale_target)
+        .apply_choose_tree_default_target(fixture.attach_pid, fixture.attach_id, stale_target)
         .await
         .expect_err("default accept must reject a replaced occurrence at the state lock");
     assert!(

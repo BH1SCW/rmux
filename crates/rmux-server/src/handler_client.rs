@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 
 use rmux_core::formats::{is_truthy, FormatContext};
 use rmux_proto::request::{ListClientsRequest, SuspendClientRequest};
@@ -31,29 +32,54 @@ mod refresh;
 mod switching;
 
 impl RequestHandler {
-    async fn managed_client_for_pid(&self, requester_pid: u32) -> Option<ManagedClient> {
+    async fn managed_client_for_pid(
+        &self,
+        requester_pid: u32,
+    ) -> Option<switching::SwitchManagedClientIdentity> {
+        if let Some(identity) = current_control_queue_identity(requester_pid) {
+            let active_control = self.active_control.lock().await;
+            return active_control
+                .by_pid
+                .get(&requester_pid)
+                .filter(|active| {
+                    active.id == identity.control_id() && !active.closing.load(Ordering::SeqCst)
+                })
+                .map(|active| switching::SwitchManagedClientIdentity::Control {
+                    pid: requester_pid,
+                    control_id: active.id,
+                });
+        }
         {
             let active_attach = self.active_attach.lock().await;
-            if active_attach.by_pid.contains_key(&requester_pid) {
-                return Some(ManagedClient::Attach(requester_pid));
+            if let Some(active) = active_attach.by_pid.get(&requester_pid) {
+                return Some(switching::SwitchManagedClientIdentity::Attach {
+                    pid: requester_pid,
+                    attach_id: active.id,
+                });
             }
         }
         let active_control = self.active_control.lock().await;
         active_control
             .by_pid
-            .contains_key(&requester_pid)
-            .then_some(ManagedClient::Control(requester_pid))
+            .get(&requester_pid)
+            .filter(|active| !active.closing.load(Ordering::SeqCst))
+            .map(|active| switching::SwitchManagedClientIdentity::Control {
+                pid: requester_pid,
+                control_id: active.id,
+            })
     }
 
     async fn set_attached_client_flags(
         &self,
         attach_pid: u32,
+        expected_attach_id: u64,
         mut flags: ClientFlags,
     ) -> Result<(), RmuxError> {
         let mut active_attach = self.active_attach.lock().await;
         let active = active_attach
             .by_pid
             .get_mut(&attach_pid)
+            .filter(|active| active.id == expected_attach_id)
             .ok_or_else(|| attached_client_required("attach-session"))?;
         if !active.can_write {
             flags = flags.with_read_only();

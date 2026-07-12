@@ -25,16 +25,19 @@ impl RequestHandler {
         &self,
         attach_pid: u32,
     ) -> Result<(), RmuxError> {
-        let mut mode = {
+        let (mut mode, attach_id) = {
             let active_attach = self.active_attach.lock().await;
             let active = active_attach
                 .by_pid
                 .get(&attach_pid)
                 .ok_or_else(|| RmuxError::Server("attached client disappeared".to_owned()))?;
-            active
-                .mode_tree
-                .clone()
-                .ok_or_else(|| RmuxError::Server("mode-tree is not active".to_owned()))?
+            (
+                active
+                    .mode_tree
+                    .clone()
+                    .ok_or_else(|| RmuxError::Server("mode-tree is not active".to_owned()))?,
+                active.id,
+            )
         };
         let selected_id_before_rebuild = mode.selected_id.clone();
         let build = self.build_mode_tree(&mut mode, attach_pid).await?;
@@ -64,6 +67,7 @@ impl RequestHandler {
             } if mode.template.as_deref() == Some(CHOOSE_TREE_DEFAULT_TEMPLATE) => {
                 self.apply_choose_tree_default_target(
                     attach_pid,
+                    attach_id,
                     ChooseTreeTarget {
                         session_name: session_name.clone(),
                         session_id: *session_id,
@@ -105,6 +109,7 @@ impl RequestHandler {
     pub(super) async fn apply_choose_tree_default_target(
         &self,
         attach_pid: u32,
+        expected_attach_id: u64,
         target: ChooseTreeTarget,
     ) -> Result<(), RmuxError> {
         let ChooseTreeTarget {
@@ -118,6 +123,16 @@ impl RequestHandler {
         } = target;
         {
             let mut state = self.state.lock().await;
+            let active_attach = self.active_attach.lock().await;
+            if active_attach
+                .by_pid
+                .get(&attach_pid)
+                .is_none_or(|active| active.id != expected_attach_id)
+            {
+                return Err(crate::handler_support::attached_client_required(
+                    "switch-client",
+                ));
+            }
             if let (Some(window_index), Some(window_occurrence_id)) =
                 (window_index, window_occurrence_id)
             {
@@ -206,10 +221,13 @@ impl RequestHandler {
             let active = active_attach
                 .by_pid
                 .get(&attach_pid)
+                .filter(|active| active.id == expected_attach_id)
                 .ok_or_else(|| RmuxError::Server("attached client disappeared".to_owned()))?;
             (active.session_name.clone(), active.session_id)
         };
-        let refresh_sessions = self.dismiss_mode_tree(attach_pid).await?;
+        let refresh_sessions = self
+            .dismiss_mode_tree_for_client_identity(attach_pid, expected_attach_id)
+            .await?;
         if current_session == (session_name.clone(), session_id) {
             for session_name in refresh_sessions {
                 self.refresh_attached_session(&session_name).await;
@@ -220,12 +238,27 @@ impl RequestHandler {
         let attached_count = self
             .attached_count_after_switch(&session_name, ManagedClient::Attach(attach_pid))
             .await;
-        let Some(terminal_context) = self.terminal_context_for_attached_client(attach_pid).await
-        else {
-            return Err(RmuxError::Server("attached client disappeared".to_owned()));
+        let terminal_context = {
+            let active_attach = self.active_attach.lock().await;
+            active_attach
+                .by_pid
+                .get(&attach_pid)
+                .filter(|active| active.id == expected_attach_id)
+                .map(|active| active.terminal_context.clone())
+                .ok_or_else(|| RmuxError::Server("attached client disappeared".to_owned()))?
         };
         let (target, target_session_id) = {
             let state = self.state.lock().await;
+            let active_attach = self.active_attach.lock().await;
+            if active_attach
+                .by_pid
+                .get(&attach_pid)
+                .is_none_or(|active| active.id != expected_attach_id)
+            {
+                return Err(crate::handler_support::attached_client_required(
+                    "switch-client",
+                ));
+            }
             let target_session_id = state
                 .sessions
                 .session(&session_name)
@@ -242,19 +275,21 @@ impl RequestHandler {
             (target, target_session_id)
         };
         let _ = self
-            .send_attach_control_for_session_identity(
+            .send_attach_control_for_client_and_session_identity(
                 attach_pid,
+                expected_attach_id,
                 AttachControl::switch(target),
                 "switch-client",
                 session_name.clone(),
                 target_session_id,
             )
             .await?;
-        self.emit(LifecycleEvent::ClientSessionChanged {
+        let event = LifecycleEvent::ClientSessionChanged {
             session_name: session_name.clone(),
             client_name: Some(attach_pid.to_string()),
-        })
-        .await;
+        };
+        self.emit_for_session_identity(event, &session_name, target_session_id)
+            .await;
         for refresh in refresh_sessions {
             self.refresh_attached_session(&refresh).await;
         }

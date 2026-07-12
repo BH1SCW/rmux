@@ -313,7 +313,13 @@ async fn serve_connection(
                         })?;
                     drop(detached_connection_guard);
                     drop(detached_request_guard.take());
-                    handler.emit_client_attached(requester.pid, session_name).await;
+                    handler
+                        .emit_client_attached_identity(
+                            requester.pid,
+                            session_name,
+                            attach.session_id,
+                        )
+                        .await;
                     let (stream, buffered_bytes) = conn.into_raw_parts();
                     if !buffered_bytes.is_empty() {
                         warn!(
