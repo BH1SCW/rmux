@@ -156,7 +156,9 @@ pub(in crate::handler) use target_support::{
 use wait_support::SdkWaitState;
 pub(in crate::handler) use web_request_identity::{
     dispatch_with_expected_session_identity, dispatch_with_expected_window_identity,
-    require_expected_session_identity, require_expected_window_identity,
+    dispatch_with_expected_window_occurrence_identity, require_expected_session_identity,
+    require_expected_window_identity, resolve_expected_window_pane_target,
+    ExpectedWindowOccurrenceIdentity,
 };
 
 /// Default detached session size used when `new-session` omits `-x` and `-y`.

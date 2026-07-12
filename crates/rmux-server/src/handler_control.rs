@@ -574,10 +574,33 @@ impl RequestHandler {
         requester_pid: u32,
         reason: Option<String>,
     ) -> Result<Option<rmux_proto::SessionName>, rmux_proto::RmuxError> {
+        self.exit_control_client_with_expected_id(requester_pid, None, reason)
+            .await
+    }
+
+    pub(super) async fn exit_control_client_for_identity(
+        &self,
+        requester_pid: u32,
+        expected_control_id: u64,
+        reason: Option<String>,
+    ) -> Result<Option<rmux_proto::SessionName>, rmux_proto::RmuxError> {
+        self.exit_control_client_with_expected_id(requester_pid, Some(expected_control_id), reason)
+            .await
+    }
+
+    async fn exit_control_client_with_expected_id(
+        &self,
+        requester_pid: u32,
+        expected_control_id: Option<u64>,
+        reason: Option<String>,
+    ) -> Result<Option<rmux_proto::SessionName>, rmux_proto::RmuxError> {
         let mut active_control = self.active_control.lock().await;
         let Some(active) = active_control.by_pid.get_mut(&requester_pid) else {
             return Err(attached_client_required("detach-client"));
         };
+        if expected_control_id.is_some_and(|expected| active.id != expected) {
+            return Err(attached_client_required("detach-client"));
+        }
         let session_name = active.session_name.clone();
         active.closing.store(true, Ordering::SeqCst);
         if !try_send_control_event(active, ControlServerEvent::Exit(reason)) {

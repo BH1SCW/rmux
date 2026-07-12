@@ -235,8 +235,10 @@ impl RequestHandler {
                     return Response::Error(ErrorResponse { error });
                 }
             };
+            let target_window =
+                WindowTarget::with_window(target.session_name().clone(), target.window_index());
             if let Err(error) =
-                super::super::require_expected_session_identity(&state, target.session_name())
+                super::super::require_expected_window_identity(&state, &target_window)
             {
                 return Response::Error(ErrorResponse { error });
             }
@@ -654,7 +656,13 @@ pub(crate) fn resolve_pane_target_ref(
         PaneTargetRef::Id {
             session_name,
             pane_id,
-        } => resolve_pane_id(state, session_name, *pane_id),
+        } => {
+            match super::super::resolve_expected_window_pane_target(state, session_name, *pane_id)?
+            {
+                Some(target) => Ok(target),
+                None => resolve_pane_id(state, session_name, *pane_id),
+            }
+        }
     }
 }
 

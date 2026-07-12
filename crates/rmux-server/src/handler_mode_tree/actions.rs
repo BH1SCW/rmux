@@ -1,7 +1,7 @@
 use rmux_core::{command_parser::CommandParser, LifecycleEvent};
 use rmux_proto::{
-    DeleteBufferRequest, PaneId, PasteBufferRequest, Response, RmuxError, SessionId, SessionName,
-    SetOptionByNameRequest, SetOptionMode, UnbindKeyRequest, WindowId,
+    DeleteBufferRequest, PasteBufferRequest, Response, RmuxError, SetOptionByNameRequest,
+    SetOptionMode, UnbindKeyRequest,
 };
 
 use super::super::attach_support::attach_target_for_session;
@@ -10,7 +10,8 @@ use super::super::prompt_support::substitute_prompt_template;
 use super::super::scripting_support::QueueExecutionContext;
 use super::super::RequestHandler;
 use super::mode_tree_model::{
-    ModeTreeAction, ModeTreeBuild, ModeTreeClientState, ModeTreeKind, ModeTreePromptCallback,
+    ChooseTreeTarget, ModeTreeAction, ModeTreeBuild, ModeTreeClientState, ModeTreeKind,
+    ModeTreePromptCallback,
 };
 use super::mode_tree_selection::selected_items;
 use super::{
@@ -18,15 +19,6 @@ use super::{
 };
 use crate::pane_io::AttachControl;
 use crate::pane_terminals::session_not_found;
-
-struct ChooseTreeTarget {
-    session_name: SessionName,
-    session_id: SessionId,
-    window_index: Option<u32>,
-    window_id: Option<WindowId>,
-    pane_index: Option<u32>,
-    pane_id: Option<PaneId>,
-}
 
 impl RequestHandler {
     pub(super) async fn accept_mode_tree_selection(
@@ -66,6 +58,7 @@ impl RequestHandler {
                 session_id,
                 window_index,
                 window_id,
+                window_occurrence_id,
                 pane_index,
                 pane_id,
             } if mode.template.as_deref() == Some(CHOOSE_TREE_DEFAULT_TEMPLATE) => {
@@ -76,6 +69,7 @@ impl RequestHandler {
                         session_id: *session_id,
                         window_index: *window_index,
                         window_id: *window_id,
+                        window_occurrence_id: *window_occurrence_id,
                         pane_index: *pane_index,
                         pane_id: *pane_id,
                     },
@@ -108,7 +102,7 @@ impl RequestHandler {
         Ok(())
     }
 
-    async fn apply_choose_tree_default_target(
+    pub(super) async fn apply_choose_tree_default_target(
         &self,
         attach_pid: u32,
         target: ChooseTreeTarget,
@@ -118,11 +112,24 @@ impl RequestHandler {
             session_id,
             window_index,
             window_id,
+            window_occurrence_id,
             pane_index,
             pane_id,
         } = target;
         {
             let mut state = self.state.lock().await;
+            if let (Some(window_index), Some(window_occurrence_id)) =
+                (window_index, window_occurrence_id)
+            {
+                if state.window_link_occurrence_id(&session_name, window_index)
+                    != Some(window_occurrence_id)
+                {
+                    return Err(RmuxError::invalid_target(
+                        window_index.to_string(),
+                        "window occurrence changed before mode-tree selection",
+                    ));
+                }
+            }
             let session = state
                 .sessions
                 .session_mut(&session_name)
@@ -130,9 +137,15 @@ impl RequestHandler {
             if session.id() != session_id {
                 return Err(RmuxError::SessionNotFound(session_name.to_string()));
             }
-            let selected_pane_index = match (window_index, window_id, pane_index, pane_id) {
-                (None, None, None, None) => None,
-                (Some(window_index), Some(window_id), None, None) => {
+            let selected_pane_index = match (
+                window_index,
+                window_id,
+                window_occurrence_id,
+                pane_index,
+                pane_id,
+            ) {
+                (None, None, None, None, None) => None,
+                (Some(window_index), Some(window_id), Some(_), None, None) => {
                     let window = session.window_at(window_index).ok_or_else(|| {
                         RmuxError::invalid_target(
                             window_index.to_string(),
@@ -147,7 +160,7 @@ impl RequestHandler {
                     }
                     None
                 }
-                (Some(window_index), Some(window_id), Some(_), Some(pane_id)) => {
+                (Some(window_index), Some(window_id), Some(_), Some(_), Some(pane_id)) => {
                     let window = session.window_at(window_index).ok_or_else(|| {
                         RmuxError::invalid_target(
                             window_index.to_string(),
@@ -354,67 +367,6 @@ impl RequestHandler {
             if let Response::Error(error) = response {
                 return Err(error.error);
             }
-        }
-        self.refresh_mode_tree_overlay_if_active(attach_pid).await
-    }
-
-    pub(super) async fn perform_client_detach(&self, attach_pid: u32) -> Result<(), RmuxError> {
-        let mut mode = {
-            let active_attach = self.active_attach.lock().await;
-            let active = active_attach
-                .by_pid
-                .get(&attach_pid)
-                .ok_or_else(|| RmuxError::Server("attached client disappeared".to_owned()))?;
-            active
-                .mode_tree
-                .clone()
-                .ok_or_else(|| RmuxError::Server("mode-tree is not active".to_owned()))?
-        };
-        let build = self.build_mode_tree(&mut mode, attach_pid).await?;
-        let items = selected_items(&mode, &build);
-
-        // Detach self last so other detaches complete while we still have state.
-        let mut self_detach = false;
-        for item in &items {
-            let ModeTreeAction::Client { pid, control } = item.action else {
-                continue;
-            };
-            if pid == attach_pid && !control {
-                self_detach = true;
-                continue;
-            }
-            if control {
-                let session = self.exit_control_client(pid, None).await?;
-                if let Some(session_name) = session {
-                    self.emit(LifecycleEvent::ClientDetached {
-                        session_name,
-                        client_name: Some(pid.to_string()),
-                    })
-                    .await;
-                }
-            } else if let Ok(session_name) = self
-                .send_attach_control(pid, AttachControl::Detach, "detach-client")
-                .await
-            {
-                self.emit(LifecycleEvent::ClientDetached {
-                    session_name,
-                    client_name: Some(pid.to_string()),
-                })
-                .await;
-            }
-        }
-        if self_detach {
-            if let Ok(session_name) = self
-                .send_attach_control(attach_pid, AttachControl::Detach, "detach-client")
-                .await
-            {
-                self.emit(LifecycleEvent::ClientDetached {
-                    session_name,
-                    client_name: Some(attach_pid.to_string()),
-                })
-                .await;
-            }
-            return Ok(());
         }
         self.refresh_mode_tree_overlay_if_active(attach_pid).await
     }

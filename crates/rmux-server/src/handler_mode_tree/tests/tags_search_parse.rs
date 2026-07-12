@@ -8,6 +8,8 @@ fn tree_item_keys_bind_to_stable_identities() {
     let replacement_session = rmux_proto::SessionId::new(5);
     let old_window = rmux_proto::WindowId::new(7);
     let replacement_window = rmux_proto::WindowId::new(8);
+    let old_occurrence = crate::pane_terminals::WindowLinkOccurrenceId::new_for_test(13);
+    let replacement_occurrence = crate::pane_terminals::WindowLinkOccurrenceId::new_for_test(14);
     let pane = rmux_proto::PaneId::new(11);
 
     assert_ne!(
@@ -15,12 +17,16 @@ fn tree_item_keys_bind_to_stable_identities() {
         session_item_id(replacement_session)
     );
     assert_ne!(
-        window_item_id(old_session, 3, old_window),
-        window_item_id(old_session, 3, replacement_window)
+        window_item_id(old_session, 3, old_window, old_occurrence),
+        window_item_id(old_session, 3, replacement_window, old_occurrence)
     );
     assert_ne!(
-        pane_item_id(old_session, 3, old_window, pane),
-        pane_item_id(replacement_session, 3, old_window, pane)
+        window_item_id(old_session, 3, old_window, old_occurrence),
+        window_item_id(old_session, 3, old_window, replacement_occurrence)
+    );
+    assert_ne!(
+        pane_item_id(old_session, 3, old_window, old_occurrence, pane),
+        pane_item_id(replacement_session, 3, old_window, old_occurrence, pane,)
     );
 }
 
@@ -335,6 +341,7 @@ fn current_and_tagged_tree_kill_prompts_match_tmux_text() {
                         rmux_proto::SessionId::new(1),
                         3,
                         rmux_proto::WindowId::new(7),
+                        crate::pane_terminals::WindowLinkOccurrenceId::new_for_test(13),
                     ),
                 },
             ),
@@ -354,6 +361,7 @@ fn current_and_tagged_tree_kill_prompts_match_tmux_text() {
                         rmux_proto::SessionId::new(1),
                         3,
                         rmux_proto::WindowId::new(7),
+                        crate::pane_terminals::WindowLinkOccurrenceId::new_for_test(13),
                         1,
                         rmux_proto::PaneId::new(42),
                     ),

@@ -67,7 +67,11 @@ fn build_tree_session(
     let mut windows = session.windows().iter().collect::<Vec<_>>();
     sort_windows(&mut windows, mode.sort_order, mode.reversed);
     for (window_index, window) in windows {
-        let window_item_key = window_item_id(session.id(), *window_index, window.id());
+        let occurrence_id = state
+            .window_link_occurrence_id(session_name, *window_index)
+            .expect("live mode-tree windows have occurrence identities");
+        let window_item_key =
+            window_item_id(session.id(), *window_index, window.id(), occurrence_id);
         let mut pane_children = Vec::new();
         let mut pane_items = Vec::new();
         let mut panes = window.panes().iter().collect::<Vec<_>>();
@@ -88,7 +92,13 @@ fn build_tree_session(
             if !matches_mode_tree_filter(mode, &pane_line.1, pane_line.2.as_deref()) {
                 continue;
             }
-            let pane_item_key = pane_item_id(session.id(), *window_index, window.id(), pane.id());
+            let pane_item_key = pane_item_id(
+                session.id(),
+                *window_index,
+                window.id(),
+                occurrence_id,
+                pane.id(),
+            );
             pane_children.push(pane_item_key.clone());
             pane_items.push(ModeTreeItem {
                 id: pane_item_key,
@@ -104,6 +114,7 @@ fn build_tree_session(
                     session.id(),
                     *window_index,
                     window.id(),
+                    occurrence_id,
                     pane.index(),
                     pane.id(),
                 ),
@@ -131,6 +142,7 @@ fn build_tree_session(
                 session.id(),
                 *window_index,
                 window.id(),
+                occurrence_id,
             ),
         };
         collected.push(window_item);

@@ -7,6 +7,8 @@ use super::RequestHandler;
 mod mode_tree_actions;
 #[path = "handler_mode_tree/build.rs"]
 mod mode_tree_build;
+#[path = "handler_mode_tree/client_actions.rs"]
+mod mode_tree_client_actions;
 #[path = "handler_mode_tree/customize_build.rs"]
 mod mode_tree_customize_build;
 #[path = "handler_mode_tree/filter.rs"]

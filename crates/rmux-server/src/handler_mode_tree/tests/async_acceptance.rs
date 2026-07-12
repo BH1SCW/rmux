@@ -37,19 +37,33 @@ async fn choose_tree_kill_pane_drains_after_kill_pane_inline_hook() {
             .await,
         Response::SetHook(_)
     ));
-    let (session_id, window_id, pane_id) = {
-        let state = handler.state.lock().await;
+    let (session_id, window_id, window_occurrence_id, pane_id) = {
+        let mut state = handler.state.lock().await;
+        state.ensure_live_window_link_occurrences();
         let session = state.sessions.session(&alpha).expect("session exists");
         let window = session.window_at(0).expect("window exists");
         let pane = window.pane(1).expect("second pane exists");
-        (session.id(), window.id(), pane.id())
+        (
+            session.id(),
+            window.id(),
+            state
+                .window_link_occurrence_id(&alpha, 0)
+                .expect("window occurrence exists"),
+            pane.id(),
+        )
     };
 
     handler
         .perform_tree_kill_actions(
             std::process::id(),
             vec![ModeTreeAction::pane_tree_target(
-                alpha, session_id, 0, window_id, 1, pane_id,
+                alpha,
+                session_id,
+                0,
+                window_id,
+                window_occurrence_id,
+                1,
+                pane_id,
             )],
         )
         .await
@@ -78,8 +92,9 @@ async fn choose_tree_tagged_pane_kills_follow_stable_ids_after_renumbering() {
         ));
     }
 
-    let (session_id, window_id, pane_targets, surviving_pane_id) = {
-        let state = handler.state.lock().await;
+    let (session_id, window_id, window_occurrence_id, pane_targets, surviving_pane_id) = {
+        let mut state = handler.state.lock().await;
+        state.ensure_live_window_link_occurrences();
         let session = state.sessions.session(&alpha).expect("session exists");
         let window = session.window_at(0).expect("window exists");
         let mut panes = window
@@ -89,7 +104,15 @@ async fn choose_tree_tagged_pane_kills_follow_stable_ids_after_renumbering() {
             .collect::<Vec<_>>();
         panes.sort_by_key(|(pane_index, _)| *pane_index);
         assert_eq!(panes.len(), 3);
-        (session.id(), window.id(), panes[..2].to_vec(), panes[2].1)
+        (
+            session.id(),
+            window.id(),
+            state
+                .window_link_occurrence_id(&alpha, 0)
+                .expect("window occurrence exists"),
+            panes[..2].to_vec(),
+            panes[2].1,
+        )
     };
     let actions = pane_targets
         .into_iter()
@@ -99,6 +122,7 @@ async fn choose_tree_tagged_pane_kills_follow_stable_ids_after_renumbering() {
                 session_id,
                 0,
                 window_id,
+                window_occurrence_id,
                 pane_index,
                 pane_id,
             )
@@ -265,16 +289,25 @@ async fn choose_tree_stale_window_action_fails_closed_after_index_reuse() {
     let alpha = SessionName::new("choose-tree-window-aba").expect("valid session");
     create_mode_tree_test_session(&handler, &alpha).await;
     create_mode_tree_test_window(&handler, &alpha, 1).await;
-    let (session_id, old_window_id) = {
-        let state = handler.state.lock().await;
+    let (session_id, old_window_id, old_window_occurrence_id) = {
+        let mut state = handler.state.lock().await;
+        state.ensure_live_window_link_occurrences();
         let session = state.sessions.session(&alpha).expect("session exists");
         (
             session.id(),
             session.window_at(1).expect("old window exists").id(),
+            state
+                .window_link_occurrence_id(&alpha, 1)
+                .expect("old window occurrence exists"),
         )
     };
-    let stale_action =
-        ModeTreeAction::window_tree_target(alpha.clone(), session_id, 1, old_window_id);
+    let stale_action = ModeTreeAction::window_tree_target(
+        alpha.clone(),
+        session_id,
+        1,
+        old_window_id,
+        old_window_occurrence_id,
+    );
 
     assert!(matches!(
         handler

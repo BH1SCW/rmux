@@ -6,9 +6,11 @@ use rmux_proto::{
 };
 
 use super::super::{
-    dispatch_with_expected_session_identity, dispatch_with_expected_window_identity, RequestHandler,
+    dispatch_with_expected_session_identity, dispatch_with_expected_window_occurrence_identity,
+    ExpectedWindowOccurrenceIdentity, RequestHandler,
 };
 use super::mode_tree_model::ModeTreeAction;
+use crate::pane_terminals::WindowLinkOccurrenceId;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct TreeKillSortKey {
@@ -17,6 +19,7 @@ struct TreeKillSortKey {
     session_id: u32,
     window_index: Reverse<u32>,
     window_id: u32,
+    window_occurrence_id: u64,
     pane_id: u32,
 }
 
@@ -100,6 +103,7 @@ impl RequestHandler {
                     session_id,
                     window_index: Some(window_index),
                     window_id: Some(window_id),
+                    window_occurrence_id: Some(window_occurrence_id),
                     pane_index: None,
                     ..
                 } => {
@@ -109,10 +113,13 @@ impl RequestHandler {
                     });
                     self.dispatch_mode_tree_window_request(
                         attach_pid,
-                        session_name,
-                        session_id,
-                        window_index,
-                        window_id,
+                        ExpectedWindowOccurrenceIdentity::new(
+                            session_name,
+                            session_id,
+                            window_index,
+                            window_id,
+                            window_occurrence_id,
+                        ),
                         request,
                     )
                     .await
@@ -120,8 +127,9 @@ impl RequestHandler {
                 ModeTreeAction::TreeTarget {
                     session_name,
                     session_id,
-                    window_index: Some(_),
-                    window_id: Some(_),
+                    window_index: Some(window_index),
+                    window_id: Some(window_id),
+                    window_occurrence_id: Some(window_occurrence_id),
                     pane_index: Some(_),
                     pane_id: Some(pane_id),
                 } => {
@@ -129,10 +137,15 @@ impl RequestHandler {
                         target: PaneTargetRef::by_id(session_name.clone(), pane_id),
                         kill_all_except: false,
                     });
-                    self.dispatch_mode_tree_session_request(
+                    self.dispatch_mode_tree_window_request(
                         attach_pid,
-                        session_name,
-                        session_id,
+                        ExpectedWindowOccurrenceIdentity::new(
+                            session_name,
+                            session_id,
+                            window_index,
+                            window_id,
+                            window_occurrence_id,
+                        ),
                         request,
                     )
                     .await
@@ -173,22 +186,10 @@ impl RequestHandler {
     async fn dispatch_mode_tree_window_request(
         &self,
         attach_pid: u32,
-        session_name: SessionName,
-        session_id: SessionId,
-        window_index: u32,
-        window_id: WindowId,
+        identity: ExpectedWindowOccurrenceIdentity,
         request: Request,
     ) -> Response {
-        dispatch_with_expected_window_identity(
-            self,
-            attach_pid,
-            session_name,
-            session_id,
-            window_index,
-            window_id,
-            request,
-        )
-        .await
+        dispatch_with_expected_window_occurrence_identity(self, attach_pid, identity, request).await
     }
 }
 
@@ -199,6 +200,7 @@ fn tree_kill_sort_key(action: &ModeTreeAction) -> TreeKillSortKey {
             session_id,
             window_index: Some(window_index),
             window_id,
+            window_occurrence_id,
             pane_index: Some(_),
             pane_id,
         } => TreeKillSortKey {
@@ -207,6 +209,8 @@ fn tree_kill_sort_key(action: &ModeTreeAction) -> TreeKillSortKey {
             session_id: session_id.as_u32(),
             window_index: Reverse(*window_index),
             window_id: window_id.map_or(u32::MAX, WindowId::as_u32),
+            window_occurrence_id: window_occurrence_id
+                .map_or(u64::MAX, WindowLinkOccurrenceId::as_u64),
             pane_id: pane_id.map_or(u32::MAX, rmux_proto::PaneId::as_u32),
         },
         ModeTreeAction::TreeTarget {
@@ -214,6 +218,7 @@ fn tree_kill_sort_key(action: &ModeTreeAction) -> TreeKillSortKey {
             session_id,
             window_index: Some(window_index),
             window_id,
+            window_occurrence_id,
             pane_index: None,
             ..
         } => TreeKillSortKey {
@@ -222,6 +227,8 @@ fn tree_kill_sort_key(action: &ModeTreeAction) -> TreeKillSortKey {
             session_id: session_id.as_u32(),
             window_index: Reverse(*window_index),
             window_id: window_id.map_or(u32::MAX, WindowId::as_u32),
+            window_occurrence_id: window_occurrence_id
+                .map_or(u64::MAX, WindowLinkOccurrenceId::as_u64),
             pane_id: u32::MAX,
         },
         ModeTreeAction::TreeTarget {
@@ -235,6 +242,7 @@ fn tree_kill_sort_key(action: &ModeTreeAction) -> TreeKillSortKey {
             session_id: session_id.as_u32(),
             window_index: Reverse(0),
             window_id: u32::MAX,
+            window_occurrence_id: u64::MAX,
             pane_id: u32::MAX,
         },
         _ => TreeKillSortKey {
@@ -243,6 +251,7 @@ fn tree_kill_sort_key(action: &ModeTreeAction) -> TreeKillSortKey {
             session_id: u32::MAX,
             window_index: Reverse(0),
             window_id: u32::MAX,
+            window_occurrence_id: u64::MAX,
             pane_id: u32::MAX,
         },
     }

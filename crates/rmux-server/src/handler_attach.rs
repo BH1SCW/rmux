@@ -20,9 +20,9 @@ pub(super) const ATTACH_CONTROL_BACKLOG_LIMIT: usize = 64;
 
 #[cfg(test)]
 #[derive(Debug, Default)]
-struct AttachControlIdentityPause {
-    reached: tokio::sync::Notify,
-    release: tokio::sync::Notify,
+pub(in crate::handler) struct AttachControlIdentityPause {
+    pub(in crate::handler) reached: tokio::sync::Notify,
+    pub(in crate::handler) release: tokio::sync::Notify,
 }
 
 #[cfg(test)]
@@ -31,7 +31,7 @@ static ATTACH_CONTROL_IDENTITY_PAUSE: std::sync::Mutex<
 > = std::sync::Mutex::new(None);
 
 #[cfg(test)]
-fn install_attach_control_identity_pause(
+pub(in crate::handler) fn install_attach_control_identity_pause(
     attach_pid: u32,
 ) -> std::sync::Arc<AttachControlIdentityPause> {
     let pause = std::sync::Arc::new(AttachControlIdentityPause::default());
@@ -208,10 +208,11 @@ impl RequestHandler {
                 "session switch requires a stable session identity".to_owned(),
             ));
         }
-        self.send_attach_control_with_expected_session_id(
+        self.send_attach_control_with_expected_identity(
             attach_pid,
             command,
             command_name,
+            None,
             None,
             None,
         )
@@ -226,21 +227,46 @@ impl RequestHandler {
         next_session_name: rmux_proto::SessionName,
         expected_session_id: rmux_proto::SessionId,
     ) -> Result<rmux_proto::SessionName, rmux_proto::RmuxError> {
-        self.send_attach_control_with_expected_session_id(
+        self.send_attach_control_with_expected_identity(
             attach_pid,
             command,
             command_name,
+            None,
             Some(next_session_name),
             Some(expected_session_id),
         )
         .await
     }
 
-    async fn send_attach_control_with_expected_session_id(
+    pub(super) async fn send_attach_control_for_client_identity(
+        &self,
+        attach_pid: u32,
+        expected_attach_id: u64,
+        command: AttachControl,
+        command_name: &str,
+    ) -> Result<rmux_proto::SessionName, rmux_proto::RmuxError> {
+        if matches!(command, AttachControl::Switch(_)) {
+            return Err(rmux_proto::RmuxError::Server(
+                "session switch requires a stable session identity".to_owned(),
+            ));
+        }
+        self.send_attach_control_with_expected_identity(
+            attach_pid,
+            command,
+            command_name,
+            Some(expected_attach_id),
+            None,
+            None,
+        )
+        .await
+    }
+
+    async fn send_attach_control_with_expected_identity(
         &self,
         attach_pid: u32,
         command: AttachControl,
         command_name: &str,
+        expected_attach_id: Option<u64>,
         next_session_name: Option<rmux_proto::SessionName>,
         expected_session_id: Option<rmux_proto::SessionId>,
     ) -> Result<rmux_proto::SessionName, rmux_proto::RmuxError> {
@@ -309,6 +335,9 @@ impl RequestHandler {
         let Some(active) = active_attach.by_pid.get_mut(&attach_pid) else {
             return Err(attached_client_required(command_name));
         };
+        if expected_attach_id.is_some_and(|expected| active.id != expected) {
+            return Err(attached_client_required(command_name));
+        }
         let previous_session_name = active.session_name.clone();
         let mut overlay_to_terminate = None;
 

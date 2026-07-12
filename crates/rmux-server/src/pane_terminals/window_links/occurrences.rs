@@ -3,10 +3,39 @@ use rmux_proto::{SessionId, SessionName, WindowTarget};
 
 use super::{HandlerState, WindowLinkSlot};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct WindowLinkOccurrenceId(u64);
 
+impl WindowLinkOccurrenceId {
+    pub(crate) const fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn new_for_test(value: u64) -> Self {
+        Self(value)
+    }
+}
+
 impl HandlerState {
+    pub(crate) fn ensure_live_window_link_occurrences(&mut self) {
+        let slots = self
+            .sessions
+            .iter()
+            .flat_map(|(session_name, session)| {
+                session
+                    .windows()
+                    .keys()
+                    .copied()
+                    .map(move |window_index| (session_name.clone(), window_index))
+            })
+            .collect::<Vec<_>>();
+        for (session_name, window_index) in slots {
+            let slot = self.canonical_window_link_slot_by_index(&session_name, window_index);
+            let _ = self.ensure_window_link_occurrence(&slot);
+        }
+    }
+
     pub(crate) fn window_link_occurrence_id(
         &self,
         session_name: &SessionName,

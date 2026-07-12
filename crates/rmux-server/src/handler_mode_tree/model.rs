@@ -4,6 +4,8 @@ use rmux_core::KeyCode;
 use rmux_proto::types::OptionScopeSelector;
 use rmux_proto::{PaneId, PaneTarget, SessionId, SessionName, Target, WindowId, WindowTarget};
 
+use crate::pane_terminals::WindowLinkOccurrenceId;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ModeTreeKind {
     Tree,
@@ -131,6 +133,7 @@ pub(super) enum ModeTreeAction {
         session_id: SessionId,
         window_index: Option<u32>,
         window_id: Option<WindowId>,
+        window_occurrence_id: Option<WindowLinkOccurrenceId>,
         pane_index: Option<u32>,
         pane_id: Option<PaneId>,
     },
@@ -139,6 +142,7 @@ pub(super) enum ModeTreeAction {
     },
     Client {
         pid: u32,
+        attach_id: u64,
         control: bool,
     },
     CustomizeOption {
@@ -150,6 +154,16 @@ pub(super) enum ModeTreeAction {
         key: KeyCode,
         key_string: String,
     },
+}
+
+pub(super) struct ChooseTreeTarget {
+    pub(super) session_name: SessionName,
+    pub(super) session_id: SessionId,
+    pub(super) window_index: Option<u32>,
+    pub(super) window_id: Option<WindowId>,
+    pub(super) window_occurrence_id: Option<WindowLinkOccurrenceId>,
+    pub(super) pane_index: Option<u32>,
+    pub(super) pane_id: Option<PaneId>,
 }
 
 impl ModeTreeKind {
@@ -179,6 +193,7 @@ impl ModeTreeAction {
             session_id,
             window_index: None,
             window_id: None,
+            window_occurrence_id: None,
             pane_index: None,
             pane_id: None,
         }
@@ -189,12 +204,14 @@ impl ModeTreeAction {
         session_id: SessionId,
         window_index: u32,
         window_id: WindowId,
+        window_occurrence_id: WindowLinkOccurrenceId,
     ) -> Self {
         Self::TreeTarget {
             session_name,
             session_id,
             window_index: Some(window_index),
             window_id: Some(window_id),
+            window_occurrence_id: Some(window_occurrence_id),
             pane_index: None,
             pane_id: None,
         }
@@ -205,6 +222,7 @@ impl ModeTreeAction {
         session_id: SessionId,
         window_index: u32,
         window_id: WindowId,
+        window_occurrence_id: WindowLinkOccurrenceId,
         pane_index: u32,
         pane_id: PaneId,
     ) -> Self {
@@ -213,6 +231,7 @@ impl ModeTreeAction {
             session_id,
             window_index: Some(window_index),
             window_id: Some(window_id),
+            window_occurrence_id: Some(window_occurrence_id),
             pane_index: Some(pane_index),
             pane_id: Some(pane_id),
         }
@@ -270,9 +289,9 @@ impl ModeTreeAction {
 #[derive(Debug, Clone)]
 pub(super) struct ClientSnapshot {
     pub(super) pid: u32,
+    pub(super) attach_id: u64,
     pub(super) session_name: Option<SessionName>,
     pub(super) label: String,
-    pub(super) order: u64,
     pub(super) activity: i64,
     pub(super) width: u16,
     pub(super) height: u16,
