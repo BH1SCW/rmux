@@ -139,6 +139,7 @@ pub(super) enum ModeTreeAction {
     },
     Buffer {
         name: String,
+        order: u64,
     },
     Client {
         pid: u32,
@@ -253,7 +254,7 @@ impl ModeTreeAction {
                     .map(PaneId::as_u32)
                     .map(|pane_id| format!("={session_name}:{window_index}.%{pane_id}")),
             },
-            Self::Buffer { name } => Some(name.clone()),
+            Self::Buffer { name, .. } => Some(name.clone()),
             Self::Client { pid, .. } => Some(pid.to_string()),
             Self::CustomizeOption { name, .. } => Some(name.clone()),
             Self::CustomizeKey {
@@ -314,8 +315,8 @@ pub(super) enum ModeTreePromptCallback {
 
 #[derive(Debug, Clone)]
 pub(super) enum ModeTreeDeferredAction {
-    DeleteBuffers,
-    DetachClients,
-    KillCurrentTreeSelection,
-    KillTaggedTreeSelections,
+    DeleteBuffers { targets: Vec<ModeTreeAction> },
+    DetachClients { targets: Vec<ModeTreeAction> },
+    KillCurrentTreeSelection { targets: Vec<ModeTreeAction> },
+    KillTaggedTreeSelections { targets: Vec<ModeTreeAction> },
 }

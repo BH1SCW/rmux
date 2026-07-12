@@ -1,8 +1,5 @@
 use rmux_core::command_parser::CommandParser;
-use rmux_proto::{
-    DeleteBufferRequest, PasteBufferRequest, Response, RmuxError, SetOptionByNameRequest,
-    SetOptionMode, UnbindKeyRequest,
-};
+use rmux_proto::{Response, RmuxError, SetOptionByNameRequest, SetOptionMode, UnbindKeyRequest};
 
 use super::super::attach_support::attach_target_for_session;
 use super::super::control_support::ManagedClient;
@@ -335,75 +332,6 @@ impl RequestHandler {
             self.refresh_attached_session(&session_name).await;
         }
         Ok(())
-    }
-
-    pub(super) async fn perform_buffer_paste(
-        &self,
-        attach_pid: u32,
-        delete_after: bool,
-    ) -> Result<(), RmuxError> {
-        let mut mode = {
-            let active_attach = self.active_attach.lock().await;
-            let active = active_attach
-                .by_pid
-                .get(&attach_pid)
-                .ok_or_else(|| RmuxError::Server("attached client disappeared".to_owned()))?;
-            active
-                .mode_tree
-                .clone()
-                .ok_or_else(|| RmuxError::Server("mode-tree is not active".to_owned()))?
-        };
-        let build = self.build_mode_tree(&mut mode, attach_pid).await?;
-        let target = self.mode_tree_active_pane(&mode.session_name).await?;
-        for item in selected_items(&mode, &build) {
-            let ModeTreeAction::Buffer { name } = &item.action else {
-                continue;
-            };
-            let response = self
-                .handle_paste_buffer(PasteBufferRequest {
-                    name: Some(name.clone()),
-                    target: target.clone(),
-                    delete_after,
-                    separator: None,
-                    linefeed: false,
-                    raw: false,
-                    bracketed: false,
-                })
-                .await;
-            if let Response::Error(error) = response {
-                return Err(error.error);
-            }
-        }
-        self.dismiss_mode_tree_with_refresh(attach_pid).await
-    }
-
-    pub(super) async fn perform_buffer_delete(&self, attach_pid: u32) -> Result<(), RmuxError> {
-        let mut mode = {
-            let active_attach = self.active_attach.lock().await;
-            let active = active_attach
-                .by_pid
-                .get(&attach_pid)
-                .ok_or_else(|| RmuxError::Server("attached client disappeared".to_owned()))?;
-            active
-                .mode_tree
-                .clone()
-                .ok_or_else(|| RmuxError::Server("mode-tree is not active".to_owned()))?
-        };
-        let build = self.build_mode_tree(&mut mode, attach_pid).await?;
-        for item in selected_items(&mode, &build) {
-            let ModeTreeAction::Buffer { name } = &item.action else {
-                continue;
-            };
-            let response = self
-                .handle_delete_buffer(DeleteBufferRequest {
-                    name: Some(name.clone()),
-                })
-                .await;
-            if let Response::Error(error) = response {
-                return Err(error.error);
-            }
-        }
-        self.refresh_mode_tree_overlay_if_active(attach_pid).await
     }
 
     pub(super) async fn start_customize_set_prompt(

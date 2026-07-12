@@ -93,6 +93,23 @@ impl RequestHandler {
         &self,
         request: rmux_proto::PasteBufferRequest,
     ) -> Response {
+        self.handle_paste_buffer_inner(request, None).await
+    }
+
+    pub(super) async fn handle_paste_buffer_for_order(
+        &self,
+        request: rmux_proto::PasteBufferRequest,
+        expected_order: u64,
+    ) -> Response {
+        self.handle_paste_buffer_inner(request, Some(expected_order))
+            .await
+    }
+
+    async fn handle_paste_buffer_inner(
+        &self,
+        request: rmux_proto::PasteBufferRequest,
+        expected_order: Option<u64>,
+    ) -> Response {
         let session_name = request.target.session_name().clone();
         let window_index = request.target.window_index();
         let pane_index = request.target.pane_index();
@@ -117,6 +134,11 @@ impl RequestHandler {
                     Ok((name, content, order)) => (name.to_owned(), content.to_vec(), order),
                     Err(error) => return Response::Error(ErrorResponse { error }),
                 };
+            if expected_order.is_some_and(|expected_order| expected_order != order) {
+                return Response::PasteBuffer(PasteBufferResponse {
+                    buffer_name: String::new(),
+                });
+            }
 
             let pane = match state
                 .sessions

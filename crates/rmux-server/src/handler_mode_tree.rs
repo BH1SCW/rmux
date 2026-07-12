@@ -5,6 +5,8 @@ use super::RequestHandler;
 
 #[path = "handler_mode_tree/actions.rs"]
 mod mode_tree_actions;
+#[path = "handler_mode_tree/buffer_actions.rs"]
+mod mode_tree_buffer_actions;
 #[path = "handler_mode_tree/build.rs"]
 mod mode_tree_build;
 #[path = "handler_mode_tree/client_actions.rs"]

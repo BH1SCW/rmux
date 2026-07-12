@@ -2,6 +2,223 @@ use super::*;
 
 use super::super::mode_tree_model::ChooseTreeTarget;
 
+async fn choose_buffer_action_fixture(
+    label: &str,
+    attach_pid_offset: u32,
+) -> (
+    RequestHandler,
+    u32,
+    mpsc::UnboundedReceiver<crate::pane_io::AttachControl>,
+) {
+    let handler = RequestHandler::new();
+    let session_name = SessionName::new(label).expect("valid session");
+    create_mode_tree_test_session(&handler, &session_name).await;
+    for (name, content) in [
+        ("stale", b"old".to_vec()),
+        ("delete-me", b"delete".to_vec()),
+        ("keep", b"safe".to_vec()),
+    ] {
+        let response = handler
+            .handle(Request::SetBuffer(Box::new(rmux_proto::SetBufferRequest {
+                name: Some(name.to_owned()),
+                content,
+                append: false,
+                new_name: None,
+                set_clipboard: false,
+                target_client: None,
+            })))
+            .await;
+        assert!(matches!(response, Response::SetBuffer(_)), "{response:?}");
+    }
+
+    let attach_pid = std::process::id().saturating_add(attach_pid_offset);
+    let (control_tx, control_rx) = mpsc::unbounded_channel();
+    handler
+        .register_attach(attach_pid, session_name, control_tx)
+        .await;
+    let parsed = CommandParser::new()
+        .parse_arguments(["choose-buffer"])
+        .expect("choose-buffer parses");
+    let command = RequestHandler::parse_mode_tree_queue_command(parsed.commands()[0].clone())
+        .expect("mode-tree command parses")
+        .expect("mode-tree command recognized");
+    handler
+        .execute_queued_mode_tree(
+            attach_pid,
+            command,
+            &QueueExecutionContext::without_caller_cwd(),
+        )
+        .await
+        .expect("choose-buffer opens");
+    (handler, attach_pid, control_rx)
+}
+
+async fn delete_stale_buffer(handler: &RequestHandler) {
+    let response = handler
+        .handle(Request::DeleteBuffer(rmux_proto::DeleteBufferRequest {
+            name: Some("stale".to_owned()),
+        }))
+        .await;
+    assert!(
+        matches!(response, Response::DeleteBuffer(_)),
+        "{response:?}"
+    );
+}
+
+async fn replace_stale_buffer(handler: &RequestHandler) {
+    delete_stale_buffer(handler).await;
+    let response = handler
+        .handle(Request::SetBuffer(Box::new(rmux_proto::SetBufferRequest {
+            name: Some("stale".to_owned()),
+            content: b"replacement".to_vec(),
+            append: false,
+            new_name: None,
+            set_clipboard: false,
+            target_client: None,
+        })))
+        .await;
+    assert!(matches!(response, Response::SetBuffer(_)), "{response:?}");
+}
+
+async fn choose_buffer_item_id(
+    handler: &RequestHandler,
+    attach_pid: u32,
+    buffer_name: &str,
+) -> String {
+    let mut mode = handler
+        .active_attach
+        .lock()
+        .await
+        .by_pid
+        .get(&attach_pid)
+        .and_then(|active| active.mode_tree.clone())
+        .expect("choose-buffer remains active");
+    handler
+        .build_mode_tree(&mut mode, attach_pid)
+        .await
+        .expect("choose-buffer rebuild succeeds")
+        .items
+        .values()
+        .find(|item| {
+            matches!(
+                &item.action,
+                ModeTreeAction::Buffer { name, .. } if name == buffer_name
+            )
+        })
+        .map(|item| item.id.clone())
+        .expect("buffer item exists")
+}
+
+#[tokio::test]
+async fn choose_buffer_delete_does_not_fall_back_after_all_tags_go_stale() {
+    let (handler, attach_pid, _control_rx) =
+        choose_buffer_action_fixture("choose-buffer-stale-tag", 72).await;
+    let stale_id = choose_buffer_item_id(&handler, attach_pid, "stale").await;
+    let keep_id = choose_buffer_item_id(&handler, attach_pid, "keep").await;
+    {
+        let mut active_attach = handler.active_attach.lock().await;
+        let mode = active_attach
+            .by_pid
+            .get_mut(&attach_pid)
+            .and_then(|active| active.mode_tree.as_mut())
+            .expect("choose-buffer remains active");
+        mode.selected_id = Some(keep_id);
+        mode.tagged.insert(stale_id);
+    }
+    replace_stale_buffer(&handler).await;
+
+    handler
+        .perform_buffer_delete(attach_pid)
+        .await
+        .expect("stale tagged delete is a no-op");
+
+    let state = handler.state.lock().await;
+    assert_eq!(state.buffers.get("stale"), Some(&b"replacement"[..]));
+    assert_eq!(state.buffers.get("keep"), Some(&b"safe"[..]));
+}
+
+#[tokio::test]
+async fn choose_buffer_paste_delete_does_not_fall_back_after_selection_goes_stale() {
+    let (handler, attach_pid, _control_rx) =
+        choose_buffer_action_fixture("choose-buffer-stale-selection", 73).await;
+    let stale_id = choose_buffer_item_id(&handler, attach_pid, "stale").await;
+    handler
+        .active_attach
+        .lock()
+        .await
+        .by_pid
+        .get_mut(&attach_pid)
+        .and_then(|active| active.mode_tree.as_mut())
+        .expect("choose-buffer remains active")
+        .selected_id = Some(stale_id);
+    replace_stale_buffer(&handler).await;
+
+    handler
+        .perform_buffer_paste(attach_pid, true)
+        .await
+        .expect("stale selected paste-delete is a no-op");
+
+    let state = handler.state.lock().await;
+    assert_eq!(state.buffers.get("stale"), Some(&b"replacement"[..]));
+    assert_eq!(state.buffers.get("keep"), Some(&b"safe"[..]));
+}
+
+#[tokio::test]
+async fn choose_buffer_confirmation_uses_captured_buffer_instances() {
+    let (handler, attach_pid, mut control_rx) =
+        choose_buffer_action_fixture("choose-buffer-confirm-snapshot", 74).await;
+    let stale_id = choose_buffer_item_id(&handler, attach_pid, "stale").await;
+    let delete_id = choose_buffer_item_id(&handler, attach_pid, "delete-me").await;
+    let keep_id = choose_buffer_item_id(&handler, attach_pid, "keep").await;
+    {
+        let mut active_attach = handler.active_attach.lock().await;
+        let mode = active_attach
+            .by_pid
+            .get_mut(&attach_pid)
+            .and_then(|active| active.mode_tree.as_mut())
+            .expect("choose-buffer remains active");
+        mode.selected_id = Some(keep_id);
+        mode.tagged.insert(stale_id);
+        mode.tagged.insert(delete_id);
+    }
+    handler
+        .handle_attached_live_input_for_test(attach_pid, b"x")
+        .await
+        .expect("delete confirmation opens");
+    assert_eq!(
+        handler
+            .attached_prompt_render(attach_pid)
+            .await
+            .expect("delete confirmation is active")
+            .prompt,
+        "delete selected buffers?"
+    );
+
+    replace_stale_buffer(&handler).await;
+
+    while control_rx.try_recv().is_ok() {}
+    handler
+        .handle_attached_live_input_for_test(attach_pid, b"y")
+        .await
+        .expect("confirmation input succeeds");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match control_rx.recv().await {
+                Some(crate::pane_io::AttachControl::Overlay(_)) => break,
+                Some(_) => {}
+                None => panic!("attach control channel closed before action refresh"),
+            }
+        }
+    })
+    .await
+    .expect("captured buffer actions finish");
+
+    let state = handler.state.lock().await;
+    assert!(state.buffers.get("delete-me").is_none());
+    assert_eq!(state.buffers.get("stale"), Some(&b"replacement"[..]));
+    assert_eq!(state.buffers.get("keep"), Some(&b"safe"[..]));
+}
+
 #[tokio::test]
 async fn choose_tree_kill_pane_drains_after_kill_pane_inline_hook() {
     let handler = RequestHandler::new();

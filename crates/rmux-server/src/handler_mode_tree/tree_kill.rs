@@ -25,6 +25,7 @@ struct TreeKillSortKey {
 }
 
 impl RequestHandler {
+    #[cfg(test)]
     pub(super) async fn perform_tree_kill_current(&self, attach_pid: u32) -> Result<(), RmuxError> {
         let mut mode = {
             let active_attach = self.active_attach.lock().await;
@@ -49,6 +50,7 @@ impl RequestHandler {
             .await
     }
 
+    #[cfg(test)]
     pub(super) async fn perform_tree_kill_tagged(&self, attach_pid: u32) -> Result<(), RmuxError> {
         let mut mode = {
             let active_attach = self.active_attach.lock().await;

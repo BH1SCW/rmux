@@ -106,3 +106,6 @@ mod window_occurrence_identity;
 
 #[path = "tests/client_identity.rs"]
 mod client_identity;
+
+#[path = "tests/deferred_confirmation.rs"]
+mod deferred_confirmation;

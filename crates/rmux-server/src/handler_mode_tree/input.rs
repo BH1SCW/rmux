@@ -7,13 +7,14 @@ use crate::input_keys::MouseForwardEvent;
 use super::super::prompt_support::PromptInputEvent;
 use super::super::RequestHandler;
 use super::mode_tree_model::{
-    ModeTreeBuild, ModeTreeClientState, ModeTreeDeferredAction, ModeTreeKind,
+    ModeTreeAction, ModeTreeBuild, ModeTreeClientState, ModeTreeDeferredAction, ModeTreeKind,
     ModeTreePromptCallback, SearchDirection,
 };
 use super::mode_tree_render::{mode_tree_list_rows, sanitize_overlay_text};
 use super::mode_tree_selection::{
-    collapse_or_parent, current_tree_kill_prompt, cycle_sort, expand_or_child, move_selection,
-    repeat_search, select_edge, tag_all, tagged_tree_kill_prompt, toggle_tag,
+    collapse_or_parent, current_selected_item, current_tree_kill_prompt, cycle_sort,
+    expand_or_child, move_selection, repeat_search, select_edge, selected_items, tag_all,
+    tagged_tree_kill_prompt, toggle_tag,
 };
 
 impl RequestHandler {
@@ -34,6 +35,7 @@ impl RequestHandler {
             mode
         };
         let had_tagged_items_before_rebuild = !mode.tagged.is_empty();
+        let selected_id_before_rebuild = mode.selected_id.clone();
         let build = self.build_mode_tree(&mut mode, attach_pid).await?;
         if build.visible.is_empty() {
             if matches!(
@@ -45,8 +47,18 @@ impl RequestHandler {
             }
             return Ok(false);
         }
-        if had_tagged_items_before_rebuild
-            && mode.tagged.is_empty()
+        let all_tagged_items_disappeared =
+            had_tagged_items_before_rebuild && mode.tagged.is_empty();
+        let current_selection_disappeared = selected_id_before_rebuild
+            .as_ref()
+            .is_some_and(|selected_id| !build.items.contains_key(selected_id));
+        let event_uses_current_selection = matches!(
+            (&event, mode.kind),
+            (PromptInputEvent::Char('x'), ModeTreeKind::Tree)
+        ) || (!had_tagged_items_before_rebuild
+            && event_uses_tagged_or_current_selection(&event, mode.kind));
+        if (all_tagged_items_disappeared
+            || (current_selection_disappeared && event_uses_current_selection))
             && event_uses_tagged_or_current_selection(&event, mode.kind)
         {
             self.store_mode_tree_state(attach_pid, mode).await?;
@@ -154,8 +166,17 @@ impl RequestHandler {
                     return Ok(false);
                 };
                 let action = match event {
-                    PromptInputEvent::Char('x') => ModeTreeDeferredAction::KillCurrentTreeSelection,
-                    PromptInputEvent::Char('X') => ModeTreeDeferredAction::KillTaggedTreeSelections,
+                    PromptInputEvent::Char('x') => {
+                        let targets = current_selected_item(&mode, &build)
+                            .map(|item| vec![item.action.clone()])
+                            .unwrap_or_default();
+                        ModeTreeDeferredAction::KillCurrentTreeSelection { targets }
+                    }
+                    PromptInputEvent::Char('X') => {
+                        ModeTreeDeferredAction::KillTaggedTreeSelections {
+                            targets: selected_mode_tree_actions(&mode, &build),
+                        }
+                    }
                     _ => unreachable!("tree kill prompt only binds x/X"),
                 };
                 self.store_mode_tree_state(attach_pid, mode).await?;
@@ -166,11 +187,12 @@ impl RequestHandler {
             PromptInputEvent::Char('x') | PromptInputEvent::Char('X')
                 if matches!(mode.kind, ModeTreeKind::Buffer) =>
             {
+                let targets = selected_mode_tree_actions(&mode, &build);
                 self.store_mode_tree_state(attach_pid, mode).await?;
                 self.confirm_mode_tree_action(
                     attach_pid,
                     "delete selected buffers?".to_owned(),
-                    ModeTreeDeferredAction::DeleteBuffers,
+                    ModeTreeDeferredAction::DeleteBuffers { targets },
                 )
                 .await?;
                 return Ok(true);
@@ -178,11 +200,12 @@ impl RequestHandler {
             PromptInputEvent::Char('x') | PromptInputEvent::Char('X')
                 if matches!(mode.kind, ModeTreeKind::Client) =>
             {
+                let targets = selected_mode_tree_actions(&mode, &build);
                 self.store_mode_tree_state(attach_pid, mode).await?;
                 self.confirm_mode_tree_action(
                     attach_pid,
                     "detach selected clients?".to_owned(),
-                    ModeTreeDeferredAction::DetachClients,
+                    ModeTreeDeferredAction::DetachClients { targets },
                 )
                 .await?;
                 return Ok(true);
@@ -269,12 +292,28 @@ impl RequestHandler {
     }
 }
 
+fn selected_mode_tree_actions(
+    mode: &ModeTreeClientState,
+    build: &ModeTreeBuild,
+) -> Vec<ModeTreeAction> {
+    selected_items(mode, build)
+        .into_iter()
+        .map(|item| item.action.clone())
+        .collect()
+}
+
 fn event_uses_tagged_or_current_selection(event: &PromptInputEvent, kind: ModeTreeKind) -> bool {
     match event {
         PromptInputEvent::Enter | PromptInputEvent::Char(':') => true,
         PromptInputEvent::Char('p' | 'P') => matches!(kind, ModeTreeKind::Buffer),
-        PromptInputEvent::Char('d' | 'D' | 'x' | 'X') => {
+        PromptInputEvent::Char('d' | 'D') => {
             matches!(kind, ModeTreeKind::Buffer | ModeTreeKind::Client)
+        }
+        PromptInputEvent::Char('x' | 'X') => {
+            matches!(
+                kind,
+                ModeTreeKind::Tree | ModeTreeKind::Buffer | ModeTreeKind::Client
+            )
         }
         PromptInputEvent::Char('s' | 'u') | PromptInputEvent::Ctrl('x') => {
             matches!(kind, ModeTreeKind::Customize)
