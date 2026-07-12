@@ -1269,6 +1269,12 @@ fn canonicalize_exact_session_event(
                 client_name,
             })
         }
+        LifecycleEvent::ClientDetached { client_name, .. } => {
+            Some(LifecycleEvent::ClientDetached {
+                session_name,
+                client_name,
+            })
+        }
         LifecycleEvent::SessionCreated { .. } => {
             Some(LifecycleEvent::SessionCreated { session_name })
         }

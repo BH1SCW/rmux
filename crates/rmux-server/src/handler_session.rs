@@ -389,7 +389,7 @@ impl RequestHandler {
                     state.sessions.session(existing).map(rmux_core::Session::id)
                 };
                 if let Some(session_id) = existing_session_id {
-                    let session_name = existing.clone();
+                    let mut session_name = existing.clone();
                     self.queue_exact_session_inline_hook(
                         rmux_proto::HookName::AfterNewSession,
                         session_name.clone(),
@@ -397,28 +397,43 @@ impl RequestHandler {
                         None,
                         crate::hook_runtime::PendingInlineHookFormat::AfterCommand,
                     );
+                    self.pause_before_created_session_control_attach(&session_name)
+                        .await;
                     if !request.skip_environment_update {
                         let mut state = self.state.lock().await;
+                        let Some(current_name) =
+                            state.sessions.iter().find_map(|(name, session)| {
+                                (session.id() == session_id).then(|| name.clone())
+                            })
+                        else {
+                            return Response::Error(ErrorResponse {
+                                error: crate::pane_terminals::session_not_found(&session_name),
+                            });
+                        };
                         if let Some(client_environment) = client_environment.as_ref() {
                             update_environment_from_client(
                                 &mut state,
-                                &session_name,
+                                &current_name,
                                 client_environment,
                             );
                         }
+                        session_name = current_name;
                     }
                     if !request.detached
                         && (request.detach_other_clients || request.kill_other_clients)
                     {
-                        self.detach_other_attach_clients_for_session(
-                            &session_name,
-                            requester_pid,
-                            request.kill_other_clients,
-                        )
-                        .await;
+                        if let Err(error) = self
+                            .detach_other_attach_clients_for_session_identity(
+                                &session_name,
+                                session_id,
+                                requester_pid,
+                                request.kill_other_clients,
+                            )
+                            .await
+                        {
+                            return Response::Error(ErrorResponse { error });
+                        }
                     }
-                    self.pause_before_created_session_control_attach(&session_name)
-                        .await;
                     if self
                         .prepare_created_session_control_attach(
                             requester_pid,
@@ -713,13 +728,22 @@ impl RequestHandler {
         if let Some(spawn) = deferred_initial_spawn {
             self.spawn_deferred_initial_pane(spawn);
         }
+        if !detached {
+            self.pause_before_created_session_control_attach(&session_name)
+                .await;
+        }
         if !detached && (request.detach_other_clients || request.kill_other_clients) {
-            self.detach_other_attach_clients_for_session(
-                &session_name,
-                requester_pid,
-                request.kill_other_clients,
-            )
-            .await;
+            if let Err(error) = self
+                .detach_other_attach_clients_for_session_identity(
+                    &session_name,
+                    created_session_id,
+                    requester_pid,
+                    request.kill_other_clients,
+                )
+                .await
+            {
+                return Response::Error(ErrorResponse { error });
+            }
         }
         self.finish_new_session_lifecycle(
             requester_pid,

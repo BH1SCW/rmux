@@ -1,6 +1,6 @@
 use rmux_core::LifecycleEvent;
 use rmux_proto::request::DetachClientExtRequest;
-use rmux_proto::{DetachClientResponse, ErrorResponse, Response, RmuxError};
+use rmux_proto::{DetachClientResponse, ErrorResponse, Response, RmuxError, SessionId};
 
 use crate::pane_io::AttachControl;
 
@@ -58,6 +58,63 @@ impl RequestHandler {
                 .await;
             }
         }
+    }
+
+    pub(in crate::handler) async fn detach_other_attach_clients_for_session_identity(
+        &self,
+        expected_session_name: &rmux_proto::SessionName,
+        session_id: SessionId,
+        requester_pid: u32,
+        kill_clients: bool,
+    ) -> Result<(), RmuxError> {
+        let (clients, active_window_id) = {
+            let state = self.state.lock().await;
+            let Some((_session_name, session)) = state
+                .sessions
+                .iter()
+                .find(|(_session_name, session)| session.id() == session_id)
+            else {
+                return Err(crate::pane_terminals::session_not_found(
+                    expected_session_name,
+                ));
+            };
+            let active_window_id = session.window().id();
+            let active_attach = self.active_attach.lock().await;
+            let clients = active_attach
+                .by_pid
+                .iter()
+                .filter(|(pid, active)| **pid != requester_pid && active.session_id == session_id)
+                .map(|(&pid, active)| (pid, active.id))
+                .collect::<Vec<_>>();
+            (clients, active_window_id)
+        };
+
+        for (attach_pid, attach_id) in clients {
+            let control = if kill_clients {
+                AttachControl::DetachKill
+            } else {
+                AttachControl::Detach
+            };
+            if let Ok(detached_session) = self
+                .send_attach_control_for_client_identity(
+                    attach_pid,
+                    attach_id,
+                    control,
+                    "attach-session",
+                )
+                .await
+            {
+                let event = LifecycleEvent::ClientDetached {
+                    session_name: detached_session.clone(),
+                    client_name: Some(attach_pid.to_string()),
+                };
+                self.emit_for_session_identity(event, &detached_session, session_id)
+                    .await;
+            }
+        }
+        self.reconcile_attached_window_identity_size_and_emit(session_id, active_window_id)
+            .await?;
+        Ok(())
     }
 
     pub(in crate::handler) async fn handle_detach_client(&self, requester_pid: u32) -> Response {

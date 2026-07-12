@@ -373,7 +373,7 @@ async fn control_queue_new_session_attach_existing_rejects_same_name_replacement
     let pause = handler.install_created_session_control_attach_pause(session_name.clone());
     let (control_id, mut control_events) = register_control(&handler, requester_pid).await;
     let commands = CommandParser::new()
-        .parse(&format!("new-session -A -s {session_name}"))
+        .parse(&format!("new-session -A -D -s {session_name}"))
         .expect("new-session attach command parses");
     let queued_handler = handler.clone();
     let queued = tokio::spawn(async move {
@@ -398,6 +398,11 @@ async fn control_queue_new_session_attach_existing_rejects_same_name_replacement
     let replacement_session_id = session_id(&handler, &session_name).await;
     let replacement_window_id = active_window_id(&handler, &session_name).await;
     assert_ne!(replacement_session_id, original_session_id);
+    let replacement_attach_pid = requester_pid + 1;
+    let (replacement_tx, mut replacement_rx) = mpsc::unbounded_channel();
+    let replacement_attach_id = handler
+        .register_attach(replacement_attach_pid, session_name.clone(), replacement_tx)
+        .await;
 
     pause.release.notify_one();
     let result = queued.await.expect("control queue joins");
@@ -406,16 +411,36 @@ async fn control_queue_new_session_attach_existing_rejects_same_name_replacement
         "stale attach-if-exists identity must fail closed"
     );
 
+    assert_eq!(
+        handler
+            .state
+            .lock()
+            .await
+            .sessions
+            .session(&session_name)
+            .map(rmux_core::Session::id),
+        Some(replacement_session_id),
+        "replacement session survives"
+    );
     {
-        let state = handler.state.lock().await;
-        assert_eq!(
-            state
-                .sessions
-                .session(&session_name)
-                .expect("replacement session survives")
-                .last_attached_at(),
-            None,
-            "stale attach-if-exists must not touch the replacement"
+        let active_attach = handler.active_attach.lock().await;
+        let replacement = active_attach
+            .by_pid
+            .get(&replacement_attach_pid)
+            .expect("replacement attach survives stale -D");
+        assert_eq!(replacement.id, replacement_attach_id);
+        assert_eq!(replacement.session_id, replacement_session_id);
+        assert!(!replacement
+            .closing
+            .load(std::sync::atomic::Ordering::SeqCst));
+    }
+    while let Ok(control) = replacement_rx.try_recv() {
+        assert!(
+            !matches!(
+                control,
+                crate::pane_io::AttachControl::Detach | crate::pane_io::AttachControl::DetachKill
+            ),
+            "stale attach-if-exists must not detach the replacement client"
         );
     }
     {

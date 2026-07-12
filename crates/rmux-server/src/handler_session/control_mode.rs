@@ -74,10 +74,6 @@ impl RequestHandler {
         template_session: Option<&SessionName>,
         detached: bool,
     ) {
-        if !detached {
-            self.pause_before_created_session_control_attach(session_name)
-                .await;
-        }
         self.sync_new_session_silence_timers(session_name, session_id, template_session)
             .await;
         self.queue_exact_session_inline_hook(
