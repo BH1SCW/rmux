@@ -55,22 +55,29 @@ impl Drop for ChildGuard {
     }
 }
 
+const REQUESTER_ENVIRONMENT_HELPER: &str = "RMUX_TEST_REQUESTER_ENVIRONMENT_HELPER";
+
+#[test]
+fn requester_environment_probe_helper() {
+    if std::env::var_os(REQUESTER_ENVIRONMENT_HELPER).is_some() {
+        std::thread::sleep(std::time::Duration::from_secs(120));
+    }
+}
+
 /// Spawns a quiet, long-lived real process carrying the given environment so
-/// the daemon-side requester-environment probe reads a genuine foreign PEB —
+/// the daemon-side requester-environment probe reads a foreign process environment —
 /// the same mechanism a client-less CLI invocation exercises.
 fn spawn_requester_with_environment(vars: &[(&str, String)]) -> ChildGuard {
-    #[cfg(windows)]
-    let mut command = {
-        let mut command = std::process::Command::new("ping");
-        command.args(["-n", "120", "127.0.0.1"]);
-        command
-    };
-    #[cfg(unix)]
-    let mut command = {
-        let mut command = std::process::Command::new("sleep");
-        command.arg("120");
-        command
-    };
+    let executable = std::env::current_exe().expect("current test executable");
+    let mut command = std::process::Command::new(executable);
+    command.args([
+        "--exact",
+        "handler::display_message_tests::requester_environment_probe_helper",
+        "--test-threads=1",
+    ]);
+    command.env(REQUESTER_ENVIRONMENT_HELPER, "1");
+    command.env_remove("RMUX_PANE");
+    command.env_remove("TMUX_PANE");
     for (key, value) in vars {
         command.env(key, value);
     }
@@ -128,6 +135,18 @@ async fn client_less_display_message_prefers_requester_tmux_pane_over_attached_c
         ("TMUX_PANE", format!("%{pane_id}")),
     ]);
     let requester_pid = requester.0.id();
+    let requester_environment = rmux_os::process::environment(requester_pid)
+        .expect("requester process environment is readable");
+    assert_eq!(
+        requester_environment.get("TMUX_PANE"),
+        Some(&format!("%{pane_id}")),
+        "requester fixture carries the detached pane identity"
+    );
+    assert_eq!(
+        requester_environment.get("RMUX"),
+        Some(&format!("{},1,0", socket_path.display())),
+        "requester fixture carries the matching server socket"
+    );
 
     let outcome = handler
         .dispatch(
