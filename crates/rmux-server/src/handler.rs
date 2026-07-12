@@ -244,6 +244,9 @@ pub(crate) struct RequestHandler {
     #[cfg(test)]
     window_lifecycle_emit_pause: Arc<StdMutex<Option<Arc<WindowLifecycleEmitPause>>>>,
     #[cfg(test)]
+    control_notification_delivery_pause:
+        Arc<StdMutex<Option<Arc<ControlNotificationDeliveryPause>>>>,
+    #[cfg(test)]
     silence_timer_apply_pause: Arc<StdMutex<Option<Arc<SilenceTimerApplyPause>>>>,
     #[cfg(test)]
     pane_state_lag_rebase_pause: Arc<StdMutex<Option<Arc<PaneStateLagRebasePause>>>>,
@@ -320,6 +323,8 @@ impl Clone for RequestHandler {
             window_lifecycle_mutation_pause: self.window_lifecycle_mutation_pause.clone(),
             #[cfg(test)]
             window_lifecycle_emit_pause: self.window_lifecycle_emit_pause.clone(),
+            #[cfg(test)]
+            control_notification_delivery_pause: self.control_notification_delivery_pause.clone(),
             #[cfg(test)]
             silence_timer_apply_pause: self.silence_timer_apply_pause.clone(),
             #[cfg(test)]
@@ -435,6 +440,8 @@ impl WeakRequestHandler {
             #[cfg(test)]
             window_lifecycle_emit_pause: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
+            control_notification_delivery_pause: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
             silence_timer_apply_pause: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             pane_state_lag_rebase_pause: Arc::new(StdMutex::new(None)),
@@ -471,6 +478,13 @@ struct WindowLifecycleMutationPause {
 #[cfg(test)]
 #[derive(Debug, Default)]
 struct WindowLifecycleEmitPause {
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct ControlNotificationDeliveryPause {
     reached: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
@@ -699,6 +713,8 @@ impl RequestHandler {
             window_lifecycle_mutation_pause: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             window_lifecycle_emit_pause: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            control_notification_delivery_pause: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             silence_timer_apply_pause: Arc::new(StdMutex::new(None)),
             #[cfg(test)]

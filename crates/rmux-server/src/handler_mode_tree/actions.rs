@@ -1,4 +1,4 @@
-use rmux_core::{command_parser::CommandParser, LifecycleEvent};
+use rmux_core::command_parser::CommandParser;
 use rmux_proto::{
     DeleteBufferRequest, PasteBufferRequest, Response, RmuxError, SetOptionByNameRequest,
     SetOptionMode, UnbindKeyRequest,
@@ -284,11 +284,7 @@ impl RequestHandler {
                 target_session_id,
             )
             .await?;
-        let event = LifecycleEvent::ClientSessionChanged {
-            session_name: session_name.clone(),
-            client_name: Some(attach_pid.to_string()),
-        };
-        self.emit_for_session_identity(event, &session_name, target_session_id)
+        self.emit_client_session_changed(attach_pid, session_name.clone(), target_session_id)
             .await;
         for refresh in refresh_sessions {
             self.refresh_attached_session(&refresh).await;

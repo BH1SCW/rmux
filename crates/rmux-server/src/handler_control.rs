@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -8,11 +8,9 @@ use rmux_os::identity::UserIdentity;
 use rmux_proto::SessionId;
 use tokio::sync::mpsc;
 
-use super::RequestHandler;
+use super::{QueuedLifecycleEvent, RequestHandler};
 use crate::control::{ControlClientFlags, ControlModeUpgrade, ControlServerEvent};
-use crate::control_notifications::{
-    collect_control_notifications, ControlClientSnapshot, PreparedControlNotification,
-};
+use crate::control_notifications::{collect_control_notifications, ControlClientSnapshot};
 use crate::handler_support::{ambiguous_attached_client, attached_client_required};
 use crate::outer_terminal::OuterTerminalContext;
 use crate::pane_io::PaneOutputSender;
@@ -745,14 +743,6 @@ impl RequestHandler {
         }
     }
 
-    pub(super) async fn send_control_notification(&self, line: String) {
-        let mut active_control = self.active_control.lock().await;
-        let targets = active_control.by_pid.keys().copied().collect::<Vec<_>>();
-        for requester_pid in targets {
-            deliver_control_notification(&mut active_control, requester_pid, line.clone());
-        }
-    }
-
     pub(super) async fn send_control_notification_to(&self, requester_pid: u32, line: String) {
         let mut active_control = self.active_control.lock().await;
         deliver_control_notification(&mut active_control, requester_pid, line);
@@ -775,40 +765,50 @@ impl RequestHandler {
         }
     }
 
-    pub(super) async fn send_control_notifications(
-        &self,
-        notifications: Vec<PreparedControlNotification>,
-    ) {
-        if notifications.is_empty() {
+    pub(super) async fn dispatch_control_notifications(&self, event: &QueuedLifecycleEvent) {
+        let state = self.state.lock().await;
+        let mut active_control = self.active_control.lock().await;
+        let control_clients = control_clients_snapshot_locked(&state, &active_control);
+        if control_clients.is_empty() {
             return;
         }
 
-        {
-            let active_control = self.active_control.lock().await;
-            if let Some(line) = uniform_broadcast_line(&active_control, &notifications) {
-                drop(active_control);
-                self.send_control_notification(line).await;
-                return;
-            }
-        }
-
-        let mut active_control = self.active_control.lock().await;
+        let notifications = collect_control_notifications(
+            &state,
+            &event.event,
+            event.control_session_identity,
+            &control_clients,
+        );
+        #[cfg(test)]
+        self.pause_before_control_notification_delivery().await;
         for notification in notifications {
             deliver_control_notification(&mut active_control, notification.pid, notification.line);
         }
     }
 
-    pub(super) async fn dispatch_control_notifications(&self, event: &LifecycleEvent) {
-        let control_clients = self.control_clients_snapshot().await;
-        if control_clients.is_empty() {
-            return;
-        }
+    #[cfg(test)]
+    pub(in crate::handler) fn install_control_notification_delivery_pause(
+        &self,
+    ) -> Arc<super::ControlNotificationDeliveryPause> {
+        let pause = Arc::new(super::ControlNotificationDeliveryPause::default());
+        *self
+            .control_notification_delivery_pause
+            .lock()
+            .expect("control notification delivery pause") = Some(pause.clone());
+        pause
+    }
 
-        let notifications = {
-            let state = self.state.lock().await;
-            collect_control_notifications(&state, event, &control_clients)
-        };
-        self.send_control_notifications(notifications).await;
+    #[cfg(test)]
+    async fn pause_before_control_notification_delivery(&self) {
+        let pause = self
+            .control_notification_delivery_pause
+            .lock()
+            .expect("control notification delivery pause")
+            .take();
+        if let Some(pause) = pause {
+            pause.reached.notify_one();
+            pause.release.notified().await;
+        }
     }
 
     pub(super) async fn refresh_control_sessions_for_event(&self, event: &LifecycleEvent) {
@@ -932,18 +932,6 @@ impl RequestHandler {
         state.session_pane_outputs(session_name)
     }
 
-    async fn control_clients_snapshot(&self) -> Vec<ControlClientSnapshot> {
-        let active_control = self.active_control.lock().await;
-        active_control
-            .by_pid
-            .iter()
-            .map(|(&pid, active)| ControlClientSnapshot {
-                pid,
-                session_name: active.session_name.clone(),
-            })
-            .collect()
-    }
-
     async fn take_startup_config_error_notifications(&self) -> Vec<String> {
         let mut errors = self.startup_config_errors.lock().await;
         errors
@@ -1009,29 +997,24 @@ fn try_send_control_event(active: &ActiveControl, event: ControlServerEvent) -> 
     false
 }
 
-fn uniform_broadcast_line(
+fn control_clients_snapshot_locked(
+    state: &HandlerState,
     active_control: &ActiveControlState,
-    notifications: &[PreparedControlNotification],
-) -> Option<String> {
-    let first = notifications.first()?;
-    if notifications.len() != active_control.by_pid.len()
-        || notifications
-            .iter()
-            .any(|notification| notification.line != first.line)
-    {
-        return None;
-    }
-
-    let targets = notifications
+) -> Vec<ControlClientSnapshot> {
+    active_control
+        .by_pid
         .iter()
-        .map(|notification| notification.pid)
-        .collect::<HashSet<_>>();
-    (targets.len() == active_control.by_pid.len()
-        && active_control
-            .by_pid
-            .keys()
-            .all(|requester_pid| targets.contains(requester_pid)))
-    .then(|| first.line.clone())
+        .filter_map(|(&pid, active)| {
+            let session_name = match (&active.session_name, active.session_id) {
+                (None, None) => None,
+                (Some(_), Some(session_id)) => {
+                    Some(state.sessions.session_by_id(session_id)?.name().clone())
+                }
+                (None, Some(_)) | (Some(_), None) => return None,
+            };
+            Some(ControlClientSnapshot { pid, session_name })
+        })
+        .collect()
 }
 
 impl ActiveControlState {

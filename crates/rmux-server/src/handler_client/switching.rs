@@ -1,9 +1,7 @@
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use rmux_core::{
-    LifecycleEvent, TargetFindContext, TargetFindFlags, TargetFindType, UnresolvedTarget,
-};
+use rmux_core::{TargetFindContext, TargetFindFlags, TargetFindType, UnresolvedTarget};
 use rmux_proto::request::{SwitchClientExt2Request, SwitchClientExt3Request};
 use rmux_proto::{
     ErrorResponse, OptionName, Response, RmuxError, SessionId, SessionName, SwitchClientResponse,
@@ -786,12 +784,12 @@ impl RequestHandler {
                     .await
                 {
                     Ok(_previous_session_name) => {
-                        let event = LifecycleEvent::ClientSessionChanged {
-                            session_name: session_name.clone(),
-                            client_name: Some(attach_pid.to_string()),
-                        };
-                        self.emit_for_session_identity(event, &session_name, session_id)
-                            .await;
+                        self.emit_client_session_changed(
+                            attach_pid,
+                            session_name.clone(),
+                            session_id,
+                        )
+                        .await;
                         Response::SwitchClient(SwitchClientResponse { session_name })
                     }
                     Err(error) => Response::Error(ErrorResponse { error }),
@@ -811,12 +809,12 @@ impl RequestHandler {
                     .await
                 {
                     Ok(_previous_session_name) => {
-                        let event = LifecycleEvent::ClientSessionChanged {
-                            session_name: session_name.clone(),
-                            client_name: Some(control_pid.to_string()),
-                        };
-                        self.emit_for_session_identity(event, &session_name, session_id)
-                            .await;
+                        self.emit_client_session_changed(
+                            control_pid,
+                            session_name.clone(),
+                            session_id,
+                        )
+                        .await;
                         Response::SwitchClient(SwitchClientResponse { session_name })
                     }
                     Err(error) => Response::Error(ErrorResponse { error }),

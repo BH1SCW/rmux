@@ -27,6 +27,7 @@ use super::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct QueuedLifecycleEvent {
     pub(in crate::handler) event: LifecycleEvent,
+    pub(in crate::handler) control_session_identity: Option<SessionId>,
     pub(in crate::handler) hook_name: HookName,
     pub(in crate::handler) hooks: Vec<HookDispatch>,
     pub(in crate::handler) formats: Vec<(String, String)>,
@@ -535,7 +536,7 @@ impl RequestHandler {
                 .await;
         }
         if hooks_disabled() {
-            self.dispatch_lifecycle_control_effects(&event).await;
+            self.refresh_control_sessions_for_event(&event).await;
             return;
         }
         let queued = {
@@ -547,7 +548,7 @@ impl RequestHandler {
 
     pub(in crate::handler) async fn emit_without_attached_refresh(&self, event: LifecycleEvent) {
         if hooks_disabled() {
-            self.dispatch_lifecycle_control_effects(&event).await;
+            self.refresh_control_sessions_for_event(&event).await;
             return;
         }
         let queued = {
@@ -559,7 +560,7 @@ impl RequestHandler {
 
     pub(in crate::handler) async fn emit_prepared(&self, event: QueuedLifecycleEvent) {
         if hooks_disabled() {
-            self.dispatch_lifecycle_control_effects(&event.event).await;
+            self.refresh_control_sessions_for_event(&event.event).await;
             return;
         }
         let _ = self.hook_events.send(event.clone());
@@ -578,7 +579,7 @@ impl RequestHandler {
                 .await;
         }
         if hooks_disabled() {
-            self.dispatch_lifecycle_control_effects(&event).await;
+            self.refresh_control_sessions_for_event(&event).await;
             return;
         }
         let queued = {
@@ -613,45 +614,74 @@ impl RequestHandler {
         }
     }
 
-    pub(in crate::handler) async fn emit_for_session_identity(
-        &self,
-        event: LifecycleEvent,
-        session_name: &rmux_proto::SessionName,
-        session_id: rmux_proto::SessionId,
-    ) {
-        let prepared = {
-            let mut state = self.state.lock().await;
-            if state
-                .sessions
-                .session(session_name)
-                .is_none_or(|session| session.id() != session_id)
-            {
-                return;
-            }
-            prepare_lifecycle_event_if_enabled(&mut state, &event)
-        };
-        match prepared {
-            Some(prepared) => self.emit_prepared(prepared).await,
-            None => self.emit_without_attached_refresh(event).await,
-        }
-    }
-
     pub(crate) async fn emit_client_attached_identity(
         &self,
         requester_pid: u32,
         session_name: rmux_proto::SessionName,
-        session_id: rmux_proto::SessionId,
+        session_id: SessionId,
     ) {
-        let event = LifecycleEvent::ClientAttached {
-            session_name: session_name.clone(),
-            client_name: Some(requester_pid.to_string()),
+        self.emit_for_session_identity(
+            LifecycleEvent::ClientAttached {
+                session_name: session_name.clone(),
+                client_name: Some(requester_pid.to_string()),
+            },
+            &session_name,
+            session_id,
+        )
+        .await;
+    }
+
+    pub(in crate::handler) async fn emit_client_session_changed(
+        &self,
+        requester_pid: u32,
+        session_name: rmux_proto::SessionName,
+        session_id: SessionId,
+    ) {
+        self.emit_for_session_identity(
+            LifecycleEvent::ClientSessionChanged {
+                session_name: session_name.clone(),
+                client_name: Some(requester_pid.to_string()),
+            },
+            &session_name,
+            session_id,
+        )
+        .await;
+    }
+
+    pub(in crate::handler) async fn emit_for_session_identity(
+        &self,
+        event: LifecycleEvent,
+        _session_name: &rmux_proto::SessionName,
+        session_id: SessionId,
+    ) {
+        let prepared = {
+            let mut state = self.state.lock().await;
+            let Some(session_name) = state.sessions.iter().find_map(|(session_name, session)| {
+                (session.id() == session_id).then(|| session_name.clone())
+            }) else {
+                return;
+            };
+            let Some(event) = canonicalize_exact_session_event(event, session_name) else {
+                debug_assert!(
+                    false,
+                    "exact session emission requires a client session event"
+                );
+                return;
+            };
+            if hooks_disabled() {
+                drop(state);
+                self.refresh_control_sessions_for_event(&event).await;
+                return;
+            }
+            let mut queued = prepare_lifecycle_event(&mut state, &event);
+            queued.control_session_identity = Some(session_id);
+            queued
         };
-        self.emit_for_session_identity(event, &session_name, session_id)
-            .await;
+        self.emit_prepared(prepared).await;
     }
 
     pub(in crate::handler) async fn dispatch_lifecycle_hook(&self, event: QueuedLifecycleEvent) {
-        self.dispatch_lifecycle_control_effects(&event.event).await;
+        self.dispatch_lifecycle_control_effects(&event).await;
 
         if event.hooks.is_empty() {
             return;
@@ -683,9 +713,9 @@ impl RequestHandler {
         .await;
     }
 
-    async fn dispatch_lifecycle_control_effects(&self, event: &LifecycleEvent) {
+    async fn dispatch_lifecycle_control_effects(&self, event: &QueuedLifecycleEvent) {
         self.dispatch_control_notifications(event).await;
-        self.refresh_control_sessions_for_event(event).await;
+        self.refresh_control_sessions_for_event(&event.event).await;
     }
 
     pub(in crate::handler) fn queue_inline_hook(
@@ -1117,6 +1147,7 @@ pub(in crate::handler) fn defer_lifecycle_event(
     DeferredLifecycleEvent {
         queued: QueuedLifecycleEvent {
             event: event.clone(),
+            control_session_identity: None,
             hook_name,
             hooks: Vec::new(),
             formats: lifecycle_hook_formats(state, event),
@@ -1170,6 +1201,36 @@ impl DeferredLifecycleEvent {
     fn with_hooks(mut self, hooks: Vec<HookDispatch>) -> QueuedLifecycleEvent {
         self.queued.hooks = hooks;
         self.queued
+    }
+}
+
+fn canonicalize_exact_session_event(
+    event: LifecycleEvent,
+    session_name: rmux_proto::SessionName,
+) -> Option<LifecycleEvent> {
+    match event {
+        LifecycleEvent::ClientAttached { client_name, .. } => {
+            Some(LifecycleEvent::ClientAttached {
+                session_name,
+                client_name,
+            })
+        }
+        LifecycleEvent::ClientSessionChanged { client_name, .. } => {
+            Some(LifecycleEvent::ClientSessionChanged {
+                session_name,
+                client_name,
+            })
+        }
+        LifecycleEvent::SessionCreated { .. } => {
+            Some(LifecycleEvent::SessionCreated { session_name })
+        }
+        LifecycleEvent::SessionRenamed { .. } => {
+            Some(LifecycleEvent::SessionRenamed { session_name })
+        }
+        LifecycleEvent::SessionWindowChanged { .. } => {
+            Some(LifecycleEvent::SessionWindowChanged { session_name })
+        }
+        _ => None,
     }
 }
 
