@@ -1107,6 +1107,10 @@ mod display_message_tests;
 mod alert_tests;
 
 #[cfg(test)]
+#[path = "handler_winlink_insertion_tests.rs"]
+mod winlink_insertion_tests;
+
+#[cfg(test)]
 #[path = "handler_pane_alert_race_tests.rs"]
 mod pane_alert_race_tests;
 

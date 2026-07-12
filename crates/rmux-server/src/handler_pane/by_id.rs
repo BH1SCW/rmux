@@ -319,15 +319,22 @@ impl RequestHandler {
                 .map(|(destroyed_session, _)| destroyed_session.clone())
                 .collect::<Vec<_>>();
             self.remove_session_leases(&destroyed_names);
+            for affected_session in &affected_sessions {
+                if destroyed_names.contains(affected_session) {
+                    self.exit_attached_session(affected_session).await;
+                    self.cancel_session_silence_timers(affected_session).await;
+                    self.refresh_control_session(affected_session).await;
+                }
+            }
             for affected_session in affected_sessions {
                 if destroyed_names.contains(&affected_session) {
-                    self.exit_attached_session(&affected_session).await;
-                    self.cancel_session_silence_timers(&affected_session).await;
-                    self.refresh_control_session(&affected_session).await;
-                } else {
-                    self.dismiss_mode_tree_for_session(&affected_session).await;
-                    self.refresh_attached_session(&affected_session).await;
+                    continue;
                 }
+                let _ = self
+                    .reconcile_attached_session_size_and_emit(&affected_session)
+                    .await;
+                self.dismiss_mode_tree_for_session(&affected_session).await;
+                self.refresh_attached_session(&affected_session).await;
             }
             if !destroyed_names.is_empty() {
                 let _ = self.queue_shutdown_if_server_empty().await;

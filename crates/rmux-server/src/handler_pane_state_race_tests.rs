@@ -595,6 +595,7 @@ async fn link_window_prepares_lifecycle_identity_before_same_slot_reuse() {
     let handler = Arc::new(RequestHandler::new());
     let source = create_session(&handler, "lifecycle-link-source").await;
     let destination = create_session(&handler, "lifecycle-link-destination").await;
+    handler.wait_for_initial_panes_for_test().await;
     install_destructive_window_hook(&handler, HookName::WindowLinked).await;
     let mut events = handler.subscribe_lifecycle_events();
     let pause = handler.install_window_lifecycle_emit_pause();
@@ -666,6 +667,7 @@ async fn move_window_prepares_linked_identity_before_same_slot_reuse() {
     let handler = Arc::new(RequestHandler::new());
     let source = create_session(&handler, "lifecycle-move-source").await;
     let destination = create_session(&handler, "lifecycle-move-destination").await;
+    handler.wait_for_initial_panes_for_test().await;
     install_destructive_window_hook(&handler, HookName::WindowLinked).await;
     let mut events = handler.subscribe_lifecycle_events();
     let pause = handler.install_window_lifecycle_emit_pause();

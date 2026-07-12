@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use rmux_proto::{
     LinkWindowRequest, LinkWindowResponse, PaneTarget, RmuxError, UnlinkWindowResponse,
     WindowTarget,
@@ -19,6 +21,14 @@ impl HandlerState {
     pub(crate) fn link_window(
         &mut self,
         request: LinkWindowRequest,
+    ) -> Result<LinkedWindowResult, RmuxError> {
+        self.link_window_with_existing_target_index_map(request, None)
+    }
+
+    pub(super) fn link_window_with_existing_target_index_map(
+        &mut self,
+        request: LinkWindowRequest,
+        existing_target_index_map: Option<&BTreeMap<u32, u32>>,
     ) -> Result<LinkedWindowResult, RmuxError> {
         let source_session_name = request.source.session_name().clone();
         let target_session_name = request.target.session_name().clone();
@@ -168,6 +178,8 @@ impl HandlerState {
                 return Err(error);
             }
         };
+        debug_assert!(existing_target_index_map.is_none() || index_map.is_empty());
+        let group_index_map = existing_target_index_map.unwrap_or(&index_map);
 
         if let Err(error) =
             self.remap_session_group_window_metadata(&target_session_name, &index_map)
@@ -203,7 +215,10 @@ impl HandlerState {
             // exist in the target's runtime-owning group peer. Propagate the
             // inserted model before linked-window synchronization resolves
             // the canonical slot in that peer.
-            self.synchronize_session_group_models_from(&target_session_name)?;
+            self.synchronize_session_group_models_from_with_window_selection_map(
+                &target_session_name,
+                group_index_map,
+            )?;
 
             self.attach_window_link_slot(
                 &source_session_name,

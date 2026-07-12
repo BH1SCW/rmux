@@ -423,6 +423,13 @@ impl HandlerState {
                 return Err(error);
             }
         }
+        if let Err(error) = self.synchronize_session_group_models_from_with_window_selection_map(
+            &destination_session_name,
+            &destination_index_map,
+        ) {
+            transfer_snapshot.restore(self);
+            return Err(error);
+        }
         let destination_window =
             WindowTarget::with_window(destination_session_name.clone(), destination_index);
         if let Err(error) =

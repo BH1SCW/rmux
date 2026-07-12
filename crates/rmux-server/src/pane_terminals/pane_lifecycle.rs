@@ -487,6 +487,13 @@ impl HandlerState {
             return self.kill_last_linked_pane(target, hook_context, pane_id);
         }
         if remove_session {
+            let mut affected_sessions =
+                self.window_linked_session_family_list(&session_name, target.window_index());
+            if affected_sessions.is_empty() {
+                affected_sessions.push(session_name.clone());
+            }
+            affected_sessions.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+            affected_sessions.dedup();
             self.ensure_panes_exist(&session_name, &[pane_id])?;
             let current_runtime_owner = self.sessions.runtime_owner(&session_name);
             let next_runtime_owner = self.sessions.runtime_owner_transfer_target(&session_name);
@@ -509,7 +516,7 @@ impl HandlerState {
                 session_destroyed: true,
                 removed_session_id: Some(removed_session.id().as_u32()),
                 removed_pane_ids,
-                affected_sessions: vec![session_name.clone()],
+                affected_sessions,
                 destroyed_sessions: vec![(session_name, removed_session.id().as_u32())],
             });
         }

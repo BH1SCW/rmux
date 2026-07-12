@@ -64,6 +64,30 @@ impl HandlerState {
         &mut self,
         source_session_name: &SessionName,
     ) -> Result<Vec<SessionName>, RmuxError> {
+        self.synchronize_session_group_models_from_using(
+            source_session_name,
+            Session::synchronize_group_from,
+        )
+    }
+
+    pub(crate) fn synchronize_session_group_models_from_with_window_selection_map(
+        &mut self,
+        source_session_name: &SessionName,
+        index_map: &BTreeMap<u32, u32>,
+    ) -> Result<Vec<SessionName>, RmuxError> {
+        self.synchronize_session_group_models_from_using(source_session_name, |member, source| {
+            member.synchronize_group_from_with_window_selection_map(source, index_map);
+        })
+    }
+
+    fn synchronize_session_group_models_from_using<F>(
+        &mut self,
+        source_session_name: &SessionName,
+        synchronize: F,
+    ) -> Result<Vec<SessionName>, RmuxError>
+    where
+        F: Fn(&mut Session, &Session),
+    {
         let source_session = self
             .sessions
             .session(source_session_name)
@@ -81,9 +105,7 @@ impl HandlerState {
                 continue;
             }
 
-            self.synchronize_group_member(&source_session, &member_name, |member, source| {
-                member.synchronize_group_from(source);
-            })?;
+            self.synchronize_group_member(&source_session, &member_name, &synchronize)?;
             synchronized.push(member_name);
         }
 
@@ -156,27 +178,16 @@ impl HandlerState {
     where
         F: Fn(&mut Session, &Session),
     {
+        let synchronized =
+            self.synchronize_session_group_models_from_using(source_session_name, synchronize)?;
+        if synchronized.len() <= 1 {
+            return Ok(synchronized);
+        }
         let source_session = self
             .sessions
             .session(source_session_name)
             .cloned()
             .ok_or_else(|| session_not_found(source_session_name))?;
-        let group_members = self.sessions.session_group_members(source_session_name);
-        if group_members.len() <= 1 {
-            return Ok(group_members);
-        }
-
-        let mut synchronized = Vec::with_capacity(group_members.len());
-        for member_name in group_members {
-            if member_name == *source_session_name {
-                synchronized.push(member_name);
-                continue;
-            }
-            self.synchronize_group_member(&source_session, &member_name, |member, source| {
-                synchronize(member, source);
-            })?;
-            synchronized.push(member_name);
-        }
         self.synchronize_window_alias_options_from_session(&source_session);
         self.synchronize_pane_alias_options_from_session(&source_session)?;
         Ok(synchronized)

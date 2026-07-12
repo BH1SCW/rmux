@@ -111,7 +111,13 @@ impl HandlerState {
         }
 
         let destination = WindowTarget::with_window(target_session_name.clone(), destination_index);
-        match self.move_window_across_sessions(source, destination, false, detached) {
+        match self.move_window_across_sessions(
+            source,
+            destination,
+            false,
+            detached,
+            Some(&index_map),
+        ) {
             Ok(response) => Ok(response),
             Err(error) => {
                 self.restore_move_window_relative_cross_session_state(

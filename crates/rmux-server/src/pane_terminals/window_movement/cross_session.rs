@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rmux_core::{AlertFlags, EnvironmentStore, PaneId, Session};
 use rmux_proto::{
@@ -325,6 +325,7 @@ impl HandlerState {
         target: WindowTarget,
         kill_destination: bool,
         detached: bool,
+        target_group_index_map: Option<&BTreeMap<u32, u32>>,
     ) -> Result<MoveWindowResponse, RmuxError> {
         let source_session_name = source.session_name().clone();
         let target_session_name = target.session_name().clone();
@@ -378,6 +379,7 @@ impl HandlerState {
                 target,
                 kill_destination,
                 detached,
+                target_group_index_map,
                 previous_source_session,
                 previous_target_session,
                 previous_options,
@@ -662,7 +664,14 @@ impl HandlerState {
             self.sync_pane_lifecycle_dimensions_for_session(&source_session_name);
         }
         if source_session_name != target_session_name {
-            self.synchronize_session_group_from(&target_session_name)?;
+            if let Some(index_map) = target_group_index_map {
+                self.synchronize_session_group_from_with_window_selection_map(
+                    &target_session_name,
+                    index_map,
+                )?;
+            } else {
+                self.synchronize_session_group_from(&target_session_name)?;
+            }
         }
         removed_target_outputs.abort_output_readers();
         self.remove_pane_lifecycles(&removed_target_pane_ids);
@@ -686,6 +695,7 @@ impl HandlerState {
         target: WindowTarget,
         kill_destination: bool,
         detached: bool,
+        target_group_index_map: Option<&BTreeMap<u32, u32>>,
         previous_source_session: Session,
         previous_target_session: Session,
         previous_options: rmux_core::OptionStore,
@@ -705,16 +715,19 @@ impl HandlerState {
             Vec::new()
         };
 
-        if let Err(error) = self.link_window(LinkWindowRequest {
-            source: source.clone(),
-            target: target.clone(),
-            after: false,
-            before: false,
-            kill_destination,
-            // Selection happens after the moved winlink's alert flags are
-            // installed, matching the atomic same-session move path.
-            detached: true,
-        }) {
+        if let Err(error) = self.link_window_with_existing_target_index_map(
+            LinkWindowRequest {
+                source: source.clone(),
+                target: target.clone(),
+                after: false,
+                before: false,
+                kill_destination,
+                // Selection happens after the moved winlink's alert flags are
+                // installed, matching the atomic same-session move path.
+                detached: true,
+            },
+            target_group_index_map,
+        ) {
             self.restore_linked_window_move_state(
                 &source_session_name,
                 previous_source_session,

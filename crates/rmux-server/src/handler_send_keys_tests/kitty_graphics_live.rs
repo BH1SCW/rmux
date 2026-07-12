@@ -93,6 +93,96 @@ async fn live_attach_meta_underscore_forwards_unchanged_after_escape_timeout() {
 }
 
 #[tokio::test]
+async fn live_attach_meta_underscore_dispatches_root_binding_after_escape_timeout() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("meta-underscore-binding");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    let rebound = handler
+        .handle(Request::BindKey(Box::new(BindKeyRequest {
+            table_name: "root".to_owned(),
+            key: "M-_".to_owned(),
+            note: Some("timed-out meta underscore".to_owned()),
+            repeat: false,
+            command: Some(vec![
+                "send-keys".to_owned(),
+                "-l".to_owned(),
+                "B".to_owned(),
+            ]),
+        })))
+        .await;
+    assert!(matches!(rebound, Response::BindKey(_)), "{rebound:?}");
+
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+    let capture =
+        RawPaneInputProbe::start(&handler, &alpha, "live-attach-meta-underscore-binding", 1).await;
+
+    let mut pending_input = Vec::new();
+    handler
+        .handle_attached_live_input(requester_pid, &mut pending_input, b"\x1b_")
+        .await
+        .expect("ambiguous meta underscore waits for escape timeout");
+    assert_eq!(pending_input, b"\x1b_");
+    assert!(
+        !handler
+            .flush_attached_pending_escape_input(requester_pid, &mut pending_input)
+            .await
+            .expect("meta underscore escape timeout dispatches binding"),
+        "bound meta underscore is consumed instead of forwarded",
+    );
+    assert!(pending_input.is_empty());
+
+    capture.finish(&handler, &alpha).await;
+    capture.assert_contents(&handler, b"B").await;
+}
+
+#[tokio::test]
+async fn live_attach_meta_underscore_timeout_respects_read_only_transition() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("meta-underscore-read-only");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+    let capture = RawPaneInputProbe::start(&handler, &alpha, "read-only-meta-underscore", 0).await;
+
+    let mut pending_input = Vec::new();
+    handler
+        .handle_attached_live_input(requester_pid, &mut pending_input, b"\x1b_")
+        .await
+        .expect("ambiguous meta underscore waits for escape timeout");
+    assert_eq!(pending_input, b"\x1b_");
+    {
+        let mut active_attach = handler.active_attach.lock().await;
+        active_attach
+            .by_pid
+            .get_mut(&requester_pid)
+            .expect("attach is active")
+            .flags
+            .insert(crate::client_flags::ClientFlags::READONLY);
+    }
+
+    assert!(
+        !handler
+            .flush_attached_pending_escape_input(requester_pid, &mut pending_input)
+            .await
+            .expect("read-only escape timeout is dropped"),
+        "read-only timed-out input is not forwarded",
+    );
+    assert!(pending_input.is_empty());
+
+    capture.finish(&handler, &alpha).await;
+    capture.assert_contents(&handler, b"").await;
+}
+
+#[tokio::test]
 async fn live_attach_terminal_response_is_consumed_when_chunked() {
     let handler = RequestHandler::new();
     let alpha = session_name("alpha");
@@ -250,4 +340,52 @@ async fn ambiguous_alt_right_bracket_is_forwarded_after_escape_timeout() {
 
     capture.finish(&handler, &alpha).await;
     capture.assert_contents(&handler, b"\x1b]").await;
+}
+
+#[tokio::test]
+async fn ambiguous_alt_right_bracket_dispatches_root_binding_after_escape_timeout() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("live-alt-right-bracket-binding");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    let rebound = handler
+        .handle(Request::BindKey(Box::new(BindKeyRequest {
+            table_name: "root".to_owned(),
+            key: "M-]".to_owned(),
+            note: Some("timed-out meta right bracket".to_owned()),
+            repeat: false,
+            command: Some(vec![
+                "send-keys".to_owned(),
+                "-l".to_owned(),
+                "R".to_owned(),
+            ]),
+        })))
+        .await;
+    assert!(matches!(rebound, Response::BindKey(_)), "{rebound:?}");
+
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+    let capture =
+        RawPaneInputProbe::start(&handler, &alpha, "live-alt-right-bracket-binding", 1).await;
+
+    let mut pending_input = Vec::new();
+    handler
+        .handle_attached_live_input(requester_pid, &mut pending_input, b"\x1b]")
+        .await
+        .expect("ambiguous Alt-] waits for escape timeout");
+    assert_eq!(pending_input, b"\x1b]");
+    assert!(
+        !handler
+            .flush_attached_pending_escape_input(requester_pid, &mut pending_input)
+            .await
+            .expect("Alt-] escape timeout dispatches binding"),
+        "bound Alt-] is consumed instead of forwarded",
+    );
+    assert!(pending_input.is_empty());
+
+    capture.finish(&handler, &alpha).await;
+    capture.assert_contents(&handler, b"R").await;
 }

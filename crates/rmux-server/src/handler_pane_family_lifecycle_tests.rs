@@ -11,6 +11,9 @@ use rmux_proto::{
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+#[path = "handler_pane_family_lifecycle_tests/resize_policy.rs"]
+mod resize_policy;
+
 type LifecycleKey = (HookName, SessionName);
 
 async fn set_global_hook(handler: &RequestHandler, hook: HookName, command: &'static str) {

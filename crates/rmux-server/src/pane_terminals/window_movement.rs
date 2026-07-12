@@ -123,7 +123,13 @@ impl HandlerState {
             );
         }
 
-        self.move_window_across_sessions(source, target, request.kill_destination, request.detached)
+        self.move_window_across_sessions(
+            source,
+            target,
+            request.kill_destination,
+            request.detached,
+            None,
+        )
     }
 
     fn first_available_window_index(&self, session_name: &SessionName) -> Result<u32, RmuxError> {

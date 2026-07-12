@@ -667,6 +667,15 @@ impl RequestHandler {
                 };
             }
         }
+        if self.attached_client_input_is_read_only(attach_pid).await? {
+            return Ok(false);
+        }
+        if let AttachedKeyDecode::Matched { size, key } = decode_attached_key(&bytes, None) {
+            if size == bytes.len() {
+                let handled = self.handle_attached_live_key(attach_pid, key).await?;
+                return Ok(!handled);
+            }
+        }
         self.write_attached_bytes(attach_pid, &bytes).await?;
         pending_input.clear();
         Ok(true)

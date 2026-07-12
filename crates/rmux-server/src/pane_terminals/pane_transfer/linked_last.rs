@@ -233,6 +233,10 @@ impl HandlerState {
             for group_member in &destination_group_members {
                 self.remap_reindexed_window_metadata(group_member, &destination_index_map)?;
             }
+            self.synchronize_session_group_models_from_with_window_selection_map(
+                &destination_session_name,
+                &destination_index_map,
+            )?;
             let destination_window =
                 WindowTarget::with_window(destination_session_name.clone(), destination_index);
             source_window_metadata.move_to_surviving_window(self, &destination_window)?;

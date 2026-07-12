@@ -42,11 +42,13 @@ enum StableLifecycleTargetIdentity {
     Window {
         session_id: SessionId,
         window: StableWindowIdentity,
+        window_loss: StableWindowLoss,
     },
     Pane {
         session_id: SessionId,
         window: StableWindowIdentity,
         pane_id: PaneId,
+        window_loss: StableWindowLoss,
     },
     GlobalWindow {
         window_id: WindowId,
@@ -56,6 +58,12 @@ enum StableLifecycleTargetIdentity {
         window_id: Option<WindowId>,
     },
     Removed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StableWindowLoss {
+    FallbackToSession,
+    RequireWindowIdentity,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,7 +80,24 @@ struct StableWindowIdentity {
 }
 
 impl StableLifecycleTargetIdentity {
-    fn capture(state: &crate::pane_terminals::HandlerState, target: &Target) -> Option<Self> {
+    fn capture_for_event(
+        state: &crate::pane_terminals::HandlerState,
+        target: &Target,
+        event: &LifecycleEvent,
+    ) -> Option<Self> {
+        let window_loss = if matches!(event, LifecycleEvent::WindowUnlinked { .. }) {
+            StableWindowLoss::RequireWindowIdentity
+        } else {
+            StableWindowLoss::FallbackToSession
+        };
+        Self::capture_with_window_loss(state, target, window_loss)
+    }
+
+    fn capture_with_window_loss(
+        state: &crate::pane_terminals::HandlerState,
+        target: &Target,
+        window_loss: StableWindowLoss,
+    ) -> Option<Self> {
         let session = state.sessions.session(target.session_name())?;
         let session_id = session.id();
         match target {
@@ -80,6 +105,7 @@ impl StableLifecycleTargetIdentity {
             Target::Window(target) => Some(Self::Window {
                 session_id,
                 window: stable_window_identity(session, target.window_index())?,
+                window_loss,
             }),
             Target::Pane(target) => {
                 let window = session.window_at(target.window_index())?;
@@ -88,6 +114,7 @@ impl StableLifecycleTargetIdentity {
                     session_id,
                     window: stable_window_identity(session, target.window_index())?,
                     pane_id,
+                    window_loss,
                 })
             }
         }
@@ -96,21 +123,24 @@ impl StableLifecycleTargetIdentity {
     fn resolve(&self, state: &crate::pane_terminals::HandlerState) -> Option<Target> {
         match self {
             Self::Session { session_id } => resolve_stable_session_target(state, *session_id),
-            Self::Window { session_id, window } => {
-                resolve_stable_window_target(state, *session_id, *window)
-                    .map(Target::Window)
-                    .or_else(|| resolve_stable_session_parent_target(state, *session_id, *window))
-            }
+            Self::Window {
+                session_id,
+                window,
+                window_loss,
+            } => resolve_stable_window_target(state, *session_id, *window)
+                .map(Target::Window)
+                .or_else(|| resolve_stable_window_loss(state, *session_id, *window, *window_loss)),
             Self::Pane {
                 session_id,
                 window,
                 pane_id,
+                window_loss,
             } => resolve_stable_pane_target(state, *session_id, *window, *pane_id)
                 .map(Target::Pane)
                 .or_else(|| {
                     resolve_stable_window_target(state, *session_id, *window).map(Target::Window)
                 })
-                .or_else(|| resolve_stable_session_parent_target(state, *session_id, *window)),
+                .or_else(|| resolve_stable_window_loss(state, *session_id, *window, *window_loss)),
             Self::GlobalWindow { window_id } => {
                 resolve_global_window_target(state, *window_id).map(Target::Window)
             }
@@ -156,6 +186,20 @@ impl StableLifecycleTargetIdentity {
             }),
             _ => None,
         }
+    }
+}
+
+fn resolve_stable_window_loss(
+    state: &crate::pane_terminals::HandlerState,
+    session_id: SessionId,
+    window: StableWindowIdentity,
+    window_loss: StableWindowLoss,
+) -> Option<Target> {
+    match window_loss {
+        StableWindowLoss::FallbackToSession => {
+            resolve_stable_session_parent_target(state, session_id, window)
+        }
+        StableWindowLoss::RequireWindowIdentity => None,
     }
 }
 
@@ -492,7 +536,7 @@ impl RequestHandler {
         let current_target = if let Some(identity) = event.stable_current_target_identity.clone() {
             if self.stable_hook_command_target(&identity).await.is_some() {
                 HookDispatchCurrentTarget::Stable(identity)
-            } else if lifecycle_event_allows_missing_stable_target(&event.event) {
+            } else if lifecycle_event_allows_missing_stable_target(&event.event, &identity) {
                 HookDispatchCurrentTarget::MissingStable
             } else {
                 warn!(
@@ -806,14 +850,21 @@ impl RequestHandler {
     }
 }
 
-fn lifecycle_event_allows_missing_stable_target(event: &LifecycleEvent) -> bool {
-    matches!(
-        event,
+fn lifecycle_event_allows_missing_stable_target(
+    event: &LifecycleEvent,
+    identity: &StableLifecycleTargetIdentity,
+) -> bool {
+    match event {
+        LifecycleEvent::WindowUnlinked { .. } => matches!(
+            identity,
+            StableLifecycleTargetIdentity::GlobalWindow { .. }
+                | StableLifecycleTargetIdentity::Removed
+        ),
         LifecycleEvent::SessionClosed { .. }
-            | LifecycleEvent::WindowUnlinked { .. }
-            | LifecycleEvent::PaneExited { .. }
-            | LifecycleEvent::PaneDied { .. }
-    )
+        | LifecycleEvent::PaneExited { .. }
+        | LifecycleEvent::PaneDied { .. } => true,
+        _ => false,
+    }
 }
 
 pub(in crate::handler) fn prepare_lifecycle_event(
@@ -849,11 +900,8 @@ pub(in crate::handler) fn defer_lifecycle_event(
     event: &LifecycleEvent,
 ) -> DeferredLifecycleEvent {
     let hook_name = event.hook_name();
-    let current_target = lifecycle_hook_current_target(state, event);
-    let stable_current_target_identity = current_target
-        .as_ref()
-        .and_then(|target| StableLifecycleTargetIdentity::capture(state, target))
-        .or_else(|| StableLifecycleTargetIdentity::capture_removed_event(event));
+    let (current_target, stable_current_target_identity) =
+        lifecycle_hook_current_target_snapshot(state, event);
     let dispatch_scope = lifecycle_hook_dispatch_scope(event, current_target.as_ref());
     let dispatch_identity = super::lifecycle_hook_scope_identity(state, &dispatch_scope, event);
     DeferredLifecycleEvent {
@@ -873,8 +921,9 @@ pub(in crate::handler) fn defer_lifecycle_event(
 pub(in crate::handler) fn prepare_deferred_lifecycle_event(
     state: &mut crate::pane_terminals::HandlerState,
     hook_snapshot: &mut HookStore,
-    deferred: DeferredLifecycleEvent,
+    mut deferred: DeferredLifecycleEvent,
 ) -> QueuedLifecycleEvent {
+    deferred.refresh_window_unlinked_current_target(state);
     if hooks_disabled() {
         return deferred.queued;
     }
@@ -895,6 +944,19 @@ pub(in crate::handler) fn prepare_deferred_lifecycle_event(
 }
 
 impl DeferredLifecycleEvent {
+    fn refresh_window_unlinked_current_target(
+        &mut self,
+        state: &crate::pane_terminals::HandlerState,
+    ) {
+        if !matches!(self.queued.event, LifecycleEvent::WindowUnlinked { .. }) {
+            return;
+        }
+        let (current_target, stable_current_target_identity) =
+            lifecycle_hook_current_target_snapshot(state, &self.queued.event);
+        self.queued.current_target = current_target;
+        self.queued.stable_current_target_identity = stable_current_target_identity;
+    }
+
     fn with_hooks(mut self, hooks: Vec<HookDispatch>) -> QueuedLifecycleEvent {
         self.queued.hooks = hooks;
         self.queued
@@ -1090,6 +1152,19 @@ fn lifecycle_hook_current_target(
     state: &crate::pane_terminals::HandlerState,
     event: &LifecycleEvent,
 ) -> Option<Target> {
+    if let LifecycleEvent::WindowUnlinked {
+        session_name,
+        window_id,
+        ..
+    } = event
+    {
+        return window_id
+            .map(WindowId::new)
+            .and_then(|window_id| resolve_global_window_target(state, window_id))
+            .and_then(|target| active_window_target(&state.sessions, &target))
+            .or_else(|| active_session_target(&state.sessions, session_name));
+    }
+
     match event.current_target() {
         Some(Target::Session(session_name)) => {
             active_session_target(&state.sessions, &session_name)
@@ -1117,6 +1192,18 @@ fn lifecycle_hook_current_target(
         }
         None => None,
     }
+}
+
+fn lifecycle_hook_current_target_snapshot(
+    state: &crate::pane_terminals::HandlerState,
+    event: &LifecycleEvent,
+) -> (Option<Target>, Option<StableLifecycleTargetIdentity>) {
+    let current_target = lifecycle_hook_current_target(state, event);
+    let stable_current_target_identity = current_target
+        .as_ref()
+        .and_then(|target| StableLifecycleTargetIdentity::capture_for_event(state, target, event))
+        .or_else(|| StableLifecycleTargetIdentity::capture_removed_event(event));
+    (current_target, stable_current_target_identity)
 }
 
 fn surviving_pane_event_target(

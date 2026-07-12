@@ -3,10 +3,10 @@ use std::time::Duration;
 use super::RequestHandler;
 use rmux_core::LifecycleEvent;
 use rmux_proto::{
-    HookLifecycle, HookName, LinkWindowRequest, NewSessionRequest, NewWindowRequest,
+    HookLifecycle, HookName, LinkWindowRequest, NewSessionRequest, NewWindowRequest, OptionName,
     RenameSessionRequest, Request, Response, ScopeSelector, SelectWindowRequest, SessionName,
-    SetHookMutationRequest, SplitDirection, SplitWindowRequest, SplitWindowTarget, TerminalSize,
-    WindowTarget,
+    SetHookMutationRequest, SetOptionMode, SetOptionRequest, SplitDirection, SplitWindowRequest,
+    SplitWindowTarget, TerminalSize, WindowTarget,
 };
 
 fn session_name(value: &str) -> SessionName {
@@ -564,6 +564,90 @@ async fn removed_window_hook_does_not_target_recreated_same_slot() {
             .id(),
         replacement_window_id
     );
+}
+
+#[tokio::test]
+async fn deferred_window_unlinked_hook_does_not_follow_a_replaced_active_survivor_slot() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("window-unlinked-survivor-aba");
+    create_session(&handler, alpha.as_str()).await;
+    for window_index in [1, 2] {
+        let response = handler
+            .handle(Request::NewWindow(Box::new(NewWindowRequest {
+                target: alpha.clone(),
+                name: Some(format!("window-{window_index}")),
+                detached: true,
+                start_directory: None,
+                environment: None,
+                command: None,
+                process_command: None,
+                target_window_index: Some(window_index),
+                insert_at_target: false,
+            })))
+            .await;
+        assert!(matches!(response, Response::NewWindow(_)), "{response:?}");
+    }
+    let response = handler
+        .handle(Request::SetOption(SetOptionRequest {
+            scope: ScopeSelector::Session(alpha.clone()),
+            option: OptionName::RenumberWindows,
+            value: "on".to_owned(),
+            mode: SetOptionMode::Replace,
+        }))
+        .await;
+    assert!(matches!(response, Response::SetOption(_)), "{response:?}");
+    set_indexed_global_hook(
+        &handler,
+        HookName::WindowUnlinked,
+        0,
+        "rename-window should-not-run",
+    )
+    .await;
+
+    let (queued, replacement_window_id) = {
+        let mut state = handler.state.lock().await;
+        let removed_window = state
+            .sessions
+            .session(&alpha)
+            .and_then(|session| session.window_at(1))
+            .expect("first removed window exists");
+        let event = LifecycleEvent::WindowUnlinked {
+            session_name: alpha.clone(),
+            target: Some(WindowTarget::with_window(alpha.clone(), 1)),
+            window_id: Some(removed_window.id().as_u32()),
+            window_name: removed_window.name().map(str::to_owned),
+        };
+        let deferred = super::defer_lifecycle_event(&state, &event);
+        let mut hook_snapshot = state.hooks.clone();
+
+        state
+            .kill_window(WindowTarget::with_window(alpha.clone(), 1), false)
+            .expect("first kill leaves active window 0 alive");
+        let queued =
+            super::prepare_deferred_lifecycle_event(&mut state, &mut hook_snapshot, deferred);
+
+        state
+            .kill_window(WindowTarget::with_window(alpha.clone(), 0), false)
+            .expect("second kill replaces active slot 0 through renumbering");
+        let replacement_window_id = state
+            .sessions
+            .session(&alpha)
+            .and_then(|session| session.window_at(0))
+            .expect("replacement window occupies slot 0")
+            .id();
+        (queued, replacement_window_id)
+    };
+
+    handler.dispatch_lifecycle_hook(queued).await;
+
+    let state = handler.state.lock().await;
+    let replacement = state
+        .sessions
+        .session(&alpha)
+        .and_then(|session| session.window_at(0))
+        .expect("replacement window survives stale hook dispatch");
+    assert_eq!(replacement.id(), replacement_window_id);
+    assert_ne!(replacement.name(), Some("should-not-run"));
 }
 
 #[tokio::test]
