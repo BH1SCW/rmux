@@ -35,7 +35,7 @@ async fn parsed_queue_assignments_apply_before_following_commands() {
 async fn read_only_control_rejects_parse_time_assignments() {
     let handler = RequestHandler::new();
     let requester_pid = 42_001;
-    register_read_only_control_client(&handler, requester_pid).await;
+    let _control_events = register_read_only_control_client(&handler, requester_pid).await;
     let parsed = CommandParser::new()
         .parse("FOO=bar list-sessions")
         .expect("commands parse");
@@ -59,7 +59,7 @@ async fn read_only_control_rejects_parse_time_assignments() {
 async fn read_only_control_rejects_nested_assignment_in_an_unselected_runtime_branch() {
     let handler = RequestHandler::new();
     let requester_pid = 42_002;
-    register_read_only_control_client(&handler, requester_pid).await;
+    let _control_events = register_read_only_control_client(&handler, requester_pid).await;
     let parsed = CommandParser::new()
         .parse("if-shell -F 0 { FOO=bar list-sessions }")
         .expect("commands parse");
@@ -110,7 +110,7 @@ async fn nested_assignments_apply_at_parse_time_across_runtime_branches_and_hook
 async fn read_only_control_rejects_special_queue_invocations() {
     let handler = RequestHandler::new();
     let requester_pid = 42_003;
-    register_read_only_control_client(&handler, requester_pid).await;
+    let _control_events = register_read_only_control_client(&handler, requester_pid).await;
 
     for command in [
         "if-shell -F 1 { list-sessions }",
@@ -221,7 +221,7 @@ async fn detached_read_only_requester_rejects_mutating_queue_commands() {
 async fn control_queue_rejects_excessive_runtime_command_insertion() {
     let handler = RequestHandler::new();
     let requester_pid = 424_005;
-    let _access = handler.begin_detached_requester_access(requester_pid, true);
+    let _control_events = register_control_client(&handler, requester_pid, true).await;
     let inserted = "start-server ;".repeat(CONTROL_QUEUE_INSERTED_COMMAND_LIMIT + 1);
     let parsed = CommandParser::new()
         .parse(&format!("if-shell -F 1 '{inserted}'"))
@@ -245,7 +245,7 @@ async fn control_queue_rejects_excessive_runtime_command_insertion() {
 async fn control_queue_bounds_aggregate_stdout_before_extension() {
     let handler = RequestHandler::new();
     let requester_pid = 424_006;
-    let _access = handler.begin_detached_requester_access(requester_pid, true);
+    let _control_events = register_control_client(&handler, requester_pid, true).await;
     let chunk = vec![b'x'; CONTROL_QUEUE_STDOUT_LIMIT / 2 + 1];
     let response = handler
         .handle(Request::SetBuffer(Box::new(SetBufferRequest {
@@ -281,7 +281,7 @@ async fn control_queue_bounds_aggregate_stdout_before_extension() {
 async fn read_only_control_allows_list_panes_all_observation() {
     let handler = RequestHandler::new();
     let requester_pid = 42_004;
-    register_read_only_control_client(&handler, requester_pid).await;
+    let _control_events = register_read_only_control_client(&handler, requester_pid).await;
     let parsed = CommandParser::new()
         .parse("list-panes -a")
         .expect("commands parse");
@@ -325,8 +325,19 @@ async fn parsed_queue_lock_client_defaults_to_current_client() {
     assert!(output.stdout().is_empty());
 }
 
-async fn register_read_only_control_client(handler: &RequestHandler, requester_pid: u32) {
-    let (event_tx, _event_rx) = mpsc::channel::<ControlServerEvent>(CONTROL_SERVER_EVENT_CAPACITY);
+async fn register_read_only_control_client(
+    handler: &RequestHandler,
+    requester_pid: u32,
+) -> mpsc::Receiver<ControlServerEvent> {
+    register_control_client(handler, requester_pid, false).await
+}
+
+async fn register_control_client(
+    handler: &RequestHandler,
+    requester_pid: u32,
+    can_write: bool,
+) -> mpsc::Receiver<ControlServerEvent> {
+    let (event_tx, event_rx) = mpsc::channel::<ControlServerEvent>(CONTROL_SERVER_EVENT_CAPACITY);
     handler
         .register_control_with_access(
             requester_pid,
@@ -340,10 +351,11 @@ async fn register_read_only_control_client(handler: &RequestHandler, requester_p
                 closing: Arc::new(AtomicBool::new(false)),
                 uid: 1000,
                 user: UserIdentity::Uid(1000),
-                can_write: false,
+                can_write,
             },
         )
         .await;
+    event_rx
 }
 
 #[tokio::test]

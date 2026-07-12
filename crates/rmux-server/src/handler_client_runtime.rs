@@ -16,7 +16,8 @@ use crate::terminal::{base_process_environment, base_process_environment_display
 
 use super::{
     attach_support::{self, ClientFlags},
-    control_support, option_value_u32, prompt_support, RequestHandler,
+    control_support::{self, current_control_queue_identity},
+    option_value_u32, prompt_support, RequestHandler,
 };
 
 #[path = "handler_client_runtime/list_clients.rs"]
@@ -47,6 +48,10 @@ impl RequestHandler {
     }
 
     pub(in crate::handler) async fn requester_can_write(&self, requester_pid: u32) -> bool {
+        if let Some(identity) = current_control_queue_identity(requester_pid) {
+            return self.control_queue_can_write(identity).await;
+        }
+
         {
             let active_attach = self.active_attach.lock().await;
             if let Some(active) = active_attach.by_pid.get(&requester_pid) {

@@ -416,6 +416,7 @@ impl RequestHandler {
                     batch.commands,
                     batch_context,
                     QueueMode::Detached,
+                    None,
                 )
                 .await;
             stdout.extend_from_slice(&result.stdout);

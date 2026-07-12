@@ -127,7 +127,9 @@ pub(in crate::handler) use client_runtime_support::{
     format_attached_client_flags, format_control_client_flags,
 };
 use control_support::ActiveControlState;
-pub(crate) use control_support::ControlRegistration;
+pub(crate) use control_support::{
+    with_control_queue_identity, ControlClientIdentity, ControlRegistration,
+};
 use exited_output_support::RetainedExitedPaneOutputs;
 pub(in crate::handler) use hook_identity_support::{
     hook_bindings_view, lifecycle_hook_scope_identity, prune_dead_hook_identities,

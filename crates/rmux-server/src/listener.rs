@@ -16,8 +16,8 @@ use tracing::{debug, warn};
 use crate::control::{self, ControlLifecycle, ControlServerEvent, ControlUpgradeInput};
 use crate::daemon::ShutdownHandle;
 use crate::handler::{
-    attach_support::AttachRegistration, ControlRegistration, DetachedRequestGuard, PreparedSdkWait,
-    RequestHandler,
+    attach_support::AttachRegistration, ControlClientIdentity, ControlRegistration,
+    DetachedRequestGuard, PreparedSdkWait, RequestHandler,
 };
 use crate::listener_options::ServeOptions;
 use crate::listener_signals::handle_server_signal;
@@ -366,7 +366,7 @@ async fn serve_connection(
                     let result = control::forward_control(
                         stream,
                         Arc::clone(&handler),
-                        requester.pid,
+                        ControlClientIdentity::new(requester.pid, control_id),
                         ControlUpgradeInput::new(buffered_bytes, initial_command_count),
                         shutdown,
                         server_event_rx,

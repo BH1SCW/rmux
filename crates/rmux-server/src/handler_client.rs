@@ -13,10 +13,12 @@ use crate::pane_io::AttachControl;
 use crate::pane_terminals::session_not_found;
 
 use super::{
-    attach_support::ClientFlags, attached_client_matches_target, command_output_from_lines,
-    control_support::ManagedClient, format_client_uid, format_client_user, format_requester_uid,
-    normalize_target_client, session_selection_prefers_live_process, sort_list_clients,
-    RequestHandler, LIST_CLIENTS_TEMPLATE,
+    attach_support::ClientFlags,
+    attached_client_matches_target, command_output_from_lines,
+    control_support::{current_control_queue_identity, ManagedClient},
+    format_client_uid, format_client_user, format_requester_uid, normalize_target_client,
+    session_selection_prefers_live_process, sort_list_clients, RequestHandler,
+    LIST_CLIENTS_TEMPLATE,
 };
 
 #[path = "handler_client/attach.rs"]
@@ -66,6 +68,11 @@ impl RequestHandler {
         target_client: Option<&str>,
         command_name: &str,
     ) -> Result<ManagedClient, RmuxError> {
+        if let Some(identity) = current_control_queue_identity(requester_pid) {
+            self.validate_control_queue_session_identity(requester_pid, identity.control_id())
+                .await?;
+        }
+
         let Some(target_client) = target_client.map(normalize_target_client) else {
             return self
                 .resolve_managed_client(requester_pid, command_name)
