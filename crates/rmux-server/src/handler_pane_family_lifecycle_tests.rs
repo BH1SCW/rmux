@@ -13,6 +13,8 @@ use tokio::sync::mpsc;
 
 #[path = "handler_pane_family_lifecycle_tests/inactive_winlink_resize.rs"]
 mod inactive_winlink_resize;
+#[path = "handler_pane_family_lifecycle_tests/resize_mutation_reconciliation.rs"]
+mod resize_mutation_reconciliation;
 #[path = "handler_pane_family_lifecycle_tests/resize_policy.rs"]
 mod resize_policy;
 

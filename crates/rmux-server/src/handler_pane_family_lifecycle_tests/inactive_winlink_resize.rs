@@ -8,11 +8,11 @@ use rmux_proto::{
 };
 use tokio::sync::mpsc;
 
-const LARGE_SIZE: TerminalSize = TerminalSize {
+pub(super) const LARGE_SIZE: TerminalSize = TerminalSize {
     cols: 132,
     rows: 43,
 };
-const SMALL_SIZE: TerminalSize = TerminalSize { cols: 72, rows: 19 };
+pub(super) const SMALL_SIZE: TerminalSize = TerminalSize { cols: 72, rows: 19 };
 
 #[derive(Clone, Copy)]
 struct InactiveWinlinkScenario {
@@ -28,7 +28,7 @@ enum InactiveAliasRemoval {
     KillSession,
 }
 
-async fn create_sized_session(
+pub(super) async fn create_sized_session(
     handler: &RequestHandler,
     name: &str,
     size: TerminalSize,
@@ -46,7 +46,11 @@ async fn create_sized_session(
     session_name
 }
 
-async fn link_window(handler: &RequestHandler, source: WindowTarget, target: WindowTarget) {
+pub(super) async fn link_window(
+    handler: &RequestHandler,
+    source: WindowTarget,
+    target: WindowTarget,
+) {
     let response = handler
         .handle(Request::LinkWindow(LinkWindowRequest {
             source,
@@ -60,7 +64,7 @@ async fn link_window(handler: &RequestHandler, source: WindowTarget, target: Win
     assert!(matches!(response, Response::LinkWindow(_)), "{response:?}");
 }
 
-async fn select_window(handler: &RequestHandler, target: WindowTarget) {
+pub(super) async fn select_window(handler: &RequestHandler, target: WindowTarget) {
     let response = handler
         .handle(Request::SelectWindow(SelectWindowRequest { target }))
         .await;
@@ -70,7 +74,7 @@ async fn select_window(handler: &RequestHandler, target: WindowTarget) {
     );
 }
 
-async fn set_window_size_policy(
+pub(super) async fn set_window_size_policy(
     handler: &RequestHandler,
     session_name: &SessionName,
     window_index: u32,
@@ -90,7 +94,7 @@ async fn set_window_size_policy(
     assert!(matches!(response, Response::SetOption(_)), "{response:?}");
 }
 
-async fn register_sized_attach(
+pub(super) async fn register_sized_attach(
     handler: &RequestHandler,
     attach_pid: u32,
     session_name: &SessionName,
@@ -107,7 +111,7 @@ async fn register_sized_attach(
     control_rx
 }
 
-async fn assert_window_and_pty_size(
+pub(super) async fn assert_window_and_pty_size(
     handler: &RequestHandler,
     session_name: &SessionName,
     window_index: u32,

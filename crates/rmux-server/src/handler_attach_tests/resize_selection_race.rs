@@ -78,10 +78,11 @@ async fn attached_size_selection_retries_after_the_captured_window_is_killed() {
     };
     let (reconciled, killed) = tokio::join!(reconcile, kill_captured_window);
     assert!(matches!(killed, Response::KillWindow(_)), "{killed:?}");
-    assert_eq!(
-        reconciled.expect("reconciliation succeeds"),
-        Some(WindowTarget::with_window(session_name.clone(), 0)),
-        "the resize event target must be re-resolved to the surviving active window"
+    let reconciled = reconciled.expect("reconciliation succeeds");
+    let surviving_target = WindowTarget::with_window(session_name.clone(), 0);
+    assert!(
+        reconciled.is_none() || reconciled == Some(surviving_target),
+        "the concurrent reconcile must either observe kill-window's completed resize or target the surviving active window: {reconciled:?}"
     );
 
     {

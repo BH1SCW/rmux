@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rmux_core::LifecycleEvent;
 use rmux_proto::{
@@ -43,6 +43,33 @@ fn linked_resize_sessions_for_window_change(
         sessions.push(session_name.clone());
     }
     sessions
+}
+
+fn active_window_ids_by_session(
+    state: &HandlerState,
+) -> HashMap<SessionName, rmux_proto::WindowId> {
+    state
+        .sessions
+        .iter()
+        .map(|(session_name, session)| (session_name.clone(), session.window().id()))
+        .collect()
+}
+
+fn changed_active_window_ids(
+    previous: &HashMap<SessionName, rmux_proto::WindowId>,
+    state: &HandlerState,
+) -> Vec<rmux_proto::WindowId> {
+    let mut changed = state
+        .sessions
+        .iter()
+        .filter_map(|(session_name, session)| {
+            let active_window_id = session.window().id();
+            (previous.get(session_name) != Some(&active_window_id)).then_some(active_window_id)
+        })
+        .collect::<Vec<_>>();
+    changed.sort_by_key(|window_id| window_id.as_u32());
+    changed.dedup();
+    changed
 }
 
 impl RequestHandler {
@@ -189,11 +216,12 @@ impl RequestHandler {
         request: rmux_proto::KillWindowRequest,
     ) -> Response {
         let session_name = request.target.session_name().clone();
-        let (response, removed_windows, removed_pane_ids, lifecycle_events) = {
+        let (response, removed_windows, removed_pane_ids, lifecycle_events, resize_window_ids) = {
             let mut state = self.state.lock().await;
             if let Err(error) = super::require_expected_window_identity(&state, &request.target) {
                 return Response::Error(ErrorResponse { error });
             }
+            let active_window_ids_before = active_window_ids_by_session(&state);
             let timer_sessions = state
                 .sessions
                 .iter()
@@ -235,15 +263,26 @@ impl RequestHandler {
                             })
                             .collect()
                     };
+                    let mut resize_window_ids = result
+                        .removed_windows
+                        .iter()
+                        .map(|removed_window| rmux_proto::WindowId::new(removed_window.window_id))
+                        .collect::<Vec<_>>();
+                    resize_window_ids
+                        .extend(changed_active_window_ids(&active_window_ids_before, &state));
+                    resize_window_ids.sort_by_key(|window_id| window_id.as_u32());
+                    resize_window_ids.dedup();
                     (
                         Response::KillWindow(result.response),
                         result.removed_windows,
                         result.removed_pane_ids,
                         lifecycle_events,
+                        resize_window_ids,
                     )
                 }
                 Err(error) => (
                     Response::Error(ErrorResponse { error }),
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
@@ -269,6 +308,24 @@ impl RequestHandler {
             for lifecycle_event in lifecycle_events {
                 self.emit_prepared(lifecycle_event).await;
             }
+            let resize_targets = {
+                let state = self.state.lock().await;
+                let resize_targets = surviving_attached_resize_targets(&state, resize_window_ids);
+                for resize_target in &resize_targets {
+                    affected_sessions.extend(state.window_linked_session_family_list(
+                        resize_target.session_name(),
+                        resize_target.window_index(),
+                    ));
+                }
+                resize_targets
+            };
+            for resize_target in resize_targets {
+                let _ = self
+                    .reconcile_attached_window_size_and_emit(&resize_target)
+                    .await;
+            }
+            let mut affected_sessions = affected_sessions.into_iter().collect::<Vec<_>>();
+            affected_sessions.sort_by(|left, right| left.as_str().cmp(right.as_str()));
             for affected_session in affected_sessions {
                 self.refresh_attached_session(&affected_session).await;
             }
@@ -838,8 +895,19 @@ impl RequestHandler {
         &self,
         request: rmux_proto::SwapWindowRequest,
     ) -> Response {
-        let (response, refresh_sessions) = {
+        let (response, mut refresh_sessions, resize_window_ids) = {
             let mut state = self.state.lock().await;
+            let active_window_ids_before = active_window_ids_by_session(&state);
+            let mut resize_window_ids = [&request.source, &request.target]
+                .into_iter()
+                .filter_map(|target| {
+                    state
+                        .sessions
+                        .session(target.session_name())
+                        .and_then(|session| session.window_at(target.window_index()))
+                        .map(rmux_core::Window::id)
+                })
+                .collect::<Vec<_>>();
             let mut refresh_sessions = state.window_linked_session_family_list(
                 request.source.session_name(),
                 request.source.window_index(),
@@ -880,13 +948,43 @@ impl RequestHandler {
                         Vec::new(),
                         &[],
                     );
-                    (Response::SwapWindow(response), refresh_sessions)
+                    resize_window_ids
+                        .extend(changed_active_window_ids(&active_window_ids_before, &state));
+                    resize_window_ids.sort_by_key(|window_id| window_id.as_u32());
+                    resize_window_ids.dedup();
+                    (
+                        Response::SwapWindow(response),
+                        refresh_sessions,
+                        resize_window_ids,
+                    )
                 }
-                Err(error) => (Response::Error(ErrorResponse { error }), Vec::new()),
+                Err(error) => (
+                    Response::Error(ErrorResponse { error }),
+                    Vec::new(),
+                    Vec::new(),
+                ),
             }
         };
 
         if matches!(response, Response::SwapWindow(_)) {
+            let resize_targets = {
+                let state = self.state.lock().await;
+                let resize_targets = surviving_attached_resize_targets(&state, resize_window_ids);
+                for resize_target in &resize_targets {
+                    refresh_sessions.extend(state.window_linked_session_family_list(
+                        resize_target.session_name(),
+                        resize_target.window_index(),
+                    ));
+                }
+                resize_targets
+            };
+            for resize_target in resize_targets {
+                let _ = self
+                    .reconcile_attached_window_size_and_emit(&resize_target)
+                    .await;
+            }
+            refresh_sessions.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+            refresh_sessions.dedup();
             for session_name in refresh_sessions {
                 self.refresh_attached_session(&session_name).await;
             }

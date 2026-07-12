@@ -104,9 +104,10 @@ impl RequestHandler {
         };
 
         if matches!(response, Response::SetOption(_)) {
-            if let Some(scope) = resize_policy_scope.as_ref() {
-                self.reconcile_attached_sizes_for_option_scope(scope).await;
-            }
+            let resize_family_refreshes = match resize_policy_scope.as_ref() {
+                Some(scope) => self.reconcile_attached_sizes_for_option_scope(scope).await,
+                None => Vec::new(),
+            };
             match &refresh_scope {
                 Some(OptionScopeSelector::Session(session_name)) => {
                     self.refresh_attached_session(session_name).await;
@@ -125,6 +126,9 @@ impl RequestHandler {
                     self.refresh_all_attached_sessions().await;
                 }
                 None => {}
+            }
+            for session_name in resize_family_refreshes {
+                self.refresh_attached_session(&session_name).await;
             }
             if alerts_changed {
                 self.sync_alert_timers_for_option_scope(&alert_scope).await;
@@ -275,9 +279,10 @@ impl RequestHandler {
         };
 
         if matches!(response, Response::SetOptionByName(_)) {
-            if let Some(scope) = resize_policy_scope.as_ref() {
-                self.reconcile_attached_sizes_for_option_scope(scope).await;
-            }
+            let resize_family_refreshes = match resize_policy_scope.as_ref() {
+                Some(scope) => self.reconcile_attached_sizes_for_option_scope(scope).await,
+                None => Vec::new(),
+            };
             match &refresh_scope {
                 OptionScopeSelector::Session(session_name) => {
                     self.refresh_attached_session(session_name).await;
@@ -293,6 +298,9 @@ impl RequestHandler {
                 | OptionScopeSelector::WindowGlobal => {
                     self.refresh_all_attached_sessions().await;
                 }
+            }
+            for session_name in resize_family_refreshes {
+                self.refresh_attached_session(&session_name).await;
             }
             if alerts_changed {
                 self.sync_alert_timers_for_option_scope(&refresh_scope)
@@ -311,7 +319,32 @@ impl RequestHandler {
         response
     }
 
-    async fn reconcile_attached_sizes_for_option_scope(&self, scope: &OptionScopeSelector) {
+    async fn reconcile_attached_sizes_for_option_scope(
+        &self,
+        scope: &OptionScopeSelector,
+    ) -> Vec<SessionName> {
+        let exact_window = match scope {
+            OptionScopeSelector::Window(target) => Some(target.clone()),
+            OptionScopeSelector::Pane(target) => Some(WindowTarget::with_window(
+                target.session_name().clone(),
+                target.window_index(),
+            )),
+            OptionScopeSelector::ServerGlobal
+            | OptionScopeSelector::SessionGlobal
+            | OptionScopeSelector::WindowGlobal
+            | OptionScopeSelector::Session(_) => None,
+        };
+        if let Some(target) = exact_window {
+            let _ = self.reconcile_attached_window_size_and_emit(&target).await;
+            let state = self.state.lock().await;
+            let mut family = state
+                .window_linked_session_family_list(target.session_name(), target.window_index());
+            family.retain(|session_name| session_name != target.session_name());
+            family.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+            family.dedup();
+            return family;
+        }
+
         let session_names = match scope {
             OptionScopeSelector::ServerGlobal
             | OptionScopeSelector::SessionGlobal
@@ -324,8 +357,9 @@ impl RequestHandler {
                     .collect::<Vec<_>>()
             }
             OptionScopeSelector::Session(session_name) => vec![session_name.clone()],
-            OptionScopeSelector::Window(target) => vec![target.session_name().clone()],
-            OptionScopeSelector::Pane(target) => vec![target.session_name().clone()],
+            OptionScopeSelector::Window(_) | OptionScopeSelector::Pane(_) => unreachable!(
+                "exact window and pane resize scopes return before session reconciliation"
+            ),
         };
 
         for session_name in session_names {
@@ -334,6 +368,7 @@ impl RequestHandler {
                     .await;
             }
         }
+        Vec::new()
     }
 
     async fn refresh_automatic_names_after_option_change(&self, scope: OptionScopeSelector) {
