@@ -12,12 +12,26 @@ pub(super) enum BracketedPasteDecode {
     },
 }
 
+#[cfg(test)]
 pub(super) fn decode_bracketed_paste(input: &[u8]) -> BracketedPasteDecode {
+    decode_bracketed_paste_after_append(input, 0)
+}
+
+pub(super) fn decode_bracketed_paste_after_append(
+    input: &[u8],
+    new_input_at: usize,
+) -> BracketedPasteDecode {
     if input.starts_with(BRACKETED_PASTE_START) {
-        let body = &input[BRACKETED_PASTE_START.len()..];
-        if let Some(end_offset) = find_subslice(body, BRACKETED_PASTE_END) {
+        // A retained partial paste was already searched through `new_input_at`.
+        // Resume close enough before that boundary to catch a delimiter split
+        // across reads without rescanning the accumulated body.
+        let search_at = new_input_at
+            .saturating_sub(BRACKETED_PASTE_END.len() - 1)
+            .max(BRACKETED_PASTE_START.len())
+            .min(input.len());
+        if let Some(end_offset) = find_subslice(&input[search_at..], BRACKETED_PASTE_END) {
             let body_start = BRACKETED_PASTE_START.len();
-            let body_end = body_start + end_offset;
+            let body_end = search_at + end_offset;
             return BracketedPasteDecode::Matched {
                 size: body_end + BRACKETED_PASTE_END.len(),
                 body_start,
@@ -42,7 +56,9 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_bracketed_paste, BracketedPasteDecode};
+    use super::{
+        decode_bracketed_paste, decode_bracketed_paste_after_append, BracketedPasteDecode,
+    };
 
     #[test]
     fn detects_chunked_start_as_partial() {
@@ -76,6 +92,41 @@ mod tests {
                 size: 19,
                 body_start: 6,
                 body_end: 13,
+            }
+        );
+    }
+
+    #[test]
+    fn incremental_search_finds_closing_delimiter_split_at_append_boundary() {
+        let input = b"\x1b[200~body\x1b[201~tail";
+        let closing_at = b"\x1b[200~body".len();
+        for new_input_at in closing_at + 1..closing_at + b"\x1b[201~".len() {
+            assert_eq!(
+                decode_bracketed_paste_after_append(input, new_input_at),
+                BracketedPasteDecode::Matched {
+                    size: closing_at + b"\x1b[201~".len(),
+                    body_start: b"\x1b[200~".len(),
+                    body_end: closing_at,
+                },
+                "delimiter split before byte {new_input_at}"
+            );
+        }
+    }
+
+    #[test]
+    fn incremental_search_starts_at_the_append_boundary_overlap() {
+        // The earlier close is an impossible retained-state sentinel: choosing
+        // it would prove that the append cursor was ignored and the prefix was
+        // rescanned.
+        let input = b"\x1b[200~old\x1b[201~padding-padding\x1b[201~tail";
+        let new_input_at = b"\x1b[200~old\x1b[201~padding-padding".len();
+        let body_end = new_input_at;
+        assert_eq!(
+            decode_bracketed_paste_after_append(input, new_input_at),
+            BracketedPasteDecode::Matched {
+                size: body_end + b"\x1b[201~".len(),
+                body_start: b"\x1b[200~".len(),
+                body_end,
             }
         );
     }

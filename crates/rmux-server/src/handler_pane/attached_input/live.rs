@@ -19,10 +19,10 @@ use super::super::pane_io_encoding::{
 use super::super::pane_prompt_input::{
     decode_utf8_char, is_extended_key_prefix, is_utf8_lead_byte, utf8_expected_len,
 };
-use super::bracketed_paste::{decode_bracketed_paste, BracketedPasteDecode};
-use super::kitty_graphics::{decode_kitty_graphics_apc, KittyGraphicsApcDecode};
+use super::bracketed_paste::{decode_bracketed_paste_after_append, BracketedPasteDecode};
+use super::kitty_graphics::{decode_kitty_graphics_apc_after_append, KittyGraphicsApcDecode};
 use super::terminal_response::{
-    decode_attached_terminal_control, decode_focus_event, TerminalControlEvent,
+    decode_attached_terminal_control_after_append, decode_focus_event, TerminalControlEvent,
     TerminalResponseDecode,
 };
 use super::{
@@ -439,8 +439,9 @@ impl RequestHandler {
             .await
             .map_err(io_other)?
         {
+            let new_input_at = pending_input.len();
             pending_input.extend_from_slice(bytes);
-            match decode_bracketed_paste(pending_input) {
+            match decode_bracketed_paste_after_append(pending_input, new_input_at) {
                 BracketedPasteDecode::Matched { .. } => {
                     let _ = self.exit_clock_mode(&target).await.map_err(io_other)?;
                     return Ok(AttachedLiveInputStep::Reroute {
@@ -555,13 +556,16 @@ impl RequestHandler {
             return Ok(AttachedLiveInputStep::Complete(false));
         }
 
+        let new_input_at = pending_input.len();
         pending_input.extend_from_slice(bytes);
         let mut raw_start = 0;
         let mut offset = 0;
+        let mut prefix_keys = None;
 
         while offset < pending_input.len() {
             let slice = &pending_input[offset..];
-            match decode_bracketed_paste(slice) {
+            let slice_new_input_at = new_input_at.saturating_sub(offset);
+            match decode_bracketed_paste_after_append(slice, slice_new_input_at) {
                 BracketedPasteDecode::Matched {
                     size,
                     body_start,
@@ -601,7 +605,7 @@ impl RequestHandler {
                 }
                 BracketedPasteDecode::NotPaste => {}
             }
-            match decode_kitty_graphics_apc(slice) {
+            match decode_kitty_graphics_apc_after_append(slice, slice_new_input_at) {
                 KittyGraphicsApcDecode::Matched { size } => {
                     if raw_start < offset {
                         self.write_attached_bytes(attach_pid, &pending_input[raw_start..offset])
@@ -652,7 +656,11 @@ impl RequestHandler {
                 }
                 continue;
             }
-            match decode_attached_terminal_control(slice, target_focus_events) {
+            match decode_attached_terminal_control_after_append(
+                slice,
+                target_focus_events,
+                slice_new_input_at,
+            ) {
                 TerminalResponseDecode::Matched { size, event } => {
                     if raw_start < offset {
                         self.write_attached_bytes(attach_pid, &pending_input[raw_start..offset])
@@ -795,43 +803,51 @@ impl RequestHandler {
                 }
             }
             let key_table_active = self.attached_key_table_active(attach_pid).await;
-            if slice
-                .first()
-                .is_some_and(|byte| byte.is_ascii() && !byte.is_ascii_control())
-                && !key_table_active
-                && !target_in_copy_mode
-            {
-                let matches_prefix = {
-                    let state = self.state.lock().await;
-                    first_byte_matches_prefix(slice, &target, &state)
-                };
-                if !matches_prefix {
-                    offset += 1;
-                    continue;
+            if !key_table_active && !target_in_copy_mode {
+                let first = slice[0];
+                if !first.is_ascii_control() {
+                    let (prefix, prefix2) = match prefix_keys {
+                        Some(keys) => keys,
+                        None => {
+                            let state = self.state.lock().await;
+                            let keys = (
+                                session_option_key(
+                                    &state,
+                                    target.session_name(),
+                                    rmux_proto::OptionName::Prefix,
+                                ),
+                                session_option_key(
+                                    &state,
+                                    target.session_name(),
+                                    rmux_proto::OptionName::Prefix2,
+                                ),
+                            );
+                            prefix_keys = Some(keys);
+                            keys
+                        }
+                    };
+                    if first.is_ascii() {
+                        if !first_input_key_matches_prefix(slice, prefix, prefix2) {
+                            offset += 1;
+                            continue;
+                        }
+                    } else if let Some((character, size)) = decode_utf8_char(slice) {
+                        if !matches_prefix_key(character as rmux_core::KeyCode, prefix, prefix2) {
+                            offset += size;
+                            continue;
+                        }
+                    } else {
+                        if is_utf8_lead_byte(first) && slice.len() < utf8_expected_len(first) {
+                            pending_input.drain(..raw_start);
+                            retain_partial_attached_control_input("live utf-8", pending_input)?;
+                            return Ok(AttachedLiveInputStep::Complete(forwarded_to_pane));
+                        }
+                        offset += 1;
+                        continue;
+                    }
                 }
             }
-            if !key_table_active
-                && !target_in_copy_mode
-                && slice.first().is_some_and(|byte| !byte.is_ascii())
-            {
-                if let Some((_, size)) = decode_utf8_char(slice) {
-                    offset += size;
-                    continue;
-                }
-                if slice.first().copied().is_some_and(is_utf8_lead_byte)
-                    && slice.len()
-                        < utf8_expected_len(
-                            slice.first().copied().expect("slice has at least one byte"),
-                        )
-                {
-                    pending_input.drain(..raw_start);
-                    retain_partial_attached_control_input("live utf-8", pending_input)?;
-                    return Ok(AttachedLiveInputStep::Complete(forwarded_to_pane));
-                }
-                offset += 1;
-                continue;
-            }
-            match decode_attached_key(slice, backspace) {
+            match decode_live_attached_key(slice, backspace) {
                 AttachedKeyDecode::Matched { size, key } => {
                     if raw_start < offset && is_enter_key(key) {
                         self.record_attached_submitted_text(
@@ -1179,7 +1195,7 @@ impl RequestHandler {
         let AttachedKeyDecode::Matched {
             size: prefix_size,
             key: prefix_key,
-        } = decode_attached_key(bytes, backspace)
+        } = decode_live_attached_key(bytes, backspace)
         else {
             return Ok(false);
         };
@@ -1190,7 +1206,7 @@ impl RequestHandler {
         let AttachedKeyDecode::Matched {
             size: command_size,
             key: command_key,
-        } = decode_attached_key(&bytes[prefix_size..], backspace)
+        } = decode_live_attached_key(&bytes[prefix_size..], backspace)
         else {
             return Ok(false);
         };
@@ -1253,21 +1269,55 @@ fn is_plain_attached_fast_path_input(bytes: &[u8]) -> bool {
             .all(|byte| matches!(*byte, b'\r' | b'\n' | b' '..=b'~'))
 }
 
-fn first_byte_matches_prefix(
+fn first_input_key_matches_prefix(
     bytes: &[u8],
-    target: &PaneTarget,
-    state: &crate::pane_terminals::HandlerState,
+    prefix: Option<rmux_core::KeyCode>,
+    prefix2: Option<rmux_core::KeyCode>,
 ) -> bool {
-    let AttachedKeyDecode::Matched { key, .. } = decode_attached_key(bytes, None) else {
+    let AttachedKeyDecode::Matched { key, .. } = decode_live_attached_key(bytes, None) else {
         return false;
     };
-    let prefix = session_option_key(state, target.session_name(), rmux_proto::OptionName::Prefix);
-    let prefix2 = session_option_key(
-        state,
-        target.session_name(),
-        rmux_proto::OptionName::Prefix2,
-    );
     matches_prefix_key(key, prefix, prefix2)
+}
+
+fn decode_live_attached_key(input: &[u8], backspace: Option<u8>) -> AttachedKeyDecode {
+    match decode_attached_key(input, backspace) {
+        AttachedKeyDecode::Invalid => {
+            let Some(&first) = input.first() else {
+                return AttachedKeyDecode::Partial;
+            };
+            let (utf8, consumed_prefix, modifiers) = if first == b'\x1b' {
+                let Some(&second) = input.get(1) else {
+                    return AttachedKeyDecode::Partial;
+                };
+                if second.is_ascii() {
+                    return AttachedKeyDecode::Invalid;
+                }
+                (
+                    &input[1..],
+                    1,
+                    rmux_core::KEYC_META | rmux_core::KEYC_IMPLIED_META,
+                )
+            } else {
+                (input, 0, 0)
+            };
+            let Some(&utf8_first) = utf8.first() else {
+                return AttachedKeyDecode::Partial;
+            };
+            if let Some((character, size)) = decode_utf8_char(utf8) {
+                return AttachedKeyDecode::Matched {
+                    size: consumed_prefix + size,
+                    key: character as rmux_core::KeyCode | modifiers,
+                };
+            }
+            if is_utf8_lead_byte(utf8_first) && utf8.len() < utf8_expected_len(utf8_first) {
+                AttachedKeyDecode::Partial
+            } else {
+                AttachedKeyDecode::Invalid
+            }
+        }
+        decoded => decoded,
+    }
 }
 
 fn input_contains_prefix(
@@ -1283,7 +1333,7 @@ fn input_contains_prefix(
     );
     bytes.iter().enumerate().any(|(offset, _)| {
         matches!(
-            decode_attached_key(&bytes[offset..], None),
+            decode_live_attached_key(&bytes[offset..], None),
             AttachedKeyDecode::Matched { key, .. }
                 if matches_prefix_key(key, prefix, prefix2)
         )
@@ -1295,6 +1345,41 @@ fn submitted_text_before_enter(bytes: &[u8]) -> Option<&[u8]> {
         .iter()
         .position(|byte| matches!(*byte, b'\r' | b'\n'))?;
     (enter > 0).then_some(&bytes[..enter])
+}
+
+#[cfg(test)]
+mod live_key_decode_tests {
+    use rmux_core::{key_code_lookup_bits, key_string_lookup_string, KEYC_IMPLIED_META, KEYC_META};
+
+    use super::{decode_live_attached_key, AttachedKeyDecode};
+
+    #[test]
+    fn meta_unicode_decodes_as_one_key_with_implied_meta() {
+        let AttachedKeyDecode::Matched { size, key } =
+            decode_live_attached_key(b"\x1b\xc3\xa9", None)
+        else {
+            panic!("Meta-é should decode as one attached key");
+        };
+        assert_eq!(size, 3);
+        assert_eq!(
+            key_code_lookup_bits(key),
+            key_code_lookup_bits(key_string_lookup_string("M-é").expect("Meta-é parses"))
+        );
+        assert_ne!(key & KEYC_META, 0);
+        assert_ne!(key & KEYC_IMPLIED_META, 0);
+    }
+
+    #[test]
+    fn meta_unicode_waits_for_every_utf8_byte() {
+        assert_eq!(
+            decode_live_attached_key(b"\x1b\xc3", None),
+            AttachedKeyDecode::Partial
+        );
+        assert!(matches!(
+            decode_live_attached_key(b"\x1b\xc3\xa9", None),
+            AttachedKeyDecode::Matched { size: 3, .. }
+        ));
+    }
 }
 
 #[cfg(windows)]

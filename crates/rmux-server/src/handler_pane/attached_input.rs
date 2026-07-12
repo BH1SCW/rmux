@@ -22,7 +22,9 @@ use super::pane_io_encoding::{
     write_windows_console_input_action_to_target_io, PaneConsoleInputWrite,
     WindowsConsoleInputAction,
 };
-use super::pane_prompt_input::{decode_prompt_input_event, is_extended_key_prefix};
+use super::pane_prompt_input::{
+    decode_prompt_input_event, is_extended_key_prefix, prompt_text_prefix_len,
+};
 use super::{io_other, resolve_input_target, AttachedKeyDispatch};
 use crate::client_flags::ClientFlags;
 use crate::handler::overlay_support::AttachedOverlayInput;
@@ -253,9 +255,40 @@ impl RequestHandler {
     ) -> io::Result<Option<Vec<u8>>> {
         pending_input.extend_from_slice(bytes);
         let mut deferred_refresh = false;
+        let mut offset = 0;
+        let mut try_batched_text = true;
 
-        loop {
-            let Some((event, consumed)) = decode_prompt_input_event(pending_input) else {
+        while offset < pending_input.len() {
+            let slice = &pending_input[offset..];
+            if try_batched_text {
+                let text_len = prompt_text_prefix_len(slice);
+                if text_len > 0 {
+                    let text = std::str::from_utf8(&slice[..text_len])
+                        .expect("prompt text prefix is valid UTF-8");
+                    match self
+                        .try_handle_prompt_text_deferred_refresh(
+                            attach_pid,
+                            text,
+                            &mut deferred_refresh,
+                        )
+                        .await
+                    {
+                        Ok(true) => {
+                            offset += text_len;
+                            continue;
+                        }
+                        Ok(false) => try_batched_text = false,
+                        Err(error) => {
+                            pending_input.drain(..offset);
+                            return Err(io_other(error));
+                        }
+                    }
+                }
+            }
+
+            let slice = &pending_input[offset..];
+            let Some((event, consumed)) = decode_prompt_input_event(slice) else {
+                pending_input.drain(..offset);
                 if deferred_refresh {
                     self.flush_attached_prompt_refresh(attach_pid)
                         .await
@@ -264,15 +297,20 @@ impl RequestHandler {
                 retain_partial_attached_control_input("prompt input", pending_input)?;
                 return Ok(None);
             };
-            pending_input.drain(..consumed);
-            self.handle_prompt_event_deferred_refresh(attach_pid, event, &mut deferred_refresh)
+            offset += consumed;
+            if let Err(error) = self
+                .handle_prompt_event_deferred_refresh(attach_pid, event, &mut deferred_refresh)
                 .await
-                .map_err(io_other)?;
+            {
+                pending_input.drain(..offset);
+                return Err(io_other(error));
+            }
             if !self.prompt_active(attach_pid).await {
                 break;
             }
         }
 
+        pending_input.drain(..offset);
         if deferred_refresh && self.prompt_active(attach_pid).await {
             self.flush_attached_prompt_refresh(attach_pid)
                 .await

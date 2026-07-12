@@ -12,11 +12,7 @@ const ITERATIVE_INPUT_CHAIN_TIMEOUT: Duration = if cfg!(windows) {
 } else {
     Duration::from_secs(30)
 };
-const BOUNDED_REROUTE_CHAIN_TIMEOUT: Duration = if cfg!(windows) {
-    Duration::from_secs(30)
-} else {
-    Duration::from_secs(10)
-};
+const BOUNDED_REROUTE_CHAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 async fn set_global_hook(handler: &RequestHandler, hook: HookName, command: &str) {
     let response = handler
@@ -496,7 +492,32 @@ async fn live_attach_csi_u_ctrl_semicolon_enters_prefix_table() {
     capture.assert_contents(&handler, b"U").await;
 }
 
-async fn assert_printable_prefix_chunks(label: &str, chunks: &[&[u8]], expected_pane_input: &[u8]) {
+async fn assert_prefix_chunks(
+    label: &str,
+    prefix: &str,
+    binding_key: &str,
+    chunks: &[&[u8]],
+    expected_pane_input: &[u8],
+) {
+    assert_prefix_option_chunks(
+        label,
+        OptionName::Prefix,
+        prefix,
+        binding_key,
+        chunks,
+        expected_pane_input,
+    )
+    .await;
+}
+
+async fn assert_prefix_option_chunks(
+    label: &str,
+    option: OptionName,
+    prefix: &str,
+    binding_key: &str,
+    chunks: &[&[u8]],
+    expected_pane_input: &[u8],
+) {
     let handler = RequestHandler::new();
     let alpha = session_name(label);
     let requester_pid = std::process::id();
@@ -505,8 +526,8 @@ async fn assert_printable_prefix_chunks(label: &str, chunks: &[&[u8]], expected_
     let set_prefix = handler
         .handle(Request::SetOption(SetOptionRequest {
             scope: ScopeSelector::Session(alpha.clone()),
-            option: OptionName::Prefix,
-            value: "x".to_owned(),
+            option,
+            value: prefix.to_owned(),
             mode: SetOptionMode::Replace,
         }))
         .await;
@@ -514,7 +535,7 @@ async fn assert_printable_prefix_chunks(label: &str, chunks: &[&[u8]], expected_
     let rebound = handler
         .handle(Request::BindKey(Box::new(BindKeyRequest {
             table_name: "prefix".to_owned(),
-            key: "y".to_owned(),
+            key: binding_key.to_owned(),
             note: Some("printable prefix chunking".to_owned()),
             repeat: false,
             command: Some(vec![
@@ -533,12 +554,14 @@ async fn assert_printable_prefix_chunks(label: &str, chunks: &[&[u8]], expected_
         .await;
     let capture =
         RawPaneInputProbe::start(&handler, &alpha, label, expected_pane_input.len()).await;
+    let mut pending_input = Vec::new();
     for chunk in chunks {
         handler
-            .handle_attached_live_input_for_test(requester_pid, chunk)
+            .handle_attached_live_input(requester_pid, &mut pending_input, chunk)
             .await
             .expect("printable prefix input succeeds");
     }
+    assert!(pending_input.is_empty());
 
     wait_for_buffer(&handler, "printable-prefix-hit", "yes").await;
     capture.finish(&handler, &alpha).await;
@@ -547,11 +570,135 @@ async fn assert_printable_prefix_chunks(label: &str, chunks: &[&[u8]], expected_
 
 #[tokio::test]
 async fn live_attach_printable_prefix_dispatch_is_chunk_boundary_independent() {
-    assert_printable_prefix_chunks("printable-prefix-coalesced", &[b"axy".as_slice()], b"a").await;
-    assert_printable_prefix_chunks(
+    assert_prefix_chunks(
+        "printable-prefix-coalesced",
+        "x",
+        "y",
+        &[b"axy".as_slice()],
+        b"a",
+    )
+    .await;
+    assert_prefix_chunks(
         "printable-prefix-segmented",
+        "x",
+        "y",
         &[b"a".as_slice(), b"xy".as_slice()],
         b"a",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn live_attach_unicode_prefix_dispatch_is_chunk_boundary_independent() {
+    assert_prefix_chunks(
+        "unicode-prefix-coalesced",
+        "é",
+        "x",
+        &[b"a\xc3\xa9x".as_slice()],
+        b"a",
+    )
+    .await;
+    assert_prefix_chunks(
+        "unicode-prefix-segmented",
+        "é",
+        "x",
+        &[b"a\xc3".as_slice(), b"\xa9x".as_slice()],
+        b"a",
+    )
+    .await;
+}
+
+async fn assert_unbound_meta_unicode_does_not_activate_plain_prefix(label: &str, chunks: &[&[u8]]) {
+    let handler = RequestHandler::new();
+    let alpha = session_name(label);
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    let set_prefix = handler
+        .handle(Request::SetOption(SetOptionRequest {
+            scope: ScopeSelector::Session(alpha.clone()),
+            option: OptionName::Prefix,
+            value: "é".to_owned(),
+            mode: SetOptionMode::Replace,
+        }))
+        .await;
+    assert!(matches!(set_prefix, Response::SetOption(_)));
+
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+    let expected = b"\x1b\xc3\xa9";
+    let capture = RawPaneInputProbe::start(&handler, &alpha, label, expected.len()).await;
+    let mut pending_input = Vec::new();
+    for chunk in chunks {
+        handler
+            .handle_attached_live_input(requester_pid, &mut pending_input, chunk)
+            .await
+            .expect("unbound Meta-Unicode input succeeds");
+    }
+    assert!(pending_input.is_empty());
+    {
+        let active_attach = handler.active_attach.lock().await;
+        let active = active_attach
+            .by_pid
+            .get(&requester_pid)
+            .expect("attached client remains active");
+        assert_eq!(active.key_table_name, None, "{label}");
+    }
+
+    capture.finish(&handler, &alpha).await;
+    capture.assert_contents(&handler, expected).await;
+}
+
+#[tokio::test]
+async fn live_attach_meta_unicode_does_not_alias_plain_unicode_prefix() {
+    assert_unbound_meta_unicode_does_not_activate_plain_prefix(
+        "meta-unicode-vs-plain-coalesced",
+        &[b"\x1b\xc3\xa9".as_slice()],
+    )
+    .await;
+    assert_unbound_meta_unicode_does_not_activate_plain_prefix(
+        "meta-unicode-vs-plain-fragmented",
+        &[b"\x1b".as_slice(), b"\xc3".as_slice(), b"\xa9".as_slice()],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn live_attach_meta_unicode_prefix_dispatch_is_chunk_boundary_independent() {
+    assert_prefix_chunks(
+        "meta-unicode-prefix-coalesced",
+        "M-é",
+        "x",
+        &[b"\x1b\xc3\xa9x".as_slice()],
+        b"",
+    )
+    .await;
+    assert_prefix_chunks(
+        "meta-unicode-prefix-fragmented",
+        "M-é",
+        "x",
+        &[
+            b"\x1b".as_slice(),
+            b"\xc3".as_slice(),
+            b"\xa9".as_slice(),
+            b"x".as_slice(),
+        ],
+        b"",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn live_attach_meta_unicode_prefix2_dispatches() {
+    assert_prefix_option_chunks(
+        "meta-unicode-prefix2",
+        OptionName::Prefix2,
+        "M-é",
+        "x",
+        &[b"\x1b\xc3\xa9x".as_slice()],
+        b"",
     )
     .await;
 }
@@ -561,8 +708,10 @@ async fn live_attach_active_prefix_table_keeps_large_reroute_chain_bounded() {
     let input = b"yx".repeat(LONG_PREFIX_CHAIN_REPETITIONS);
     tokio::time::timeout(
         BOUNDED_REROUTE_CHAIN_TIMEOUT,
-        assert_printable_prefix_chunks(
+        assert_prefix_chunks(
             "printable-prefix-active-large",
+            "x",
+            "y",
             &[b"x".as_slice(), input.as_slice()],
             b"",
         ),

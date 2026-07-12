@@ -97,7 +97,7 @@ pub use terminal_passthrough::{TerminalPassthrough, TerminalPassthroughKind};
 pub use terminal_screen::TerminalScreen;
 pub use terminal_sequences::{alternate_screen_enter_sequence, alternate_screen_exit_sequence};
 pub use transcript::{ScreenCaptureRange, Transcript};
-pub use utf8::{text_width, truncate_to_width, Utf8Config};
+pub use utf8::{text_width, truncate_right_to_width, truncate_to_width, Utf8Config};
 pub use vis::encode_paste_bytes;
 pub use window::{
     AlertFlags, Window, WINDOW_ACTIVITY, WINDOW_ALERTFLAGS, WINDOW_BELL, WINDOW_SILENCE,

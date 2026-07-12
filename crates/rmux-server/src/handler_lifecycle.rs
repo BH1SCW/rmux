@@ -4,9 +4,11 @@ use std::pin::Pin;
 
 use rmux_core::{
     command_parser::{CommandArgument, ParsedCommand},
-    HookDispatch, HookScopeIdentity, HookStore, LifecycleEvent,
+    HookDispatch, HookScopeIdentity, HookStore, LifecycleEvent, PaneId, WindowId,
 };
-use rmux_proto::{HookName, PaneTarget, Request, Response, ScopeSelector, Target, WindowTarget};
+use rmux_proto::{
+    HookName, PaneTarget, Request, Response, ScopeSelector, SessionId, Target, WindowTarget,
+};
 #[cfg(test)]
 use tokio::sync::broadcast;
 use tokio::sync::{mpsc, oneshot};
@@ -29,6 +31,136 @@ pub(crate) struct QueuedLifecycleEvent {
     pub(in crate::handler) hooks: Vec<HookDispatch>,
     pub(in crate::handler) formats: Vec<(String, String)>,
     pub(in crate::handler) current_target: Option<Target>,
+    stable_current_target_identity: Option<StableLifecycleTargetIdentity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StableLifecycleTargetIdentity {
+    Session {
+        session_id: SessionId,
+    },
+    Window {
+        session_id: SessionId,
+        window: StableWindowOccurrence,
+    },
+    Pane {
+        session_id: SessionId,
+        window: StableWindowOccurrence,
+        pane_id: PaneId,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HookDispatchCurrentTarget {
+    Dynamic(Option<Target>),
+    Stable(StableLifecycleTargetIdentity),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StableWindowOccurrence {
+    window_id: WindowId,
+    ordinal: usize,
+    occurrence_count: usize,
+}
+
+impl StableLifecycleTargetIdentity {
+    fn capture(state: &crate::pane_terminals::HandlerState, target: &Target) -> Option<Self> {
+        let session = state.sessions.session(target.session_name())?;
+        let session_id = session.id();
+        match target {
+            Target::Session(_) => Some(Self::Session { session_id }),
+            Target::Window(target) => Some(Self::Window {
+                session_id,
+                window: stable_window_occurrence(session, target.window_index())?,
+            }),
+            Target::Pane(target) => {
+                let window = session.window_at(target.window_index())?;
+                let pane_id = window.pane(target.pane_index())?.id();
+                Some(Self::Pane {
+                    session_id,
+                    window: stable_window_occurrence(session, target.window_index())?,
+                    pane_id,
+                })
+            }
+        }
+    }
+
+    fn resolve(&self, state: &crate::pane_terminals::HandlerState) -> Option<Target> {
+        let session_id = match self {
+            Self::Session { session_id }
+            | Self::Window { session_id, .. }
+            | Self::Pane { session_id, .. } => *session_id,
+        };
+        let (session_name, session) = state
+            .sessions
+            .iter()
+            .find(|(_, session)| session.id() == session_id)?;
+        match self {
+            Self::Session { .. } => Some(Target::Session(session_name.clone())),
+            Self::Window { window, .. } => {
+                let (window_index, _) = resolve_stable_window_occurrence(session, *window)?;
+                Some(Target::Window(WindowTarget::with_window(
+                    session_name.clone(),
+                    window_index,
+                )))
+            }
+            Self::Pane {
+                window, pane_id, ..
+            } => {
+                let (window_index, window) = resolve_stable_window_occurrence(session, *window)?;
+                let pane_index = window
+                    .panes()
+                    .iter()
+                    .find(|pane| pane.id() == *pane_id)?
+                    .index();
+                Some(Target::Pane(PaneTarget::with_window(
+                    session_name.clone(),
+                    window_index,
+                    pane_index,
+                )))
+            }
+        }
+    }
+}
+
+fn stable_window_occurrence(
+    session: &rmux_core::Session,
+    window_index: u32,
+) -> Option<StableWindowOccurrence> {
+    let window_id = session.window_at(window_index)?.id();
+    let mut ordinal = None;
+    let mut occurrence_count = 0;
+    for (candidate_index, candidate) in session.windows() {
+        if candidate.id() != window_id {
+            continue;
+        }
+        if *candidate_index == window_index {
+            ordinal = Some(occurrence_count);
+        }
+        occurrence_count += 1;
+    }
+    Some(StableWindowOccurrence {
+        window_id,
+        ordinal: ordinal?,
+        occurrence_count,
+    })
+}
+
+fn resolve_stable_window_occurrence(
+    session: &rmux_core::Session,
+    identity: StableWindowOccurrence,
+) -> Option<(u32, &rmux_core::Window)> {
+    let matches = session
+        .windows()
+        .iter()
+        .filter_map(|(window_index, window)| {
+            (window.id() == identity.window_id).then_some((*window_index, window))
+        })
+        .collect::<Vec<_>>();
+    if matches.len() != identity.occurrence_count {
+        return None;
+    }
+    matches.get(identity.ordinal).copied()
 }
 
 #[derive(Debug)]
@@ -182,7 +314,11 @@ impl RequestHandler {
         if event.hooks.is_empty() {
             return;
         }
-        let current_target = self.lifecycle_dispatch_current_target(&event).await;
+        let current_target = if let Some(identity) = event.stable_current_target_identity.clone() {
+            HookDispatchCurrentTarget::Stable(identity)
+        } else {
+            HookDispatchCurrentTarget::Dynamic(self.lifecycle_dispatch_current_target(&event).await)
+        };
 
         self.execute_hook_dispatches(
             std::process::id(),
@@ -347,7 +483,7 @@ impl RequestHandler {
         self.execute_hook_dispatches(
             requester_pid,
             hooks,
-            current_target,
+            HookDispatchCurrentTarget::Dynamic(current_target),
             formats,
             hook_name,
             source,
@@ -359,7 +495,7 @@ impl RequestHandler {
         &self,
         requester_pid: u32,
         hooks: Vec<HookDispatch>,
-        current_target: Option<Target>,
+        current_target: HookDispatchCurrentTarget,
         formats: Vec<(String, String)>,
         hook_name: HookName,
         source: &'static str,
@@ -367,8 +503,23 @@ impl RequestHandler {
         Box::pin(async move {
             with_hook_execution(formats, async {
                 for hook in hooks {
-                    let command_current_target =
-                        self.valid_hook_command_target(current_target.clone()).await;
+                    let command_current_target = match &current_target {
+                        HookDispatchCurrentTarget::Stable(identity) => {
+                            let Some(target) = self.stable_hook_command_target(identity).await
+                            else {
+                                warn!(
+                                    hook = ?hook_name,
+                                    source,
+                                    "stopping lifecycle hook dispatch because its stable target no longer exists"
+                                );
+                                break;
+                            };
+                            Some(target)
+                        }
+                        HookDispatchCurrentTarget::Dynamic(target) => {
+                            self.valid_hook_command_target(target.clone()).await
+                        }
+                    };
                     if let Err(error) = self
                         .execute_hook_command_with_context(
                             requester_pid,
@@ -410,6 +561,15 @@ impl RequestHandler {
             }
         }
         self.fallback_target_from_current_hook_formats().await
+    }
+
+    async fn stable_hook_command_target(
+        &self,
+        identity: &StableLifecycleTargetIdentity,
+    ) -> Option<Target> {
+        let state = self.state.lock().await;
+        let target = identity.resolve(&state)?;
+        pane_target_for_existing_target(&state, &target).or(Some(target))
     }
 
     async fn lifecycle_dispatch_current_target(
@@ -484,6 +644,13 @@ pub(in crate::handler) fn defer_lifecycle_event(
 ) -> DeferredLifecycleEvent {
     let hook_name = event.hook_name();
     let current_target = lifecycle_hook_current_target(state, event);
+    let stable_current_target_identity = if requires_stable_current_target(event) {
+        current_target
+            .as_ref()
+            .and_then(|target| StableLifecycleTargetIdentity::capture(state, target))
+    } else {
+        None
+    };
     let dispatch_scope = lifecycle_hook_dispatch_scope(event, current_target.as_ref());
     let dispatch_identity = super::lifecycle_hook_scope_identity(state, &dispatch_scope, event);
     DeferredLifecycleEvent {
@@ -493,6 +660,7 @@ pub(in crate::handler) fn defer_lifecycle_event(
             hooks: Vec::new(),
             formats: lifecycle_hook_formats(state, event),
             current_target,
+            stable_current_target_identity,
         },
         dispatch_scope,
         dispatch_identity,
@@ -528,6 +696,17 @@ impl DeferredLifecycleEvent {
         self.queued.hooks = hooks;
         self.queued
     }
+}
+
+const fn requires_stable_current_target(event: &LifecycleEvent) -> bool {
+    matches!(
+        event,
+        LifecycleEvent::AlertBell { .. }
+            | LifecycleEvent::AlertActivity { .. }
+            | LifecycleEvent::AlertSilence { .. }
+            | LifecycleEvent::PaneSetClipboard { .. }
+            | LifecycleEvent::PaneTitleChanged { .. }
+    )
 }
 
 fn lifecycle_hook_dispatch_scope(
@@ -893,6 +1072,38 @@ mod tests {
 
     fn session_name(value: &str) -> rmux_proto::SessionName {
         rmux_proto::SessionName::new(value).expect("valid session name")
+    }
+
+    #[tokio::test]
+    async fn pane_output_hooks_capture_stable_pane_target_identity() {
+        let handler = RequestHandler::new();
+        let session = session_name("hook-stable-pane-output");
+        let response = handler
+            .handle(Request::NewSession(NewSessionRequest {
+                session_name: session.clone(),
+                detached: true,
+                size: Some(TerminalSize { cols: 80, rows: 24 }),
+                environment: None,
+            }))
+            .await;
+        assert!(matches!(response, Response::NewSession(_)));
+
+        let target = PaneTarget::with_window(session, 0, 0);
+        let mut state = handler.state.lock().await;
+        for event in [
+            LifecycleEvent::PaneTitleChanged {
+                target: target.clone(),
+            },
+            LifecycleEvent::PaneSetClipboard {
+                target: target.clone(),
+            },
+        ] {
+            let queued = prepare_lifecycle_event(&mut state, &event);
+            let identity = queued
+                .stable_current_target_identity
+                .expect("pane output hook captures a stable target identity");
+            assert_eq!(identity.resolve(&state), Some(Target::Pane(target.clone())));
+        }
     }
 
     #[tokio::test]

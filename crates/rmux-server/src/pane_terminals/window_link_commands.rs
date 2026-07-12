@@ -55,6 +55,18 @@ impl HandlerState {
                     "window index does not exist in session",
                 )
             })?;
+        if !(request.after || request.before)
+            && self
+                .sessions
+                .session(&target_session_name)
+                .and_then(|session| session.window_at(target_window_index))
+                .is_some_and(|target_window| target_window.id() == source_window.id())
+        {
+            return Err(RmuxError::Server(format!(
+                "same window: {}",
+                source_window.id()
+            )));
+        }
         let source_pane_ids = source_window
             .panes()
             .iter()
@@ -279,6 +291,7 @@ impl HandlerState {
                 target: WindowTarget::with_window(target_session_name, target_window_index),
             },
             removed_pane_ids: self.pane_ids_no_longer_referenced(replaced_pane_ids),
+            reindexed_windows: index_map,
         })
     }
 
@@ -289,6 +302,12 @@ impl HandlerState {
     ) -> Result<UnlinkedWindowResult, RmuxError> {
         let session_name = target.session_name().clone();
         let window_index = target.window_index();
+        let grouped_timer_targets = self
+            .sessions
+            .session_group_members(&session_name)
+            .into_iter()
+            .map(|session_name| WindowTarget::with_window(session_name, window_index))
+            .collect::<Vec<_>>();
         let removed_window = self
             .sessions
             .session(&session_name)
@@ -312,12 +331,19 @@ impl HandlerState {
                 ));
             }
             let killed = self.kill_window(target, false)?;
+            let removed_timer_targets = killed
+                .removed_windows
+                .iter()
+                .map(|removed| removed.target.clone())
+                .collect();
             return Ok(UnlinkedWindowResult {
                 response: UnlinkWindowResponse {
                     target: killed.response.target,
                 },
                 removed_window,
                 removed_pane_ids: killed.removed_pane_ids,
+                removed_timer_targets,
+                reindexed_windows: killed.reindexed_windows,
             });
         }
 
@@ -385,6 +411,8 @@ impl HandlerState {
             },
             removed_window,
             removed_pane_ids: Vec::new(),
+            removed_timer_targets: grouped_timer_targets,
+            reindexed_windows: Vec::new(),
         })
     }
 }

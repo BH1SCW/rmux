@@ -783,7 +783,6 @@ impl RequestHandler {
 
         for session_name in &sessions_to_remove {
             self.exit_attached_session(session_name).await;
-            self.cancel_session_silence_timers(session_name).await;
         }
 
         let (response, queued_lifecycle_events, removed_pane_ids, removed_sessions) = {
@@ -884,6 +883,10 @@ impl RequestHandler {
             .map(|(session_name, _)| session_name.clone())
             .collect::<Vec<_>>();
         self.remove_session_leases(&removed_session_names);
+        for removed_session_name in &removed_session_names {
+            self.cancel_session_silence_timers(removed_session_name)
+                .await;
+        }
 
         let _ = self.queue_shutdown_if_server_empty().await;
 
@@ -926,6 +929,12 @@ impl RequestHandler {
 
             match state.rename_session(&session_name, &new_name) {
                 Ok(()) => {
+                    self.rekey_session_silence_timers_locked(
+                        &state,
+                        &session_name,
+                        &new_name,
+                        session_id,
+                    );
                     self.rekey_web_session(&session_name, &new_name, session_id);
                     let mut active_attach = self.active_attach.lock().await;
                     active_attach.rename_session(&session_name, &new_name);
@@ -941,10 +950,8 @@ impl RequestHandler {
 
         if renamed {
             self.rename_control_session(&session_name, &new_name).await;
-            self.cancel_session_silence_timers(&session_name).await;
         }
         if matches!(response, Response::RenameSession(_)) {
-            self.sync_session_silence_timers(&new_name).await;
             self.emit(LifecycleEvent::SessionRenamed {
                 session_name: new_name.clone(),
             })

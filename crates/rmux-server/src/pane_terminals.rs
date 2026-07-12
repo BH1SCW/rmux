@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::path::Path;
 #[cfg(test)]
@@ -265,12 +265,14 @@ pub(crate) struct KilledWindowResult {
     pub(crate) response: KillWindowResponse,
     pub(crate) removed_windows: Vec<RemovedWindowHookContext>,
     pub(crate) removed_pane_ids: Vec<PaneId>,
+    pub(crate) reindexed_windows: Vec<(SessionName, BTreeMap<u32, u32>)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LinkedWindowResult {
     pub(crate) response: rmux_proto::LinkWindowResponse,
     pub(crate) removed_pane_ids: Vec<PaneId>,
+    pub(crate) reindexed_windows: BTreeMap<u32, u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -285,6 +287,8 @@ pub(crate) struct UnlinkedWindowResult {
     pub(crate) response: rmux_proto::UnlinkWindowResponse,
     pub(crate) removed_window: RemovedWindowHookContext,
     pub(crate) removed_pane_ids: Vec<PaneId>,
+    pub(crate) removed_timer_targets: Vec<WindowTarget>,
+    pub(crate) reindexed_windows: Vec<(SessionName, BTreeMap<u32, u32>)>,
 }
 
 impl HandlerState {

@@ -225,8 +225,12 @@ impl HandlerState {
             }
         }
 
+        let mut reindexed_windows = Vec::new();
         for synchronized_session in &sessions_to_synchronize {
-            self.renumber_windows_if_enabled(synchronized_session)?;
+            let index_map = self.renumber_windows_if_enabled(synchronized_session)?;
+            if !index_map.is_empty() {
+                reindexed_windows.push((synchronized_session.clone(), index_map));
+            }
         }
         let active_window = self
             .sessions
@@ -244,6 +248,7 @@ impl HandlerState {
             },
             removed_windows,
             removed_pane_ids,
+            reindexed_windows,
         })
     }
 

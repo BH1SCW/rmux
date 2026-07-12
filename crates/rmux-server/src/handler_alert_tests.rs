@@ -7,7 +7,9 @@ use crate::format_runtime::render_runtime_template;
 use crate::outer_terminal::OuterTerminalContext;
 use crate::pane_io::AttachControl;
 use crate::server_access::current_owner_uid;
-use rmux_core::{PaneId, WINLINK_ACTIVITY, WINLINK_BELL, WINLINK_SILENCE};
+use rmux_core::{
+    AlertFlags, PaneId, WINDOW_ACTIVITY, WINLINK_ACTIVITY, WINLINK_BELL, WINLINK_SILENCE,
+};
 #[cfg(unix)]
 use rmux_proto::SendKeysRequest;
 use rmux_proto::{
@@ -67,18 +69,21 @@ async fn set_global_hook(handler: &RequestHandler, hook: HookName, command: &str
 
 async fn wait_for_buffer(handler: &RequestHandler, name: &str, expected: &str) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut last = None;
     loop {
         {
             let state = handler.state.lock().await;
             if let Ok((_, content)) = state.buffers.show(Some(name)) {
-                if String::from_utf8_lossy(content) == expected {
+                let content = String::from_utf8_lossy(content).into_owned();
+                if content == expected {
                     return;
                 }
+                last = Some(content);
             }
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "buffer {name} did not reach {expected:?}"
+            "buffer {name} did not reach {expected:?}; last={last:?}"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -178,6 +183,33 @@ async fn create_window(handler: &RequestHandler, session: &SessionName) -> Windo
     let Response::NewWindow(response) = response else {
         panic!("expected new-window response");
     };
+    response.target
+}
+
+async fn create_quiet_window(handler: &RequestHandler, session: &SessionName) -> WindowTarget {
+    let response = handler
+        .handle(Request::NewWindow(Box::new(NewWindowRequest {
+            target: session.clone(),
+            name: None,
+            detached: true,
+            start_directory: None,
+            environment: None,
+            command: Some(quiet_alert_command()),
+            process_command: None,
+            target_window_index: None,
+            insert_at_target: false,
+        })))
+        .await;
+    let Response::NewWindow(response) = response else {
+        panic!("expected quiet new-window response");
+    };
+    handler
+        .wait_for_pane_startup_to_finish_for_test(&PaneTarget::with_window(
+            session.clone(),
+            response.target.window_index(),
+            0,
+        ))
+        .await;
     response.target
 }
 
@@ -322,6 +354,35 @@ async fn set_option(
         }))
         .await;
     assert!(matches!(response, Response::SetOption(_)));
+}
+
+async fn wait_for_winlink_flag(
+    handler: &RequestHandler,
+    target: &WindowTarget,
+    flag: AlertFlags,
+    expected: bool,
+    wait_for: Duration,
+) {
+    let deadline = tokio::time::Instant::now() + wait_for;
+    loop {
+        let present = {
+            let state = handler.state.lock().await;
+            state
+                .sessions
+                .session(target.session_name())
+                .unwrap_or_else(|| panic!("session for {target} exists"))
+                .winlink_alert_flags(target.window_index())
+                .contains(flag)
+        };
+        if present == expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "winlink flag {flag:?} on {target} did not become {expected}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 async fn set_server_option_by_name(handler: &RequestHandler, name: &str, value: &str) {
@@ -682,6 +743,75 @@ async fn pane_alert_event_sets_bell_and_activity_flags_and_emits_alert_hooks() {
     let flags = session.winlink_alert_flags(window.window_index());
     assert!(flags.contains(WINLINK_BELL));
     assert!(flags.contains(WINLINK_ACTIVITY));
+}
+
+#[tokio::test]
+async fn pane_alert_batch_coalesces_bell_across_two_panes_in_one_window() {
+    let handler = RequestHandler::new();
+    let session = create_quiet_session(&handler, "alerts-window-bell-coalescing").await;
+    split_quiet_window(&handler, &session).await;
+    set_option(
+        &handler,
+        ScopeSelector::Session(session.clone()),
+        OptionName::VisualBell,
+        "off",
+    )
+    .await;
+    set_option(
+        &handler,
+        ScopeSelector::Session(session.clone()),
+        OptionName::BellAction,
+        "any",
+    )
+    .await;
+
+    let pane_ids = {
+        let state = handler.state.lock().await;
+        state
+            .sessions
+            .session(&session)
+            .and_then(|session| session.window_at(0))
+            .expect("two-pane window exists")
+            .panes()
+            .iter()
+            .map(|pane| pane.id())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(pane_ids.len(), 2);
+
+    let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(73, session.clone(), control_tx)
+        .await;
+    drain_attach_controls_until_idle(&mut control_rx).await;
+    let mut lifecycle = handler.subscribe_lifecycle_events();
+    let callback = handler.pane_alert_callback();
+    for pane_id in pane_ids {
+        callback(crate::pane_io::PaneAlertEvent {
+            session_name: session.clone(),
+            pane_id,
+            bell_count: 1,
+            title_changed: false,
+            title_change: None,
+            clipboard_set: false,
+            queue_activity_alert: false,
+            generation: None,
+        });
+    }
+
+    recv_lifecycle_hook(&mut lifecycle, HookName::AlertBell).await;
+    assert_no_lifecycle_hooks(
+        &mut lifecycle,
+        &[HookName::AlertBell],
+        Duration::from_millis(150),
+        "one pane-alert flush must emit only one window-level bell hook",
+    )
+    .await;
+    match recv_non_switch_control(&mut control_rx).await {
+        AttachControl::Write(bytes) => assert_eq!(bytes, vec![0x07]),
+        other => panic!("expected one bell write, got {other:?}"),
+    }
+    assert_no_non_switch_control(&mut control_rx).await;
 }
 
 #[tokio::test]
@@ -1884,6 +2014,681 @@ async fn link_window_rearms_existing_silence_timer_for_non_syntactic_group_peer(
         Some(unrelated_generation),
         "link-window must not rearm silence timers outside the affected family"
     );
+}
+
+#[tokio::test]
+async fn link_window_does_not_rearm_unrelated_same_session_silence_timer() {
+    let handler = RequestHandler::new();
+    let destination = create_quiet_session(&handler, "silence-same-session-destination").await;
+    let source = create_quiet_session(&handler, "silence-same-session-source").await;
+    let unrelated_target = WindowTarget::with_window(destination.clone(), 0);
+    let link_target = create_window(&handler, &destination).await;
+    let source_target = WindowTarget::with_window(source, 0);
+
+    set_option(
+        &handler,
+        ScopeSelector::Window(unrelated_target.clone()),
+        OptionName::MonitorSilence,
+        "60",
+    )
+    .await;
+    set_option(
+        &handler,
+        ScopeSelector::Window(source_target.clone()),
+        OptionName::MonitorSilence,
+        "60",
+    )
+    .await;
+    let unrelated_generation = handler
+        .silence_timer_generation_for_test(&unrelated_target)
+        .expect("unrelated same-session timer is initially armed");
+
+    let response = handler
+        .handle(Request::LinkWindow(LinkWindowRequest {
+            source: source_target,
+            target: link_target.clone(),
+            after: false,
+            before: false,
+            kill_destination: true,
+            detached: true,
+        }))
+        .await;
+    assert!(matches!(response, Response::LinkWindow(_)), "{response:?}");
+
+    assert_eq!(
+        handler.silence_timer_generation_for_test(&unrelated_target),
+        Some(unrelated_generation),
+        "link-window must not postpone an unrelated same-session silence timer"
+    );
+    assert!(
+        handler
+            .silence_timer_generation_for_test(&link_target)
+            .is_some(),
+        "the newly linked destination timer remains armed"
+    );
+}
+
+#[tokio::test]
+async fn link_window_before_preserves_unchanged_and_reindexed_silence_deadlines() {
+    let handler = RequestHandler::new();
+    let destination = create_quiet_session(&handler, "silence-before-destination").await;
+    let source = create_quiet_session(&handler, "silence-before-source").await;
+    let unchanged_target = WindowTarget::with_window(destination.clone(), 0);
+    let shifted_target = create_quiet_window(&handler, &destination).await;
+    let source_target = WindowTarget::with_window(source, 0);
+
+    set_option(
+        &handler,
+        ScopeSelector::Window(unchanged_target.clone()),
+        OptionName::MonitorSilence,
+        "60",
+    )
+    .await;
+    set_option(
+        &handler,
+        ScopeSelector::Window(shifted_target.clone()),
+        OptionName::MonitorSilence,
+        "60",
+    )
+    .await;
+    set_option(
+        &handler,
+        ScopeSelector::Window(source_target.clone()),
+        OptionName::MonitorSilence,
+        "60",
+    )
+    .await;
+    let unchanged_snapshot = handler
+        .silence_timer_snapshot_for_test(&unchanged_target)
+        .expect("unchanged timer is armed");
+    let shifted_snapshot = handler
+        .silence_timer_snapshot_for_test(&shifted_target)
+        .expect("shifted timer is armed");
+
+    let response = handler
+        .handle(Request::LinkWindow(LinkWindowRequest {
+            source: source_target,
+            target: shifted_target,
+            after: false,
+            before: true,
+            kill_destination: false,
+            detached: true,
+        }))
+        .await;
+    assert!(matches!(response, Response::LinkWindow(_)), "{response:?}");
+
+    assert_eq!(
+        handler.silence_timer_snapshot_for_test(&unchanged_target),
+        Some(unchanged_snapshot),
+        "a window below the insertion keeps its timer generation and deadline"
+    );
+    let reindexed_target = WindowTarget::with_window(destination, 2);
+    let reindexed_snapshot = handler
+        .silence_timer_snapshot_for_test(&reindexed_target)
+        .expect("reindexed window keeps an armed timer");
+    assert_eq!(
+        reindexed_snapshot.1, shifted_snapshot.1,
+        "a reindexed timer keeps its original deadline"
+    );
+}
+
+#[tokio::test]
+async fn link_window_after_moves_silence_expiry_to_new_target_without_delay() {
+    let handler = RequestHandler::new();
+    let destination = create_quiet_session(&handler, "silence-after-destination").await;
+    let source = create_quiet_session(&handler, "silence-after-source").await;
+    let after_anchor = WindowTarget::with_window(destination.clone(), 0);
+    let shifted_target = create_quiet_window(&handler, &destination).await;
+
+    set_option(
+        &handler,
+        ScopeSelector::Window(shifted_target.clone()),
+        OptionName::MonitorSilence,
+        "2",
+    )
+    .await;
+    let original_deadline = handler
+        .silence_timer_snapshot_for_test(&shifted_target)
+        .expect("timer to shift is armed")
+        .1;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let response = handler
+        .handle(Request::LinkWindow(LinkWindowRequest {
+            source: WindowTarget::with_window(source, 0),
+            target: after_anchor,
+            after: true,
+            before: false,
+            kill_destination: false,
+            detached: true,
+        }))
+        .await;
+    assert!(matches!(response, Response::LinkWindow(_)), "{response:?}");
+
+    assert_eq!(
+        handler.silence_timer_generation_for_test(&shifted_target),
+        None,
+        "the old target must not retain the shifted window timer"
+    );
+    let reindexed_target = WindowTarget::with_window(destination.clone(), 2);
+    assert_eq!(
+        handler
+            .silence_timer_snapshot_for_test(&reindexed_target)
+            .expect("shifted timer exists at the new target")
+            .1,
+        original_deadline,
+        "rekeying must not restart the elapsed silence interval"
+    );
+
+    let deadline = original_deadline + Duration::from_secs(2);
+    loop {
+        let fired_at_new_target = {
+            let state = handler.state.lock().await;
+            state
+                .sessions
+                .session(&destination)
+                .expect("destination session exists")
+                .winlink_alert_flags(reindexed_target.window_index())
+                .contains(WINLINK_SILENCE)
+        };
+        if fired_at_new_target {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "shifted silence timer did not fire at its preserved deadline"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let state = handler.state.lock().await;
+    assert!(
+        !state
+            .sessions
+            .session(&destination)
+            .expect("destination session exists")
+            .winlink_alert_flags(shifted_target.window_index())
+            .contains(WINLINK_SILENCE),
+        "the aborted old-target task must not raise a silence flag"
+    );
+}
+
+#[tokio::test]
+async fn prepared_alert_hook_follows_reindexed_window_identity() {
+    let handler = RequestHandler::new();
+    let destination = create_quiet_session(&handler, "alert-hook-reindex-destination").await;
+    let alerted = create_quiet_window(&handler, &destination).await;
+    let source = create_quiet_session(&handler, "alert-hook-reindex-source").await;
+    set_option(
+        &handler,
+        ScopeSelector::Window(alerted.clone()),
+        OptionName::MonitorActivity,
+        "on",
+    )
+    .await;
+    let alerted_window_id = {
+        let state = handler.state.lock().await;
+        state
+            .sessions
+            .session(&destination)
+            .and_then(|session| session.window_at(alerted.window_index()))
+            .expect("alerted window exists before reindex")
+            .id()
+    };
+    let response = handler
+        .handle(Request::SetHookMutation(SetHookMutationRequest {
+            scope: ScopeSelector::Window(alerted.clone()),
+            hook: HookName::AlertActivity,
+            command: Some(format!(
+                "if-shell -F '#{{==:#{{window_id}}:#{{window_index}}:#{{hook_window}},{alerted_window_id}:2:{alerted_window_id}}}' 'set-buffer -b stable-alert ok' 'set-buffer -b stable-alert bad'"
+            )),
+            lifecycle: HookLifecycle::Persistent,
+            append: false,
+            unset: false,
+            run_immediately: false,
+            index: None,
+        }))
+        .await;
+    assert!(matches!(response, Response::SetHook(_)), "{response:?}");
+    let plans = {
+        let mut state = handler.state.lock().await;
+        handler.alerts_queue_window_locked(&mut state, alerted.clone(), WINDOW_ACTIVITY, 0)
+    };
+    assert_eq!(plans.len(), 1, "activity materializes one alert plan");
+
+    let response = handler
+        .handle(Request::LinkWindow(LinkWindowRequest {
+            source: WindowTarget::with_window(source, 0),
+            target: WindowTarget::with_window(destination.clone(), 0),
+            after: true,
+            before: false,
+            kill_destination: false,
+            detached: true,
+        }))
+        .await;
+    assert!(matches!(response, Response::LinkWindow(_)), "{response:?}");
+    {
+        let state = handler.state.lock().await;
+        let session = state
+            .sessions
+            .session(&destination)
+            .expect("destination exists after reindex");
+        assert_eq!(
+            session.window_at(2).expect("alerted window moved").id(),
+            alerted_window_id
+        );
+        assert_ne!(
+            session.window_at(1).expect("inserted alias exists").id(),
+            alerted_window_id
+        );
+    }
+
+    let mut lifecycle = handler.subscribe_lifecycle_events();
+    handler.execute_alert_plans(plans).await;
+    let event = recv_lifecycle_hook(&mut lifecycle, HookName::AlertActivity).await;
+    let hook_window = event
+        .formats
+        .iter()
+        .find_map(|(name, value)| (name == "hook_window").then_some(value.as_str()));
+    let expected_hook_window = alerted_window_id.to_string();
+    assert_eq!(hook_window, Some(expected_hook_window.as_str()));
+    assert_eq!(event.hooks.len(), 1, "old window binding is frozen in plan");
+
+    handler.dispatch_lifecycle_hook(event).await;
+    wait_for_buffer(&handler, "stable-alert", "ok").await;
+}
+
+#[tokio::test]
+async fn prepared_alert_hooks_fail_closed_after_stable_window_is_replaced() {
+    let handler = RequestHandler::new();
+    let destination = create_quiet_session(&handler, "alert-hook-replace-destination").await;
+    let alerted = create_quiet_window(&handler, &destination).await;
+    let source = create_quiet_session(&handler, "alert-hook-replace-source").await;
+    set_option(
+        &handler,
+        ScopeSelector::Window(alerted.clone()),
+        OptionName::MonitorActivity,
+        "on",
+    )
+    .await;
+
+    let (alerted_window_id, replacement_window_id) = {
+        let state = handler.state.lock().await;
+        let alerted_window_id = state
+            .sessions
+            .session(&destination)
+            .and_then(|session| session.window_at(alerted.window_index()))
+            .expect("alerted window exists")
+            .id();
+        let replacement_window_id = state
+            .sessions
+            .session(&source)
+            .and_then(|session| session.window_at(0))
+            .expect("replacement window exists")
+            .id();
+        (alerted_window_id, replacement_window_id)
+    };
+
+    for (command, append) in [
+        (
+            format!(
+                "link-window -k -s {source}:0 -t {destination}:{}",
+                alerted.window_index()
+            ),
+            false,
+        ),
+        ("set-buffer -b stale-alert-dispatch ran".to_owned(), true),
+    ] {
+        let response = handler
+            .handle(Request::SetHookMutation(SetHookMutationRequest {
+                scope: ScopeSelector::Window(alerted.clone()),
+                hook: HookName::AlertActivity,
+                command: Some(command),
+                lifecycle: HookLifecycle::Persistent,
+                append,
+                unset: false,
+                run_immediately: false,
+                index: None,
+            }))
+            .await;
+        assert!(matches!(response, Response::SetHook(_)), "{response:?}");
+    }
+
+    let plans = {
+        let mut state = handler.state.lock().await;
+        handler.alerts_queue_window_locked(&mut state, alerted.clone(), WINDOW_ACTIVITY, 0)
+    };
+    assert_eq!(plans.len(), 1, "activity materializes one alert plan");
+
+    let mut lifecycle = handler.subscribe_lifecycle_events();
+    handler.execute_alert_plans(plans).await;
+    let event = recv_lifecycle_hook(&mut lifecycle, HookName::AlertActivity).await;
+    assert_eq!(event.hooks.len(), 2, "both alert hooks are frozen in plan");
+
+    handler.dispatch_lifecycle_hook(event).await;
+
+    let state = handler.state.lock().await;
+    let destination_session = state
+        .sessions
+        .session(&destination)
+        .expect("destination survives replacement");
+    let replacement = destination_session
+        .window_at(alerted.window_index())
+        .expect("replacement occupies the old numeric slot");
+    assert_eq!(replacement.id(), replacement_window_id);
+    assert_ne!(replacement.id(), alerted_window_id);
+    assert!(
+        state.buffers.show(Some("stale-alert-dispatch")).is_err(),
+        "later alert hooks must not run against a replacement numeric target"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_relative_links_serialize_model_and_timer_rekeys() {
+    let handler = RequestHandler::new();
+    let destination = create_quiet_session(&handler, "silence-concurrent-links-destination").await;
+    let first_shifted = create_quiet_window(&handler, &destination).await;
+    let second_shifted = create_quiet_window(&handler, &destination).await;
+    let source_one = create_quiet_session(&handler, "silence-concurrent-links-source-one").await;
+    let source_two = create_quiet_session(&handler, "silence-concurrent-links-source-two").await;
+
+    for target in [&first_shifted, &second_shifted] {
+        set_option(
+            &handler,
+            ScopeSelector::Window(target.clone()),
+            OptionName::MonitorSilence,
+            "60",
+        )
+        .await;
+    }
+    let first_deadline = handler
+        .silence_timer_snapshot_for_test(&first_shifted)
+        .expect("first shifted timer exists")
+        .1;
+    let second_deadline = handler
+        .silence_timer_snapshot_for_test(&second_shifted)
+        .expect("second shifted timer exists")
+        .1;
+
+    let pause = handler.install_silence_timer_apply_pause();
+    let first_handler = handler.clone();
+    let first_destination = destination.clone();
+    let first_link = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("first link test runtime")
+            .block_on(first_handler.handle(Request::LinkWindow(LinkWindowRequest {
+                source: WindowTarget::with_window(source_one, 0),
+                target: WindowTarget::with_window(first_destination, 0),
+                after: true,
+                before: false,
+                kill_destination: false,
+                detached: true,
+            })))
+    });
+    pause.reached.wait();
+
+    let second_handler = handler.clone();
+    let second_destination = destination.clone();
+    let (completed_tx, completed_rx) = std::sync::mpsc::channel();
+    let second_link = std::thread::spawn(move || {
+        let response = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("second link test runtime")
+            .block_on(
+                second_handler.handle(Request::LinkWindow(LinkWindowRequest {
+                    source: WindowTarget::with_window(source_two, 0),
+                    target: WindowTarget::with_window(second_destination, 0),
+                    after: true,
+                    before: false,
+                    kill_destination: false,
+                    detached: true,
+                })),
+            );
+        let _ = completed_tx.send(());
+        response
+    });
+    assert!(
+        completed_rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .is_err(),
+        "the second link must wait while the first owns state through timer apply"
+    );
+    pause.release.wait();
+
+    let first_response = first_link.join().expect("first link thread joins");
+    let second_response = second_link.join().expect("second link thread joins");
+    assert!(matches!(first_response, Response::LinkWindow(_)));
+    assert!(matches!(second_response, Response::LinkWindow(_)));
+
+    assert_eq!(
+        handler
+            .silence_timer_snapshot_for_test(&WindowTarget::with_window(destination.clone(), 3,))
+            .expect("first original timer reaches final index")
+            .1,
+        first_deadline
+    );
+    assert_eq!(
+        handler
+            .silence_timer_snapshot_for_test(&WindowTarget::with_window(destination, 4))
+            .expect("second original timer reaches final index")
+            .1,
+        second_deadline
+    );
+}
+
+#[tokio::test]
+async fn activity_waiting_on_relative_link_resets_the_rekeyed_timer() {
+    let handler = RequestHandler::new();
+    let destination = create_quiet_session(&handler, "silence-link-activity-destination").await;
+    let shifted = create_quiet_window(&handler, &destination).await;
+    let source = create_quiet_session(&handler, "silence-link-activity-source").await;
+    set_option(
+        &handler,
+        ScopeSelector::Window(shifted.clone()),
+        OptionName::MonitorSilence,
+        "60",
+    )
+    .await;
+    let original_deadline = handler
+        .silence_timer_snapshot_for_test(&shifted)
+        .expect("timer exists before link")
+        .1;
+
+    let pause = handler.install_silence_timer_apply_pause();
+    let link_handler = handler.clone();
+    let link_destination = destination.clone();
+    let link = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("link activity test runtime")
+            .block_on(link_handler.handle(Request::LinkWindow(LinkWindowRequest {
+                source: WindowTarget::with_window(source, 0),
+                target: WindowTarget::with_window(link_destination, 0),
+                after: true,
+                before: false,
+                kill_destination: false,
+                detached: true,
+            })))
+    });
+    pause.reached.wait();
+
+    let activity_target = WindowTarget::with_window(destination.clone(), 2);
+    let activity_handler = handler.clone();
+    let activity_target_task = activity_target.clone();
+    let (completed_tx, completed_rx) = std::sync::mpsc::channel();
+    let activity = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("activity test runtime")
+            .block_on(activity_handler.alerts_queue_window(activity_target_task, WINDOW_ACTIVITY));
+        let _ = completed_tx.send(());
+    });
+    assert!(
+        completed_rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .is_err(),
+        "activity must wait for the link's state+timer transaction"
+    );
+    pause.release.wait();
+    assert!(matches!(
+        link.join().expect("link thread joins"),
+        Response::LinkWindow(_)
+    ));
+    activity.join().expect("activity thread joins");
+
+    let reset_deadline = handler
+        .silence_timer_snapshot_for_test(&activity_target)
+        .expect("activity keeps rekeyed timer armed")
+        .1;
+    assert!(
+        reset_deadline > original_deadline,
+        "activity ordered after the link must win over the preserved link deadline"
+    );
+}
+
+#[tokio::test]
+async fn expired_silence_flag_follows_window_across_reindex() {
+    let handler = RequestHandler::new();
+    let destination = create_quiet_session(&handler, "silence-expiry-reindex-destination").await;
+    let shifted = create_quiet_window(&handler, &destination).await;
+    let source = create_quiet_session(&handler, "silence-expiry-reindex-source").await;
+
+    // Keep the timer on an independent current-thread runtime so its expiry
+    // can hold the model lock while this test coordinates a concurrent link.
+    let pause = handler.install_silence_timer_apply_pause();
+    let timer_handler = handler.clone();
+    let timer_target = shifted.clone();
+    let (timer_armed_tx, timer_armed_rx) = std::sync::mpsc::channel();
+    let (timer_runtime_release_tx, timer_runtime_release_rx) = tokio::sync::oneshot::channel();
+    let timer_runtime = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("silence expiry test runtime")
+            .block_on(async move {
+                set_option(
+                    &timer_handler,
+                    ScopeSelector::Window(timer_target),
+                    OptionName::MonitorSilence,
+                    "1",
+                )
+                .await;
+                timer_armed_tx
+                    .send(())
+                    .expect("timer armed receiver remains alive");
+                let _ = timer_runtime_release_rx.await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            });
+    });
+    timer_armed_rx
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("silence timer is armed on its runtime");
+    pause.reached.wait();
+
+    let link_handler = handler.clone();
+    let link_destination = destination.clone();
+    let (link_completed_tx, link_completed_rx) = std::sync::mpsc::channel();
+    let link = std::thread::spawn(move || {
+        let response = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("silence expiry link runtime")
+            .block_on(link_handler.handle(Request::LinkWindow(LinkWindowRequest {
+                source: WindowTarget::with_window(source, 0),
+                target: WindowTarget::with_window(link_destination, 0),
+                after: true,
+                before: false,
+                kill_destination: false,
+                detached: true,
+            })));
+        let _ = link_completed_tx.send(());
+        response
+    });
+    assert!(
+        link_completed_rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .is_err(),
+        "link must wait until expiry materializes its alert under the model lock"
+    );
+    pause.release.wait();
+    let response = link.join().expect("expiry link thread joins");
+    assert!(matches!(response, Response::LinkWindow(_)), "{response:?}");
+
+    let reindexed = WindowTarget::with_window(destination.clone(), 2);
+    let replacement = WindowTarget::with_window(destination, 1);
+    let (reindexed_has_silence, replacement_has_silence) = {
+        let state = handler.state.lock().await;
+        let session = state
+            .sessions
+            .session(reindexed.session_name())
+            .expect("destination session exists after link");
+        (
+            session
+                .winlink_alert_flags(reindexed.window_index())
+                .contains(WINLINK_SILENCE),
+            session
+                .winlink_alert_flags(replacement.window_index())
+                .contains(WINLINK_SILENCE),
+        )
+    };
+    let _ = timer_runtime_release_tx.send(());
+    timer_runtime.join().expect("silence timer thread joins");
+
+    assert!(
+        reindexed_has_silence,
+        "the expired flag must follow the pre-link window to its new index"
+    );
+    assert!(
+        !replacement_has_silence,
+        "the newly inserted alias must not inherit the pre-link expiry"
+    );
+}
+
+#[tokio::test]
+async fn activity_clears_persistent_silence_and_allows_second_expiry() {
+    let handler = RequestHandler::new();
+    let session = create_quiet_session(&handler, "silence-persistent-reset").await;
+    let target = create_quiet_window(&handler, &session).await;
+    set_option(
+        &handler,
+        ScopeSelector::Window(target.clone()),
+        OptionName::MonitorSilence,
+        "1",
+    )
+    .await;
+    wait_for_winlink_flag(
+        &handler,
+        &target,
+        WINLINK_SILENCE,
+        true,
+        Duration::from_secs(3),
+    )
+    .await;
+
+    handler
+        .alerts_queue_window(target.clone(), WINDOW_ACTIVITY)
+        .await;
+    wait_for_winlink_flag(
+        &handler,
+        &target,
+        WINLINK_SILENCE,
+        false,
+        Duration::from_millis(200),
+    )
+    .await;
+    wait_for_winlink_flag(
+        &handler,
+        &target,
+        WINLINK_SILENCE,
+        true,
+        Duration::from_secs(3),
+    )
+    .await;
 }
 
 #[tokio::test]

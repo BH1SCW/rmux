@@ -156,6 +156,16 @@ impl RequestHandler {
             match state.kill_window(request.target, request.kill_all_others) {
                 Ok(result) => {
                     self.record_panes_closed_as_killed(&result.removed_pane_ids);
+                    let removed_timer_targets = result
+                        .removed_windows
+                        .iter()
+                        .map(|removed| removed.target.clone())
+                        .collect();
+                    self.sync_removed_and_reindexed_silence_timers_locked(
+                        &state,
+                        removed_timer_targets,
+                        &result.reindexed_windows,
+                    );
                     (
                         Response::KillWindow(result.response),
                         result.removed_windows,
@@ -177,9 +187,6 @@ impl RequestHandler {
                 .map(|removed_window| removed_window.target.session_name().clone())
                 .collect::<HashSet<_>>();
             let _ = affected_sessions.insert(session_name.clone());
-            for affected_session in &affected_sessions {
-                self.sync_session_silence_timers(affected_session).await;
-            }
             {
                 let mut active_attach = self.active_attach.lock().await;
                 for removed_window in &removed_windows {
@@ -481,22 +488,45 @@ impl RequestHandler {
         &self,
         request: rmux_proto::LinkWindowRequest,
     ) -> Response {
-        let refresh_sessions =
-            unique_sessions(request.source.session_name(), request.target.session_name());
         self.pause_before_window_lifecycle_mutation().await;
-        let (response, removed_destination_pane_ids, silence_timer_sessions) = {
+        let (response, removed_destination_pane_ids, refresh_sessions) = {
             let mut state = self.state.lock().await;
             match state.link_window(request.clone()) {
                 Ok(result) => {
-                    let silence_timer_sessions = state.window_linked_session_family_list(
+                    let destination_timer_sessions = state
+                        .sessions
+                        .session_group_members(result.response.target.session_name());
+                    let destination_timer_targets = destination_timer_sessions
+                        .iter()
+                        .cloned()
+                        .map(|session_name| {
+                            rmux_proto::WindowTarget::with_window(
+                                session_name,
+                                result.response.target.window_index(),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    let reindexed_timer_sessions = if result.reindexed_windows.is_empty() {
+                        Vec::new()
+                    } else {
+                        destination_timer_sessions
+                    };
+                    let reindexed_windows = result.reindexed_windows.clone();
+                    let refresh_sessions = state.window_linked_session_family_list(
                         result.response.target.session_name(),
                         result.response.target.window_index(),
                     );
                     self.record_panes_closed_as_killed(&result.removed_pane_ids);
+                    self.sync_inserted_window_silence_timers_locked(
+                        &state,
+                        destination_timer_targets,
+                        reindexed_timer_sessions,
+                        reindexed_windows,
+                    );
                     (
                         Response::LinkWindow(result.response),
                         result.removed_pane_ids,
-                        silence_timer_sessions,
+                        refresh_sessions,
                     )
                 }
                 Err(error) => (
@@ -514,9 +544,6 @@ impl RequestHandler {
                 target: Some(success.target.clone()),
             })
             .await;
-            for session_name in silence_timer_sessions {
-                self.sync_session_silence_timers(&session_name).await;
-            }
             for session_name in refresh_sessions {
                 self.refresh_attached_session(&session_name).await;
             }
@@ -568,18 +595,30 @@ impl RequestHandler {
     ) -> Response {
         let session_name = request.target.session_name().clone();
         self.pause_before_window_lifecycle_mutation().await;
-        let (response, removed_window, removed_pane_ids) = {
+        let (response, removed_window, removed_pane_ids, refresh_sessions) = {
             let mut state = self.state.lock().await;
+            let refresh_sessions = state.sessions.session_group_members(&session_name);
             match state.unlink_window(request.target, request.kill_if_last) {
                 Ok(result) => {
                     self.record_panes_closed_as_killed(&result.removed_pane_ids);
+                    self.sync_removed_and_reindexed_silence_timers_locked(
+                        &state,
+                        result.removed_timer_targets,
+                        &result.reindexed_windows,
+                    );
                     (
                         Response::UnlinkWindow(result.response),
                         Some(result.removed_window),
                         result.removed_pane_ids,
+                        refresh_sessions,
                     )
                 }
-                Err(error) => (Response::Error(ErrorResponse { error }), None, Vec::new()),
+                Err(error) => (
+                    Response::Error(ErrorResponse { error }),
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                ),
             }
         };
 
@@ -594,8 +633,9 @@ impl RequestHandler {
                 })
                 .await;
             }
-            self.sync_session_silence_timers(&session_name).await;
-            self.refresh_attached_session(&session_name).await;
+            for refresh_session in refresh_sessions {
+                self.refresh_attached_session(&refresh_session).await;
+            }
         }
 
         response

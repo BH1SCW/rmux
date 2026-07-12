@@ -231,11 +231,17 @@ pub(crate) struct RequestHandler {
     #[cfg(test)]
     window_lifecycle_mutation_pause: Arc<StdMutex<Option<Arc<WindowLifecycleMutationPause>>>>,
     #[cfg(test)]
+    silence_timer_apply_pause: Arc<StdMutex<Option<Arc<SilenceTimerApplyPause>>>>,
+    #[cfg(test)]
     pane_state_lag_rebase_pause: Arc<StdMutex<Option<Arc<PaneStateLagRebasePause>>>>,
     #[cfg(test)]
     pane_option_journal_pause: Arc<StdMutex<Option<Arc<PaneOptionJournalPause>>>>,
     #[cfg(test)]
     pane_exit_commit_pause: Arc<StdMutex<Option<Arc<PaneExitCommitPause>>>>,
+    #[cfg(test)]
+    alert_plan_effect_pause: Arc<StdMutex<Option<Arc<AlertPlanEffectPause>>>>,
+    #[cfg(test)]
+    pane_alert_apply_pause: Arc<StdMutex<Option<Arc<PaneAlertApplyPause>>>>,
 }
 
 pub(crate) struct ConfigLoadingGuard {
@@ -296,11 +302,17 @@ impl Clone for RequestHandler {
             #[cfg(test)]
             window_lifecycle_mutation_pause: self.window_lifecycle_mutation_pause.clone(),
             #[cfg(test)]
+            silence_timer_apply_pause: self.silence_timer_apply_pause.clone(),
+            #[cfg(test)]
             pane_state_lag_rebase_pause: self.pane_state_lag_rebase_pause.clone(),
             #[cfg(test)]
             pane_option_journal_pause: self.pane_option_journal_pause.clone(),
             #[cfg(test)]
             pane_exit_commit_pause: self.pane_exit_commit_pause.clone(),
+            #[cfg(test)]
+            alert_plan_effect_pause: self.alert_plan_effect_pause.clone(),
+            #[cfg(test)]
+            pane_alert_apply_pause: self.pane_alert_apply_pause.clone(),
         }
     }
 }
@@ -398,11 +410,17 @@ impl WeakRequestHandler {
             #[cfg(test)]
             window_lifecycle_mutation_pause: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
+            silence_timer_apply_pause: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
             pane_state_lag_rebase_pause: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             pane_option_journal_pause: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             pane_exit_commit_pause: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            alert_plan_effect_pause: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            pane_alert_apply_pause: Arc::new(StdMutex::new(None)),
         })
     }
 }
@@ -422,6 +440,23 @@ struct WindowLifecycleMutationPause {
 }
 
 #[cfg(test)]
+#[derive(Debug)]
+struct SilenceTimerApplyPause {
+    reached: std::sync::Barrier,
+    release: std::sync::Barrier,
+}
+
+#[cfg(test)]
+impl Default for SilenceTimerApplyPause {
+    fn default() -> Self {
+        Self {
+            reached: std::sync::Barrier::new(2),
+            release: std::sync::Barrier::new(2),
+        }
+    }
+}
+
+#[cfg(test)]
 #[derive(Debug, Default)]
 struct PaneStateLagRebasePause {
     reached: tokio::sync::Notify,
@@ -438,6 +473,20 @@ struct PaneOptionJournalPause {
 #[cfg(test)]
 #[derive(Debug, Default)]
 struct PaneExitCommitPause {
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct AlertPlanEffectPause {
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct PaneAlertApplyPause {
     reached: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
@@ -599,11 +648,17 @@ impl RequestHandler {
             #[cfg(test)]
             window_lifecycle_mutation_pause: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
+            silence_timer_apply_pause: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
             pane_state_lag_rebase_pause: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             pane_option_journal_pause: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             pane_exit_commit_pause: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            alert_plan_effect_pause: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            pane_alert_apply_pause: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -786,6 +841,81 @@ impl RequestHandler {
     async fn pause_before_window_lifecycle_mutation(&self) {}
 
     #[cfg(test)]
+    fn install_alert_plan_effect_pause(&self) -> Arc<AlertPlanEffectPause> {
+        let pause = Arc::new(AlertPlanEffectPause::default());
+        *self
+            .alert_plan_effect_pause
+            .lock()
+            .expect("alert plan effect pause") = Some(pause.clone());
+        pause
+    }
+
+    #[cfg(test)]
+    async fn pause_after_alert_plan_hook_enqueue(&self) {
+        let pause = self
+            .alert_plan_effect_pause
+            .lock()
+            .expect("alert plan effect pause")
+            .take();
+        if let Some(pause) = pause {
+            pause.reached.notify_one();
+            pause.release.notified().await;
+        }
+    }
+
+    #[cfg(not(test))]
+    async fn pause_after_alert_plan_hook_enqueue(&self) {}
+
+    #[cfg(test)]
+    fn install_pane_alert_apply_pause(&self) -> Arc<PaneAlertApplyPause> {
+        let pause = Arc::new(PaneAlertApplyPause::default());
+        *self
+            .pane_alert_apply_pause
+            .lock()
+            .expect("pane alert apply pause") = Some(pause.clone());
+        pause
+    }
+
+    #[cfg(test)]
+    async fn pause_before_pane_alert_final_apply(&self) {
+        let pause = self
+            .pane_alert_apply_pause
+            .lock()
+            .expect("pane alert apply pause")
+            .take();
+        if let Some(pause) = pause {
+            pause.reached.notify_one();
+            pause.release.notified().await;
+        }
+    }
+
+    #[cfg(not(test))]
+    async fn pause_before_pane_alert_final_apply(&self) {}
+
+    #[cfg(test)]
+    fn install_silence_timer_apply_pause(&self) -> Arc<SilenceTimerApplyPause> {
+        let pause = Arc::new(SilenceTimerApplyPause::default());
+        *self
+            .silence_timer_apply_pause
+            .lock()
+            .expect("silence timer apply pause") = Some(pause.clone());
+        pause
+    }
+
+    #[cfg(test)]
+    fn pause_before_silence_timer_apply(&self) {
+        let pause = self
+            .silence_timer_apply_pause
+            .lock()
+            .expect("silence timer apply pause")
+            .take();
+        if let Some(pause) = pause {
+            pause.reached.wait();
+            pause.release.wait();
+        }
+    }
+
+    #[cfg(test)]
     fn install_pane_state_lag_rebase_pause(&self) -> Arc<PaneStateLagRebasePause> {
         let pause = Arc::new(PaneStateLagRebasePause::default());
         *self
@@ -929,6 +1059,10 @@ mod display_message_tests;
 #[cfg(test)]
 #[path = "handler_alert_tests.rs"]
 mod alert_tests;
+
+#[cfg(test)]
+#[path = "handler_pane_alert_race_tests.rs"]
+mod pane_alert_race_tests;
 
 #[cfg(test)]
 #[path = "handler_clock_mode_tests.rs"]
