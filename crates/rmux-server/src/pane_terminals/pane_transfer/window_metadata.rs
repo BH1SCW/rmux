@@ -85,13 +85,22 @@ impl PaneTransferWindowMetadata {
     /// Removes slot-keyed metadata from aliases which no longer name the captured window.
     pub(super) fn prune_removed_aliases(&self, state: &mut HandlerState) {
         for target in &self.source_aliases {
-            let still_names_window = state
+            let occupant = state
                 .sessions
                 .session(target.session_name())
                 .and_then(|session| session.window_at(target.window_index()))
-                .is_some_and(|window| window.id() == self.window_id);
-            if still_names_window {
-                continue;
+                .map(rmux_core::Window::id);
+            match occupant {
+                Some(id) if id == self.window_id => continue,
+                // A different window occupies the pre-mutation index: an
+                // insertion or renumber shifted it here and the index remap
+                // already rewrote the slot's options and auto-name tracking
+                // for the new occupant. Deleting by the stale index would
+                // destroy that unrelated window's metadata.
+                Some(_) => continue,
+                // Vacated slot: the captured window is gone and nothing took
+                // its index, so the slot-keyed metadata is stale.
+                None => {}
             }
             let _ = state.options.remove_window(target);
             state.clear_auto_named_window(target.session_name(), target.window_index());

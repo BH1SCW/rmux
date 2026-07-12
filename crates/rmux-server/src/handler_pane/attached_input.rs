@@ -638,6 +638,18 @@ impl RequestHandler {
             };
         }
 
+        if pending_input.starts_with(b"\x1b]") {
+            // Ambiguous between a fragmented consumed terminal response and
+            // the M-] keystroke; the expired deadline resolves it as keyboard
+            // input. Dispatch through the live key path (key tables, copy
+            // mode, per-pane encoding) instead of the raw ESC handling below,
+            // which would treat the retained bytes as a bare Escape plus
+            // literal text.
+            return self
+                .flush_attached_consumed_osc_prefix(attach_pid, pending_input)
+                .await;
+        }
+
         let bytes = std::mem::take(pending_input);
         if bytes.first() == Some(&b'\x1b') {
             let target = self

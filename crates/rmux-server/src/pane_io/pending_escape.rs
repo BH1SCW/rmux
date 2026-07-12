@@ -2,18 +2,38 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
+const CONSUMED_OSC_PREFIXES: &[&[u8]] = &[
+    b"\x1b]4;",
+    b"\x1b]10;",
+    b"\x1b]11;",
+    b"\x1b]12;",
+    b"\x1b]52;",
+];
+
 pub(super) fn is_pending_escape(input: &[u8]) -> bool {
-    const CONSUMED_OSC_PREFIXES: &[&[u8]] = &[
-        b"\x1b]4;",
-        b"\x1b]10;",
-        b"\x1b]11;",
-        b"\x1b]12;",
-        b"\x1b]52;",
-    ];
+    is_ambiguous_escape_prefix(input) || is_unterminated_consumed_osc(input)
+}
+
+/// Retained input that is still ambiguous between a keystroke and the start
+/// of a control sequence: a lone ESC, a CSI/SS3 opener, or a proper prefix of
+/// one of the consumed OSC responses (`\x1b]5` could become `\x1b]52;` or be
+/// M-] followed by a typed `5`).
+fn is_ambiguous_escape_prefix(input: &[u8]) -> bool {
     matches!(input, b"\x1b" | b"\x1b[" | b"\x1bO")
         || CONSUMED_OSC_PREFIXES.iter().any(|prefix| {
             !input.is_empty() && input.len() < prefix.len() && prefix.starts_with(input)
         })
+}
+
+/// Retained input that reached a full consumed-OSC prefix whose body has no
+/// terminator yet. The body scan only ends on BEL or ST, which ordinary
+/// typing never produces, so this state must keep a flush deadline armed or
+/// a typed `M-] 5 2 ;` would swallow every subsequent keystroke until the
+/// user happens to send `C-g`.
+fn is_unterminated_consumed_osc(input: &[u8]) -> bool {
+    CONSUMED_OSC_PREFIXES
+        .iter()
+        .any(|prefix| input.starts_with(prefix))
 }
 
 #[derive(Debug, Default)]
@@ -31,7 +51,16 @@ impl PendingEscapeFlush {
     }
 
     pub(super) fn sync(&mut self, pending_input: &[u8], escape_time: Duration) {
-        if !is_pending_escape(pending_input) {
+        if is_unterminated_consumed_osc(pending_input) {
+            // Most likely a streaming terminal response: re-arm on every new
+            // fragment so a live response is never flushed mid-body, while an
+            // abandoned prefix (Alt+] followed by typed body bytes) still
+            // flushes once input has stopped for escape_time.
+            self.deadline = Some(Instant::now() + escape_time);
+            return;
+        }
+
+        if !is_ambiguous_escape_prefix(pending_input) {
             self.clear();
             return;
         }
@@ -63,9 +92,34 @@ mod tests {
         assert!(flush.deadline().is_some());
         flush.sync(b"\x1b]52", Duration::from_millis(500));
         assert!(flush.deadline().is_some());
-        flush.sync(b"\x1b]52;", Duration::from_millis(500));
-        assert!(flush.deadline().is_none());
         flush.sync(b"\x1b[12", Duration::from_millis(500));
+        assert!(flush.deadline().is_none());
+    }
+
+    #[test]
+    fn unterminated_consumed_osc_keeps_the_deadline_armed_and_rearms_per_fragment() {
+        // A full consumed-OSC prefix without a terminator previously cleared
+        // the deadline while the decoder kept retaining the buffer, so a typed
+        // `M-] 5 2 ;` left the attach input swallowed forever. The deadline
+        // must stay armed and push forward as body fragments stream in, so a
+        // live terminal response is never flushed mid-body.
+        let mut flush = PendingEscapeFlush::default();
+
+        flush.sync(b"\x1b]52;", Duration::from_millis(500));
+        let armed = flush
+            .deadline()
+            .expect("unterminated consumed OSC must keep a flush deadline");
+
+        flush.sync(b"\x1b]52;c;AAAA", Duration::from_millis(500));
+        let rearmed = flush
+            .deadline()
+            .expect("body fragments must keep the deadline armed");
+        assert!(
+            rearmed >= armed,
+            "new body fragments must push the deadline forward"
+        );
+
+        flush.sync(b"", Duration::from_millis(500));
         assert!(flush.deadline().is_none());
     }
 }

@@ -243,3 +243,67 @@ async fn ambiguous_alt_right_bracket_is_forwarded_after_escape_timeout() {
     capture.finish(&handler, &alpha).await;
     capture.assert_contents(&handler, b"\x1b]").await;
 }
+
+#[tokio::test]
+async fn alt_right_bracket_binding_fires_after_escape_timeout_and_unblocks_input() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("live-alt-right-bracket-binding");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    let bound = handler
+        .handle(Request::BindKey(Box::new(BindKeyRequest {
+            table_name: "root".to_owned(),
+            key: "M-]".to_owned(),
+            note: None,
+            repeat: false,
+            command: Some(vec![
+                "set-buffer".to_owned(),
+                "-b".to_owned(),
+                "flushed".to_owned(),
+                "ok".to_owned(),
+            ]),
+        })))
+        .await;
+    assert!(matches!(bound, Response::BindKey(_)), "{bound:?}");
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+    let capture =
+        RawPaneInputProbe::start(&handler, &alpha, "live-alt-right-bracket-binding", 0).await;
+
+    // Alt+] followed by typed body bytes accumulates a full consumed-OSC
+    // prefix with no terminator; the escape-time flush must resolve it as
+    // keyboard input: dispatch M-] through the key tables and reroute the
+    // body bytes, instead of opening an unterminated OSC in the pane and
+    // swallowing every subsequent keystroke.
+    let mut pending_input = Vec::new();
+    handler
+        .handle_attached_live_input(requester_pid, &mut pending_input, b"\x1b]")
+        .await
+        .expect("ambiguous OSC prefix waits for escape timeout");
+    handler
+        .handle_attached_live_input(requester_pid, &mut pending_input, b"52;")
+        .await
+        .expect("typed body bytes stay retained");
+    assert_eq!(pending_input, b"\x1b]52;");
+    handler
+        .flush_attached_pending_escape_input(requester_pid, &mut pending_input)
+        .await
+        .expect("timed-out M-] input dispatches the binding");
+    assert!(pending_input.is_empty());
+    handler
+        .handle_attached_live_input(requester_pid, &mut pending_input, b"x")
+        .await
+        .expect("input after the flush is not swallowed");
+
+    capture.finish(&handler, &alpha).await;
+    capture.assert_contents(&handler, b"52;x").await;
+    let state = handler.state.lock().await;
+    let (_, contents) = state
+        .buffers
+        .show(Some("flushed"))
+        .expect("M-] binding fired from the escape-time flush");
+    assert_eq!(contents, b"ok");
+}
