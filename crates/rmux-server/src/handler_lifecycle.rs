@@ -48,12 +48,21 @@ enum StableLifecycleTargetIdentity {
         window: StableWindowIdentity,
         pane_id: PaneId,
     },
+    GlobalWindow {
+        window_id: WindowId,
+    },
+    GlobalPane {
+        pane_id: PaneId,
+        window_id: Option<WindowId>,
+    },
+    Removed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HookDispatchCurrentTarget {
     Dynamic(Option<Target>),
     Stable(StableLifecycleTargetIdentity),
+    MissingStable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,41 +94,221 @@ impl StableLifecycleTargetIdentity {
     }
 
     fn resolve(&self, state: &crate::pane_terminals::HandlerState) -> Option<Target> {
-        let session_id = match self {
-            Self::Session { session_id }
-            | Self::Window { session_id, .. }
-            | Self::Pane { session_id, .. } => *session_id,
-        };
-        let (session_name, session) = state
-            .sessions
-            .iter()
-            .find(|(_, session)| session.id() == session_id)?;
         match self {
-            Self::Session { .. } => Some(Target::Session(session_name.clone())),
-            Self::Window { window, .. } => {
-                let (window_index, _) = resolve_stable_window_identity(session, *window)?;
-                Some(Target::Window(WindowTarget::with_window(
-                    session_name.clone(),
-                    window_index,
-                )))
+            Self::Session { session_id } => resolve_stable_session_target(state, *session_id),
+            Self::Window { session_id, window } => {
+                resolve_stable_window_target(state, *session_id, *window)
+                    .map(Target::Window)
+                    .or_else(|| resolve_stable_session_parent_target(state, *session_id, *window))
             }
             Self::Pane {
-                window, pane_id, ..
-            } => {
-                let (window_index, window) = resolve_stable_window_identity(session, *window)?;
-                let pane_index = window
-                    .panes()
-                    .iter()
-                    .find(|pane| pane.id() == *pane_id)?
-                    .index();
-                Some(Target::Pane(PaneTarget::with_window(
-                    session_name.clone(),
-                    window_index,
-                    pane_index,
-                )))
+                session_id,
+                window,
+                pane_id,
+            } => resolve_stable_pane_target(state, *session_id, *window, *pane_id)
+                .map(Target::Pane)
+                .or_else(|| {
+                    resolve_stable_window_target(state, *session_id, *window).map(Target::Window)
+                })
+                .or_else(|| resolve_stable_session_parent_target(state, *session_id, *window)),
+            Self::GlobalWindow { window_id } => {
+                resolve_global_window_target(state, *window_id).map(Target::Window)
             }
+            Self::GlobalPane { pane_id, window_id } => resolve_global_pane_target(state, *pane_id)
+                .map(Target::Pane)
+                .or_else(|| {
+                    window_id.and_then(|window_id| {
+                        resolve_global_window_target(state, window_id).map(Target::Window)
+                    })
+                }),
+            Self::Removed => None,
         }
     }
+
+    fn capture_removed_event(event: &LifecycleEvent) -> Option<Self> {
+        match event {
+            LifecycleEvent::SessionClosed { session_id, .. } => Some(match session_id {
+                Some(session_id) => Self::Session {
+                    session_id: SessionId::new(*session_id),
+                },
+                None => Self::Removed,
+            }),
+            LifecycleEvent::WindowUnlinked { window_id, .. } => Some(match window_id {
+                Some(window_id) => Self::GlobalWindow {
+                    window_id: WindowId::new(*window_id),
+                },
+                None => Self::Removed,
+            }),
+            LifecycleEvent::PaneExited {
+                pane_id, window_id, ..
+            }
+            | LifecycleEvent::PaneDied {
+                pane_id, window_id, ..
+            } => Some(match (pane_id, window_id) {
+                (Some(pane_id), window_id) => Self::GlobalPane {
+                    pane_id: PaneId::new(*pane_id),
+                    window_id: window_id.map(WindowId::new),
+                },
+                (None, Some(window_id)) => Self::GlobalWindow {
+                    window_id: WindowId::new(*window_id),
+                },
+                (None, None) => Self::Removed,
+            }),
+            _ => None,
+        }
+    }
+}
+
+fn resolve_stable_session_parent_target(
+    state: &crate::pane_terminals::HandlerState,
+    session_id: SessionId,
+    child_window: StableWindowIdentity,
+) -> Option<Target> {
+    if stable_window_slot_was_replaced(state, session_id, child_window) {
+        return None;
+    }
+    resolve_stable_session_target(state, session_id)
+}
+
+fn stable_window_slot_was_replaced(
+    state: &crate::pane_terminals::HandlerState,
+    session_id: SessionId,
+    identity: StableWindowIdentity,
+) -> bool {
+    state
+        .sessions
+        .iter()
+        .find(|(_, session)| session.id() == session_id)
+        .and_then(|(_, session)| session.window_at(identity.preferred_index))
+        .is_some_and(|window| window.id() != identity.window_id)
+}
+
+fn resolve_stable_session_target(
+    state: &crate::pane_terminals::HandlerState,
+    session_id: SessionId,
+) -> Option<Target> {
+    state
+        .sessions
+        .iter()
+        .find(|(_, session)| session.id() == session_id)
+        .map(|(session_name, _)| Target::Session(session_name.clone()))
+}
+
+fn resolve_global_window_target(
+    state: &crate::pane_terminals::HandlerState,
+    window_id: WindowId,
+) -> Option<WindowTarget> {
+    state
+        .sessions
+        .iter()
+        .filter_map(|(session_name, session)| {
+            first_window_target_with_id(session_name, session, window_id)
+                .map(|target| (session.id(), target))
+        })
+        .max_by_key(|(session_id, _)| *session_id)
+        .map(|(_, target)| target)
+}
+
+fn resolve_global_pane_target(
+    state: &crate::pane_terminals::HandlerState,
+    pane_id: PaneId,
+) -> Option<PaneTarget> {
+    state
+        .sessions
+        .iter()
+        .filter_map(|(session_name, session)| {
+            first_pane_target_with_id(session_name, session, pane_id)
+                .map(|target| (session.id(), target))
+        })
+        .max_by_key(|(session_id, _)| *session_id)
+        .map(|(_, target)| target)
+}
+
+fn first_window_target_with_id(
+    session_name: &rmux_proto::SessionName,
+    session: &rmux_core::Session,
+    window_id: WindowId,
+) -> Option<WindowTarget> {
+    session
+        .windows()
+        .iter()
+        .find(|(_, window)| window.id() == window_id)
+        .map(|(&window_index, _)| WindowTarget::with_window(session_name.clone(), window_index))
+}
+
+fn first_pane_target_with_id(
+    session_name: &rmux_proto::SessionName,
+    session: &rmux_core::Session,
+    pane_id: PaneId,
+) -> Option<PaneTarget> {
+    session
+        .windows()
+        .iter()
+        .find_map(|(&window_index, window)| {
+            window
+                .panes()
+                .iter()
+                .filter(|pane| pane.id() == pane_id)
+                .min_by_key(|pane| pane.index())
+                .map(|pane| {
+                    PaneTarget::with_window(session_name.clone(), window_index, pane.index())
+                })
+        })
+}
+
+fn resolve_stable_window_target(
+    state: &crate::pane_terminals::HandlerState,
+    session_id: SessionId,
+    identity: StableWindowIdentity,
+) -> Option<WindowTarget> {
+    let original_session = state
+        .sessions
+        .iter()
+        .find(|(_, session)| session.id() == session_id);
+    if let Some((session_name, session)) = original_session {
+        if let Some((window_index, _)) = resolve_stable_window_identity(session, identity) {
+            return Some(WindowTarget::with_window(
+                session_name.clone(),
+                window_index,
+            ));
+        }
+    }
+
+    resolve_global_window_target(state, identity.window_id)
+}
+
+fn resolve_stable_pane_target(
+    state: &crate::pane_terminals::HandlerState,
+    session_id: SessionId,
+    window_identity: StableWindowIdentity,
+    pane_id: PaneId,
+) -> Option<PaneTarget> {
+    let pane_in_session = |session_name: &rmux_proto::SessionName,
+                           session: &rmux_core::Session|
+     -> Option<PaneTarget> {
+        let (window_index, window) = resolve_stable_window_identity(session, window_identity)?;
+        let pane_index = window
+            .panes()
+            .iter()
+            .find(|pane| pane.id() == pane_id)?
+            .index();
+        Some(PaneTarget::with_window(
+            session_name.clone(),
+            window_index,
+            pane_index,
+        ))
+    };
+
+    if let Some(target) = state
+        .sessions
+        .iter()
+        .find(|(_, session)| session.id() == session_id)
+        .and_then(|(session_name, session)| pane_in_session(session_name, session))
+    {
+        return Some(target);
+    }
+
+    resolve_global_pane_target(state, pane_id)
 }
 
 fn stable_window_identity(
@@ -301,7 +490,17 @@ impl RequestHandler {
             return;
         }
         let current_target = if let Some(identity) = event.stable_current_target_identity.clone() {
-            HookDispatchCurrentTarget::Stable(identity)
+            if self.stable_hook_command_target(&identity).await.is_some() {
+                HookDispatchCurrentTarget::Stable(identity)
+            } else if lifecycle_event_allows_missing_stable_target(&event.event) {
+                HookDispatchCurrentTarget::MissingStable
+            } else {
+                warn!(
+                    hook = ?event.hook_name,
+                    "skipping lifecycle hook dispatch because its stable target was replaced or removed"
+                );
+                return;
+            }
         } else {
             HookDispatchCurrentTarget::Dynamic(self.lifecycle_dispatch_current_target(&event).await)
         };
@@ -505,6 +704,7 @@ impl RequestHandler {
                         HookDispatchCurrentTarget::Dynamic(target) => {
                             self.valid_hook_command_target(target.clone()).await
                         }
+                        HookDispatchCurrentTarget::MissingStable => None,
                     };
                     if let Err(error) = self
                         .execute_hook_command_with_context(
@@ -606,6 +806,16 @@ impl RequestHandler {
     }
 }
 
+fn lifecycle_event_allows_missing_stable_target(event: &LifecycleEvent) -> bool {
+    matches!(
+        event,
+        LifecycleEvent::SessionClosed { .. }
+            | LifecycleEvent::WindowUnlinked { .. }
+            | LifecycleEvent::PaneExited { .. }
+            | LifecycleEvent::PaneDied { .. }
+    )
+}
+
 pub(in crate::handler) fn prepare_lifecycle_event(
     state: &mut crate::pane_terminals::HandlerState,
     event: &LifecycleEvent,
@@ -630,13 +840,10 @@ pub(in crate::handler) fn defer_lifecycle_event(
 ) -> DeferredLifecycleEvent {
     let hook_name = event.hook_name();
     let current_target = lifecycle_hook_current_target(state, event);
-    let stable_current_target_identity = if requires_stable_current_target(event) {
-        current_target
-            .as_ref()
-            .and_then(|target| StableLifecycleTargetIdentity::capture(state, target))
-    } else {
-        None
-    };
+    let stable_current_target_identity = current_target
+        .as_ref()
+        .and_then(|target| StableLifecycleTargetIdentity::capture(state, target))
+        .or_else(|| StableLifecycleTargetIdentity::capture_removed_event(event));
     let dispatch_scope = lifecycle_hook_dispatch_scope(event, current_target.as_ref());
     let dispatch_identity = super::lifecycle_hook_scope_identity(state, &dispatch_scope, event);
     DeferredLifecycleEvent {
@@ -682,17 +889,6 @@ impl DeferredLifecycleEvent {
         self.queued.hooks = hooks;
         self.queued
     }
-}
-
-const fn requires_stable_current_target(event: &LifecycleEvent) -> bool {
-    matches!(
-        event,
-        LifecycleEvent::AlertBell { .. }
-            | LifecycleEvent::AlertActivity { .. }
-            | LifecycleEvent::AlertSilence { .. }
-            | LifecycleEvent::PaneSetClipboard { .. }
-            | LifecycleEvent::PaneTitleChanged { .. }
-    )
 }
 
 fn lifecycle_hook_dispatch_scope(

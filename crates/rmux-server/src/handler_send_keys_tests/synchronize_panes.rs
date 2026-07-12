@@ -68,6 +68,98 @@ async fn live_attach_synchronize_panes_writes_to_each_live_pane() {
 }
 
 #[tokio::test]
+async fn live_attach_synchronize_panes_wraps_paste_per_pane_when_active_is_plain() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("sync-paste-active-plain");
+    let (requester_pid, pane_zero, pane_one) = setup_synchronized_attached_mode_captures(
+        &handler,
+        &alpha,
+        0,
+        b"\x1b[?2004l",
+        b"\x1b[?2004h",
+    )
+    .await;
+
+    let body = b"A\nB";
+    handler
+        .handle_attached_live_input_for_test(requester_pid, b"\x1b[200~A\nB\x1b[201~")
+        .await
+        .expect("synchronized bracketed paste succeeds");
+
+    let state = handler.state.lock().await;
+    assert_eq!(
+        state.pane_input_capture_for_test(&pane_zero),
+        Some(body.to_vec())
+    );
+    assert_eq!(
+        state.pane_input_capture_for_test(&pane_one),
+        Some(b"\x1b[200~A\nB\x1b[201~".to_vec())
+    );
+}
+
+#[tokio::test]
+async fn live_attach_synchronize_panes_strips_paste_per_pane_when_active_is_bracketed() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("sync-paste-active-bracketed");
+    let (requester_pid, pane_zero, pane_one) = setup_synchronized_attached_mode_captures(
+        &handler,
+        &alpha,
+        1,
+        b"\x1b[?2004l",
+        b"\x1b[?2004h",
+    )
+    .await;
+
+    let wrapped = b"\x1b[200~A\nB\x1b[201~";
+    handler
+        .handle_attached_live_input_for_test(requester_pid, wrapped)
+        .await
+        .expect("synchronized bracketed paste succeeds");
+
+    let state = handler.state.lock().await;
+    assert_eq!(
+        state.pane_input_capture_for_test(&pane_zero),
+        Some(b"A\nB".to_vec())
+    );
+    assert_eq!(
+        state.pane_input_capture_for_test(&pane_one),
+        Some(wrapped.to_vec())
+    );
+}
+
+#[tokio::test]
+async fn live_attach_synchronize_panes_encodes_decckm_per_pane_when_active_is_normal() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("sync-cursor-active-normal");
+    let (requester_pid, pane_zero, pane_one) =
+        setup_synchronized_attached_mode_captures(&handler, &alpha, 0, b"\x1b[?1l", b"\x1b[?1h")
+            .await;
+
+    handler
+        .handle_attached_live_input_for_test(requester_pid, b"\x1b[A")
+        .await
+        .expect("synchronized cursor key succeeds");
+
+    assert_per_pane_up_encoding(&handler, &pane_zero, &pane_one).await;
+}
+
+#[tokio::test]
+async fn live_attach_synchronize_panes_encodes_decckm_per_pane_when_active_is_application() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("sync-cursor-active-application");
+    let (requester_pid, pane_zero, pane_one) =
+        setup_synchronized_attached_mode_captures(&handler, &alpha, 1, b"\x1b[?1l", b"\x1b[?1h")
+            .await;
+
+    handler
+        .handle_attached_live_input_for_test(requester_pid, b"\x1b[A")
+        .await
+        .expect("synchronized cursor key succeeds");
+
+    assert_per_pane_up_encoding(&handler, &pane_zero, &pane_one).await;
+}
+
+#[tokio::test]
 async fn send_keys_synchronize_panes_writes_to_each_live_pane() {
     let handler = RequestHandler::new();
     let alpha = session_name("alpha");
@@ -226,4 +318,65 @@ async fn create_synchronized_two_pane_session(
         }))
         .await;
     assert!(matches!(set_sync, Response::SetOption(_)));
+}
+
+async fn setup_synchronized_attached_mode_captures(
+    handler: &RequestHandler,
+    session_name: &rmux_proto::SessionName,
+    active_pane: u32,
+    pane_zero_mode: &[u8],
+    pane_one_mode: &[u8],
+) -> (u32, PaneTarget, PaneTarget) {
+    create_synchronized_two_pane_session(handler, session_name).await;
+    let pane_zero = PaneTarget::with_window(session_name.clone(), 0, 0);
+    let pane_one = PaneTarget::with_window(session_name.clone(), 0, 1);
+    {
+        let mut state = handler.state.lock().await;
+        state
+            .append_bytes_to_pane_transcript_for_test(session_name, 0, 0, pane_zero_mode)
+            .expect("first pane mode update succeeds");
+        state
+            .append_bytes_to_pane_transcript_for_test(session_name, 0, 1, pane_one_mode)
+            .expect("second pane mode update succeeds");
+        state.start_pane_input_capture_for_test(&pane_zero);
+        state.start_pane_input_capture_for_test(&pane_one);
+    }
+
+    let selected = handler
+        .handle(Request::SelectPane(Box::new(SelectPaneRequest {
+            target: PaneTarget::with_window(session_name.clone(), 0, active_pane),
+            title: None,
+            style: None,
+            input_disabled: None,
+            preserve_zoom: false,
+        })))
+        .await;
+    assert!(matches!(selected, Response::SelectPane(_)));
+
+    let requester_pid = std::process::id();
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, session_name.clone(), control_tx)
+        .await;
+    (requester_pid, pane_zero, pane_one)
+}
+
+async fn assert_per_pane_up_encoding(
+    handler: &RequestHandler,
+    normal_target: &PaneTarget,
+    application_target: &PaneTarget,
+) {
+    let up = key_string_lookup_string("Up").expect("Up key exists");
+    let normal = encode_key(0, ExtendedKeyFormat::Xterm, up).expect("normal Up encodes");
+    let application = encode_key(mode::MODE_KCURSOR, ExtendedKeyFormat::Xterm, up)
+        .expect("application Up encodes");
+    let state = handler.state.lock().await;
+    assert_eq!(
+        state.pane_input_capture_for_test(normal_target),
+        Some(normal)
+    );
+    assert_eq!(
+        state.pane_input_capture_for_test(application_target),
+        Some(application)
+    );
 }

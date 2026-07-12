@@ -195,19 +195,51 @@ async fn live_attach_osc_sequences_are_consumed_at_attach_boundary() {
 
     let capture = RawPaneInputProbe::start(&handler, &alpha, "live-attach-osc-response", 0).await;
 
-    let mut pending_input = Vec::new();
-    handler
-        .handle_attached_live_input(requester_pid, &mut pending_input, b"\x1b]52;c;AA")
-        .await
-        .expect("first OSC chunk");
-    assert_eq!(pending_input, b"\x1b]52;c;AA");
+    let response = b"\x1b]52;c;AAAA\x07";
+    for split in 1..response.len() {
+        let mut pending_input = Vec::new();
+        handler
+            .handle_attached_live_input(requester_pid, &mut pending_input, &response[..split])
+            .await
+            .expect("first fragmented OSC chunk");
+        assert_eq!(pending_input, response[..split], "split at byte {split}");
 
-    handler
-        .handle_attached_live_input(requester_pid, &mut pending_input, b"AA\x07")
-        .await
-        .expect("second OSC chunk");
-    assert!(pending_input.is_empty());
+        handler
+            .handle_attached_live_input(requester_pid, &mut pending_input, &response[split..])
+            .await
+            .expect("second fragmented OSC chunk");
+        assert!(pending_input.is_empty(), "split at byte {split}");
+    }
 
     capture.finish(&handler, &alpha).await;
     capture.assert_contents(&handler, b"").await;
+}
+
+#[tokio::test]
+async fn ambiguous_alt_right_bracket_is_forwarded_after_escape_timeout() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("live-alt-right-bracket");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+    let capture = RawPaneInputProbe::start(&handler, &alpha, "live-alt-right-bracket", 0).await;
+
+    let mut pending_input = Vec::new();
+    handler
+        .handle_attached_live_input(requester_pid, &mut pending_input, b"\x1b]")
+        .await
+        .expect("ambiguous OSC prefix waits for escape timeout");
+    assert_eq!(pending_input, b"\x1b]");
+    handler
+        .flush_attached_pending_escape_input(requester_pid, &mut pending_input)
+        .await
+        .expect("timed-out Alt-] input is forwarded");
+    assert!(pending_input.is_empty());
+
+    capture.finish(&handler, &alpha).await;
+    capture.assert_contents(&handler, b"\x1b]").await;
 }

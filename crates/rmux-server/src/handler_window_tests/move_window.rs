@@ -16,6 +16,223 @@ async fn set_session_monitor_silence(
     assert!(matches!(response, Response::SetOption(_)), "{response:?}");
 }
 
+async fn expect_attach_exited(
+    control_rx: &mut mpsc::UnboundedReceiver<AttachControl>,
+    context: &str,
+) {
+    timeout(Duration::from_secs(2), async {
+        while let Some(control) = control_rx.recv().await {
+            if matches!(control, AttachControl::Exited) {
+                return;
+            }
+        }
+        panic!("attach control channel closed before Exited: {context}");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for attached client exit: {context}"));
+}
+
+#[tokio::test]
+async fn move_window_last_source_session_exits_attached_client() {
+    let handler = RequestHandler::new();
+    let source = session_name("move-attached-source");
+    let destination = session_name("move-attached-destination");
+    create_session(&handler, source.as_str()).await;
+    create_session(&handler, destination.as_str()).await;
+    let attach_pid = 81_001;
+    let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+    handler
+        .register_attach(attach_pid, source.clone(), control_tx)
+        .await;
+    drain_attach_controls(&mut control_rx).await;
+
+    let response = handler
+        .handle(Request::MoveWindow(MoveWindowRequest {
+            source: Some(WindowTarget::with_window(source.clone(), 0)),
+            target: MoveWindowTarget::Window(WindowTarget::with_window(destination, 1)),
+            renumber: false,
+            kill_destination: false,
+            detached: true,
+            after: false,
+            before: false,
+        }))
+        .await;
+    assert!(matches!(response, Response::MoveWindow(_)), "{response:?}");
+    assert!(handler
+        .state
+        .lock()
+        .await
+        .sessions
+        .session(&source)
+        .is_none());
+
+    expect_attach_exited(&mut control_rx, "single removed source session").await;
+    assert!(
+        !handler
+            .active_attach
+            .lock()
+            .await
+            .by_pid
+            .contains_key(&attach_pid),
+        "removed source session must not leave a stale attached client"
+    );
+}
+
+#[tokio::test]
+async fn move_window_session_target_exits_source_and_refreshes_destination_attaches() {
+    let handler = RequestHandler::new();
+    let source = session_name("move-session-target-attached-source");
+    let destination = session_name("move-session-target-attached-destination");
+    create_session(&handler, source.as_str()).await;
+    create_session(&handler, destination.as_str()).await;
+    let source_pid = 81_031;
+    let destination_pid = 81_032;
+    let (source_tx, mut source_rx) = mpsc::unbounded_channel();
+    let (destination_tx, mut destination_rx) = mpsc::unbounded_channel();
+    handler
+        .register_attach(source_pid, source.clone(), source_tx)
+        .await;
+    handler
+        .register_attach(destination_pid, destination.clone(), destination_tx)
+        .await;
+    drain_attach_controls(&mut source_rx).await;
+    drain_attach_controls(&mut destination_rx).await;
+
+    let response = handler
+        .handle(Request::MoveWindow(MoveWindowRequest {
+            source: Some(WindowTarget::with_window(source.clone(), 0)),
+            target: MoveWindowTarget::Session(destination.clone()),
+            renumber: false,
+            kill_destination: false,
+            detached: true,
+            after: false,
+            before: false,
+        }))
+        .await;
+    assert!(matches!(response, Response::MoveWindow(_)), "{response:?}");
+
+    expect_attach_exited(&mut source_rx, "removed source with session-only target").await;
+    let destination_refresh = timeout(Duration::from_secs(2), destination_rx.recv())
+        .await
+        .expect("destination attached client is refreshed")
+        .expect("destination attach channel stays open");
+    let AttachControl::Switch(target) = destination_refresh else {
+        panic!("expected destination Switch, got {destination_refresh:?}");
+    };
+    assert_eq!(target.session_name, destination);
+    let active_attach = handler.active_attach.lock().await;
+    assert!(!active_attach.by_pid.contains_key(&source_pid));
+    assert!(active_attach.by_pid.contains_key(&destination_pid));
+    drop(active_attach);
+    assert!(handler
+        .state
+        .lock()
+        .await
+        .sessions
+        .session(&source)
+        .is_none());
+}
+
+#[tokio::test]
+async fn move_window_last_source_group_exits_all_attached_clients() {
+    let handler = RequestHandler::new();
+    let owner = session_name("move-attached-group-owner");
+    let peer = session_name("move-attached-group-peer");
+    let destination = session_name("move-attached-group-destination");
+    create_session(&handler, owner.as_str()).await;
+    create_grouped_session(&handler, peer.as_str(), &owner).await;
+    create_session(&handler, destination.as_str()).await;
+    let owner_pid = 81_011;
+    let peer_pid = 81_012;
+    let (owner_tx, mut owner_rx) = mpsc::unbounded_channel();
+    let (peer_tx, mut peer_rx) = mpsc::unbounded_channel();
+    handler
+        .register_attach(owner_pid, owner.clone(), owner_tx)
+        .await;
+    handler
+        .register_attach(peer_pid, peer.clone(), peer_tx)
+        .await;
+    drain_attach_controls(&mut owner_rx).await;
+    drain_attach_controls(&mut peer_rx).await;
+
+    let response = handler
+        .handle(Request::MoveWindow(MoveWindowRequest {
+            source: Some(WindowTarget::with_window(peer.clone(), 0)),
+            target: MoveWindowTarget::Window(WindowTarget::with_window(destination, 1)),
+            renumber: false,
+            kill_destination: false,
+            detached: true,
+            after: false,
+            before: false,
+        }))
+        .await;
+    assert!(matches!(response, Response::MoveWindow(_)), "{response:?}");
+    {
+        let state = handler.state.lock().await;
+        assert!(state.sessions.session(&owner).is_none());
+        assert!(state.sessions.session(&peer).is_none());
+    }
+
+    expect_attach_exited(&mut owner_rx, "removed source group owner").await;
+    expect_attach_exited(&mut peer_rx, "removed source group peer").await;
+    let active_attach = handler.active_attach.lock().await;
+    assert!(!active_attach.by_pid.contains_key(&owner_pid));
+    assert!(!active_attach.by_pid.contains_key(&peer_pid));
+}
+
+#[tokio::test]
+async fn move_window_source_session_with_remaining_window_keeps_attached_client() {
+    let handler = RequestHandler::new();
+    let source = session_name("move-attached-surviving-source");
+    let destination = session_name("move-attached-surviving-destination");
+    create_session(&handler, source.as_str()).await;
+    insert_window(&handler, &source, 1).await;
+    create_session(&handler, destination.as_str()).await;
+    let attach_pid = 81_021;
+    let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+    handler
+        .register_attach(attach_pid, source.clone(), control_tx)
+        .await;
+    drain_attach_controls(&mut control_rx).await;
+
+    let response = handler
+        .handle(Request::MoveWindow(MoveWindowRequest {
+            source: Some(WindowTarget::with_window(source.clone(), 1)),
+            target: MoveWindowTarget::Window(WindowTarget::with_window(destination, 1)),
+            renumber: false,
+            kill_destination: false,
+            detached: true,
+            after: false,
+            before: false,
+        }))
+        .await;
+    assert!(matches!(response, Response::MoveWindow(_)), "{response:?}");
+
+    let refresh = timeout(Duration::from_secs(2), control_rx.recv())
+        .await
+        .expect("surviving source attached client is refreshed")
+        .expect("surviving source attach channel stays open");
+    assert!(
+        matches!(refresh, AttachControl::Switch(_)),
+        "surviving source should refresh instead of exit, got {refresh:?}"
+    );
+    assert!(handler
+        .active_attach
+        .lock()
+        .await
+        .by_pid
+        .contains_key(&attach_pid));
+    let state = handler.state.lock().await;
+    let source_session = state
+        .sessions
+        .session(&source)
+        .expect("source session survives with its remaining window");
+    assert_eq!(
+        source_session.windows().keys().copied().collect::<Vec<_>>(),
+        vec![0]
+    );
+}
+
 #[tokio::test]
 async fn move_window_preserves_unrelated_and_grouped_peer_silence_deadlines() {
     let handler = RequestHandler::new();
@@ -187,6 +404,87 @@ async fn move_window_kill_duplicate_alias_preserves_source_silence_deadline() {
     assert_eq!(destination_after.1, source_before.1);
     assert_ne!(destination_after.1, destination_before.1);
     assert!(destination_after.0 > source_before.0.max(destination_before.0));
+}
+
+#[tokio::test]
+async fn move_window_kill_duplicate_alias_emits_only_source_unlinked() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("move-kill-duplicate-lifecycle");
+    create_session(&handler, alpha.as_str()).await;
+    let source = WindowTarget::with_window(alpha.clone(), 0);
+    let destination = WindowTarget::with_window(alpha.clone(), 2);
+    let linked = handler
+        .handle(Request::LinkWindow(LinkWindowRequest {
+            source: source.clone(),
+            target: destination.clone(),
+            after: false,
+            before: false,
+            kill_destination: false,
+            detached: true,
+        }))
+        .await;
+    assert!(matches!(linked, Response::LinkWindow(_)), "{linked:?}");
+    let original_window_id = {
+        let state = handler.state.lock().await;
+        let source_window_id = state
+            .sessions
+            .session(&alpha)
+            .and_then(|session| session.window_at(0))
+            .map(rmux_core::Window::id)
+            .expect("source alias exists");
+        assert_eq!(
+            state
+                .sessions
+                .session(&alpha)
+                .and_then(|session| session.window_at(2))
+                .map(rmux_core::Window::id),
+            Some(source_window_id)
+        );
+        assert_eq!(state.window_link_count(&alpha, 0), 2);
+        source_window_id
+    };
+    let mut events = handler.subscribe_lifecycle_events();
+
+    let response = handler
+        .handle(Request::MoveWindow(MoveWindowRequest {
+            source: Some(source.clone()),
+            target: MoveWindowTarget::Window(destination.clone()),
+            renumber: false,
+            kill_destination: true,
+            detached: true,
+            after: false,
+            before: false,
+        }))
+        .await;
+    assert!(matches!(response, Response::MoveWindow(_)), "{response:?}");
+
+    let state = handler.state.lock().await;
+    let session = state.sessions.session(&alpha).expect("session survives");
+    assert!(session.window_at(0).is_none());
+    assert_eq!(
+        session.window_at(2).map(rmux_core::Window::id),
+        Some(original_window_id)
+    );
+    assert_eq!(state.window_link_count(&alpha, 2), 1);
+    drop(state);
+
+    let mut linked_count = 0;
+    let mut unlinked_count = 0;
+    while let Ok(event) = events.try_recv() {
+        match event.event {
+            rmux_core::LifecycleEvent::WindowLinked { .. } => linked_count += 1,
+            rmux_core::LifecycleEvent::WindowUnlinked { window_id, .. } => {
+                assert_eq!(window_id, Some(original_window_id.as_u32()));
+                unlinked_count += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(unlinked_count, 1);
+    assert_eq!(
+        linked_count, 0,
+        "the destination already linked this WindowId before move-window -k"
+    );
 }
 
 #[tokio::test]
@@ -1149,6 +1447,60 @@ async fn move_window_reindex_with_source_ignores_source_and_renumbers_target_ses
         beta_session.windows().keys().copied().collect::<Vec<_>>(),
         vec![0, 1]
     );
+}
+
+#[tokio::test]
+async fn move_window_reindex_ignores_source_in_target_without_window_lifecycle_events() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("reindex-source-in-target");
+    create_session(&handler, alpha.as_str()).await;
+    insert_window(&handler, &alpha, 3).await;
+    insert_window(&handler, &alpha, 7).await;
+    let mut events = handler.subscribe_lifecycle_events();
+
+    let response = handler
+        .handle(Request::MoveWindow(MoveWindowRequest {
+            source: Some(WindowTarget::with_window(alpha.clone(), 7)),
+            target: MoveWindowTarget::Session(alpha.clone()),
+            renumber: true,
+            kill_destination: false,
+            detached: true,
+            after: false,
+            before: false,
+        }))
+        .await;
+
+    assert_eq!(
+        response,
+        Response::MoveWindow(rmux_proto::MoveWindowResponse {
+            session_name: alpha.clone(),
+            target: None,
+        })
+    );
+    let state = handler.state.lock().await;
+    assert_eq!(
+        state
+            .sessions
+            .session(&alpha)
+            .expect("target session survives reindex")
+            .windows()
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    drop(state);
+
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(
+                event.event,
+                rmux_core::LifecycleEvent::WindowLinked { .. }
+                    | rmux_core::LifecycleEvent::WindowUnlinked { .. }
+            ),
+            "move-window -r must not synthesize window lifecycle events: {event:?}"
+        );
+    }
 }
 
 #[tokio::test]

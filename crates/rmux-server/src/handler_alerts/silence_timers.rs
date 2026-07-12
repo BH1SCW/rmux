@@ -10,6 +10,8 @@ use super::super::RequestHandler;
 use super::{monitor_silence_seconds, SilenceTimerState};
 use crate::pane_terminals::HandlerState;
 
+#[path = "silence_timers/new_session.rs"]
+mod new_session;
 #[path = "silence_timers/window_mutations.rs"]
 mod window_mutations;
 

@@ -13,13 +13,15 @@ use super::{
 };
 use crate::hook_runtime::PendingInlineHookFormat;
 use crate::pane_terminals::{
-    HandlerState, NewWindowOptions, RemovedWindowHookContext, RespawnWindowOptions,
-    WindowSpawnOptions,
+    HandlerState, NewWindowOptions, RespawnWindowOptions, WindowSpawnOptions,
 };
 
+#[path = "handler_window/move_window_effects.rs"]
+mod move_window_effects;
 #[path = "handler_window/timer_mutations.rs"]
 mod timer_mutations;
 
+use move_window_effects::MoveWindowEffects;
 use timer_mutations::{move_window_timer_target_overrides, swap_window_timer_target_overrides};
 
 fn linked_resize_sessions_for_window_change(
@@ -592,10 +594,10 @@ impl RequestHandler {
         &self,
         request: rmux_proto::MoveWindowRequest,
     ) -> Response {
-        let refresh_sessions = move_window_refresh_sessions(&request);
         self.pause_before_window_lifecycle_mutation().await;
-        let (response, unlinked_window, removed_destination_pane_ids) = {
+        let (response, removed_destination_pane_ids, effects) = {
             let mut state = self.state.lock().await;
+            let effects = MoveWindowEffects::capture(&state, &request);
             let timer_overrides = move_window_timer_target_overrides(&state, &request);
             let mut timer_mutation = self.plan_all_window_mutation_silence_timers_locked(&state);
             for (source, destination) in timer_overrides {
@@ -613,26 +615,20 @@ impl RequestHandler {
                         Vec::new(),
                         &[],
                     );
+                    let effects = effects.prepare_success(&mut state, &result.response);
                     (
                         Response::MoveWindow(result.response),
-                        result.unlinked_window,
                         result.removed_pane_ids,
+                        Some(effects),
                     )
                 }
-                Err(error) => (Response::Error(ErrorResponse { error }), None, Vec::new()),
+                Err(error) => (Response::Error(ErrorResponse { error }), Vec::new(), None),
             }
         };
 
-        if matches!(response, Response::MoveWindow(_)) {
+        if let Some(effects) = effects {
             self.forget_pane_snapshot_coalescers(&removed_destination_pane_ids);
-            let lifecycle_events =
-                move_window_lifecycle_events(&response, &request, unlinked_window.as_ref());
-            for event in lifecycle_events {
-                self.emit(event).await;
-            }
-            for session_name in refresh_sessions {
-                self.refresh_attached_session(&session_name).await;
-            }
+            self.finish_move_window_effects(effects).await;
         }
 
         response
@@ -703,10 +699,20 @@ impl RequestHandler {
         &self,
         request: rmux_proto::SwapWindowRequest,
     ) -> Response {
-        let refresh_sessions =
-            unique_sessions(request.source.session_name(), request.target.session_name());
-        let response = {
+        let (response, refresh_sessions) = {
             let mut state = self.state.lock().await;
+            let mut refresh_sessions = state.window_linked_session_family_list(
+                request.source.session_name(),
+                request.source.window_index(),
+            );
+            for session_name in state.window_linked_session_family_list(
+                request.target.session_name(),
+                request.target.window_index(),
+            ) {
+                if !refresh_sessions.contains(&session_name) {
+                    refresh_sessions.push(session_name);
+                }
+            }
             let timer_overrides = swap_window_timer_target_overrides(&state, &request);
             let mut timer_mutation = self.plan_all_window_mutation_silence_timers_locked(&state);
             for (source, destination) in timer_overrides {
@@ -723,9 +729,9 @@ impl RequestHandler {
                         Vec::new(),
                         &[],
                     );
-                    Response::SwapWindow(response)
+                    (Response::SwapWindow(response), refresh_sessions)
                 }
-                Err(error) => Response::Error(ErrorResponse { error }),
+                Err(error) => (Response::Error(ErrorResponse { error }), Vec::new()),
             }
         };
 
@@ -742,20 +748,27 @@ impl RequestHandler {
         &self,
         request: rmux_proto::RotateWindowRequest,
     ) -> Response {
-        let session_name = request.target.session_name().clone();
         let target = request.target;
-        let response = {
+        let (response, refresh_sessions) = {
             let mut state = self.state.lock().await;
             match state.rotate_window(target.clone(), request.direction, request.restore_zoom) {
-                Ok(response) => Response::RotateWindow(response),
-                Err(error) => Response::Error(ErrorResponse { error }),
+                Ok(response) => {
+                    let refresh_sessions = state.window_linked_session_family_list(
+                        target.session_name(),
+                        target.window_index(),
+                    );
+                    (Response::RotateWindow(response), refresh_sessions)
+                }
+                Err(error) => (Response::Error(ErrorResponse { error }), Vec::new()),
             }
         };
 
         if matches!(response, Response::RotateWindow(_)) {
             self.emit(LifecycleEvent::WindowLayoutChanged { target })
                 .await;
-            self.refresh_attached_session(&session_name).await;
+            for session_name in refresh_sessions {
+                self.refresh_attached_session(&session_name).await;
+            }
         }
 
         response
@@ -936,83 +949,4 @@ fn resize_window_size_rank(size: &rmux_proto::TerminalSize) -> (u32, u16, u16) {
         size.cols,
         size.rows,
     )
-}
-
-fn move_window_refresh_sessions(
-    request: &rmux_proto::MoveWindowRequest,
-) -> Vec<rmux_proto::SessionName> {
-    if request.renumber {
-        return match &request.target {
-            rmux_proto::MoveWindowTarget::Session(session_name) => vec![session_name.clone()],
-            rmux_proto::MoveWindowTarget::Window(target) => vec![target.session_name().clone()],
-        };
-    }
-
-    let Some(source) = &request.source else {
-        return Vec::new();
-    };
-    let rmux_proto::MoveWindowTarget::Window(target) = &request.target else {
-        return vec![source.session_name().clone()];
-    };
-    unique_sessions(source.session_name(), target.session_name())
-}
-
-fn move_window_lifecycle_events(
-    response: &Response,
-    request: &rmux_proto::MoveWindowRequest,
-    unlinked_window: Option<&RemovedWindowHookContext>,
-) -> Vec<LifecycleEvent> {
-    if request.renumber {
-        return Vec::new();
-    }
-
-    let Some(source) = &request.source else {
-        return Vec::new();
-    };
-
-    let Response::MoveWindow(success) = response else {
-        return Vec::new();
-    };
-    let destination_session = success.session_name.clone();
-    let destination_window_index = success.target.as_ref().map(|target| target.window_index());
-    if source.session_name() == &destination_session
-        && Some(source.window_index()) == destination_window_index
-    {
-        return Vec::new();
-    }
-
-    let unlinked_target = unlinked_window.map(|window| {
-        if source.session_name() == &destination_session {
-            success
-                .target
-                .clone()
-                .unwrap_or_else(|| window.target.clone())
-        } else {
-            window.target.clone()
-        }
-    });
-
-    vec![
-        LifecycleEvent::WindowUnlinked {
-            session_name: source.session_name().clone(),
-            target: unlinked_target,
-            window_id: unlinked_window.map(|window| window.window_id),
-            window_name: unlinked_window.map(|window| window.window_name.clone()),
-        },
-        LifecycleEvent::WindowLinked {
-            session_name: destination_session.clone(),
-            target: success.target.clone(),
-        },
-    ]
-}
-
-fn unique_sessions(
-    source_session: &rmux_proto::SessionName,
-    target_session: &rmux_proto::SessionName,
-) -> Vec<rmux_proto::SessionName> {
-    if source_session == target_session {
-        vec![source_session.clone()]
-    } else {
-        vec![source_session.clone(), target_session.clone()]
-    }
 }

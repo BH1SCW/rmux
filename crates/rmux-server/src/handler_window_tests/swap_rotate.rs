@@ -1,6 +1,49 @@
 use super::*;
 
 #[tokio::test]
+async fn swap_window_preserves_group_peer_selection_by_winlink_index() {
+    for detached in [false, true] {
+        let handler = RequestHandler::new();
+        let owner = session_name(if detached {
+            "swap-selection-owner-detached"
+        } else {
+            "swap-selection-owner"
+        });
+        let peer = session_name(if detached {
+            "swap-selection-peer-detached"
+        } else {
+            "swap-selection-peer"
+        });
+        create_session(&handler, owner.as_str()).await;
+        insert_window(&handler, &owner, 1).await;
+        create_grouped_session(&handler, peer.as_str(), &owner).await;
+        {
+            let mut state = handler.state.lock().await;
+            state
+                .sessions
+                .session_mut(&peer)
+                .expect("group peer exists")
+                .select_window(1)
+                .expect("peer window selection succeeds");
+        }
+
+        let response = handler
+            .handle(Request::SwapWindow(SwapWindowRequest {
+                source: WindowTarget::with_window(owner.clone(), 0),
+                target: WindowTarget::with_window(owner, 1),
+                detached,
+            }))
+            .await;
+        assert!(matches!(response, Response::SwapWindow(_)), "{response:?}");
+
+        let state = handler.state.lock().await;
+        let peer_session = state.sessions.session(&peer).expect("group peer survives");
+        assert_eq!(peer_session.active_window_index(), 1);
+        assert_eq!(peer_session.last_window_index(), Some(0));
+    }
+}
+
+#[tokio::test]
 async fn swap_window_preserves_unrelated_and_grouped_peer_silence_deadlines() {
     let handler = RequestHandler::new();
     let alpha = session_name("swap-silence-alpha");
@@ -871,6 +914,60 @@ async fn swap_window_from_group_peer_linked_target_moves_link_metadata_to_source
     assert_eq!(state.window_link_count(&beta, 0), 2);
     assert_eq!(state.window_link_count(&delta, 1), 2);
     assert_eq!(state.window_link_count(&gamma, 0), 1);
+}
+
+#[tokio::test]
+async fn rotate_window_synchronizes_every_linked_alias() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("rotate-linked-alpha");
+    let beta = session_name("rotate-linked-beta");
+    create_session(&handler, alpha.as_str()).await;
+    create_session(&handler, beta.as_str()).await;
+    let split = handler
+        .handle(Request::SplitWindow(SplitWindowRequest {
+            target: SplitWindowTarget::Session(alpha.clone()),
+            direction: rmux_proto::SplitDirection::Vertical,
+            before: false,
+            environment: None,
+        }))
+        .await;
+    assert!(matches!(split, Response::SplitWindow(_)), "{split:?}");
+    let linked = handler
+        .handle(Request::LinkWindow(LinkWindowRequest {
+            source: WindowTarget::with_window(alpha.clone(), 0),
+            target: WindowTarget::with_window(beta.clone(), 1),
+            after: false,
+            before: false,
+            kill_destination: false,
+            detached: true,
+        }))
+        .await;
+    assert!(matches!(linked, Response::LinkWindow(_)), "{linked:?}");
+
+    let response = handler
+        .handle(Request::RotateWindow(RotateWindowRequest {
+            target: WindowTarget::with_window(alpha.clone(), 0),
+            direction: RotateWindowDirection::Up,
+            restore_zoom: false,
+        }))
+        .await;
+    assert!(
+        matches!(response, Response::RotateWindow(_)),
+        "{response:?}"
+    );
+
+    let state = handler.state.lock().await;
+    let alpha_window = state
+        .sessions
+        .session(&alpha)
+        .and_then(|session| session.window_at(0))
+        .expect("source alias exists");
+    let beta_window = state
+        .sessions
+        .session(&beta)
+        .and_then(|session| session.window_at(1))
+        .expect("linked alias exists");
+    assert_eq!(beta_window, alpha_window);
 }
 
 #[tokio::test]

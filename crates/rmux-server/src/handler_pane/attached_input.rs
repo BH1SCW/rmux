@@ -12,15 +12,7 @@ use super::super::{
     RequestHandler,
 };
 use super::pane_io_encoding::{
-    encode_key_for_target, encode_mouse_for_target, prepare_attached_pane_input_writes,
-    write_attached_bytes_to_target_io, PaneInputWrite,
-};
-#[cfg(windows)]
-use super::pane_io_encoding::{
-    prepare_attached_pane_console_input_writes, should_emulate_windows_cmd_select_all,
-    should_route_windows_control_as_pty_bytes, windows_console_input_for_attached_key,
-    write_windows_console_input_action_to_target_io, PaneConsoleInputWrite,
-    WindowsConsoleInputAction,
+    encode_mouse_for_target, prepare_attached_pane_input_writes, write_attached_bytes_to_target_io,
 };
 use super::pane_prompt_input::{
     decode_prompt_input_event, is_extended_key_prefix, prompt_text_prefix_len,
@@ -39,29 +31,25 @@ pub(super) mod bracketed_paste;
 mod kitty_graphics;
 #[path = "attached_input/live.rs"]
 mod live;
+#[path = "attached_input/synchronized.rs"]
+mod synchronized;
 #[path = "attached_input/terminal_response.rs"]
 mod terminal_response;
 
+use synchronized::{
+    prepare_attached_bracketed_paste_forwards, prepare_attached_key_forwards,
+    write_prepared_attached_pane_forwards,
+};
+
 const MAX_RETAINED_ATTACHED_CONTROL_INPUT: usize = DEFAULT_MAX_FRAME_LENGTH;
 
+#[derive(Clone, Copy)]
 enum AttachedPaneForward<'a> {
     EncodedKey(PhantomData<&'a ()>),
     #[cfg(windows)]
     WindowsConsoleKey {
         key: WindowsConsoleKeyEvent,
         bytes: &'a [u8],
-    },
-}
-
-enum PreparedAttachedPaneForward {
-    EncodedKey {
-        writes: Vec<PaneInputWrite>,
-        bytes: Vec<u8>,
-    },
-    #[cfg(windows)]
-    WindowsConsoleKey {
-        writes: Vec<PaneConsoleInputWrite>,
-        action: WindowsConsoleInputAction,
     },
 }
 
@@ -178,72 +166,11 @@ impl RequestHandler {
         }
         let prepared = {
             let mut state = self.state.lock().await;
-            match forward {
-                AttachedPaneForward::EncodedKey(_) => {
-                    let Some(encoded) =
-                        encode_attached_key_for_target(&state, &target, key).map_err(io_other)?
-                    else {
-                        return Ok(false);
-                    };
-                    let writes = prepare_attached_pane_input_writes(&mut state, &target, &encoded)
-                        .map_err(io_other)?;
-                    PreparedAttachedPaneForward::EncodedKey {
-                        writes,
-                        bytes: encoded,
-                    }
-                }
-                #[cfg(windows)]
-                AttachedPaneForward::WindowsConsoleKey {
-                    key: console_key,
-                    bytes,
-                } => {
-                    let route_raw = should_route_windows_control_as_pty_bytes(&state, &target, key);
-                    if should_emulate_windows_cmd_select_all(&state, &target, key) || route_raw {
-                        let Some(encoded) = encode_attached_key_for_target(&state, &target, key)
-                            .map_err(io_other)?
-                        else {
-                            return Ok(false);
-                        };
-                        let writes =
-                            prepare_attached_pane_input_writes(&mut state, &target, &encoded)
-                                .map_err(io_other)?;
-                        PreparedAttachedPaneForward::EncodedKey {
-                            writes,
-                            bytes: encoded,
-                        }
-                    } else {
-                        let action = windows_console_input_for_attached_key(
-                            &state,
-                            &target,
-                            key,
-                            console_key,
-                        );
-                        let writes = prepare_attached_pane_console_input_writes(
-                            &mut state, &target, bytes, action,
-                        )
-                        .map_err(io_other)?;
-                        PreparedAttachedPaneForward::WindowsConsoleKey { writes, action }
-                    }
-                }
-            }
+            prepare_attached_key_forwards(&mut state, &target, key, forward).map_err(io_other)?
         };
-        match prepared {
-            PreparedAttachedPaneForward::EncodedKey { writes, bytes } => {
-                for write in writes {
-                    write_attached_bytes_to_target_io(write, bytes.clone())
-                        .await
-                        .map_err(io_other)?;
-                }
-            }
-            #[cfg(windows)]
-            PreparedAttachedPaneForward::WindowsConsoleKey { writes, action } => {
-                for write in writes {
-                    write_windows_console_input_action_to_target_io(write, action)
-                        .await
-                        .map_err(io_other)?;
-                }
-            }
-        }
+        write_prepared_attached_pane_forwards(prepared)
+            .await
+            .map_err(io_other)?;
         Ok(false)
     }
 
@@ -642,6 +569,25 @@ impl RequestHandler {
         Ok(())
     }
 
+    async fn write_attached_bracketed_paste(&self, attach_pid: u32, body: &[u8]) -> io::Result<()> {
+        if self.attached_client_input_is_read_only(attach_pid).await? {
+            return Ok(());
+        }
+
+        let target = self
+            .attached_input_target(attach_pid)
+            .await
+            .map_err(io_other)?;
+        let prepared = {
+            let mut state = self.state.lock().await;
+            prepare_attached_bracketed_paste_forwards(&mut state, &target, body)
+                .map_err(io_other)?
+        };
+        write_prepared_attached_pane_forwards(prepared)
+            .await
+            .map_err(io_other)
+    }
+
     async fn attached_client_input_is_read_only(&self, attach_pid: u32) -> io::Result<bool> {
         let active_attach = self.active_attach.lock().await;
         let active = active_attach
@@ -897,14 +843,6 @@ impl RequestHandler {
         frame.extend_from_slice(b"\x1b[0m\x1b[u");
         Some(frame)
     }
-}
-
-fn encode_attached_key_for_target(
-    state: &crate::pane_terminals::HandlerState,
-    target: &PaneTarget,
-    key: rmux_core::KeyCode,
-) -> Result<Option<Vec<u8>>, RmuxError> {
-    encode_key_for_target(state, target, key)
 }
 
 fn is_mouse_prefix(bytes: &[u8]) -> bool {
