@@ -41,23 +41,24 @@ impl RequestHandler {
         requester_pid: u32,
         kill_clients: bool,
     ) {
-        let attach_pids = {
-            let active_attach = self.active_attach.lock().await;
-            active_attach.attached_client_pids_for_session(session_name, Some(requester_pid))
+        let session_id = {
+            let state = self.state.lock().await;
+            state
+                .sessions
+                .session(session_name)
+                .map(rmux_core::Session::id)
         };
-
-        for attach_pid in attach_pids {
-            if let Ok(detached_session) = self
-                .detach_attach_client_with_mode(attach_pid, kill_clients, None, "attach-session")
-                .await
-            {
-                self.emit(LifecycleEvent::ClientDetached {
-                    session_name: detached_session,
-                    client_name: Some(attach_pid.to_string()),
-                })
-                .await;
-            }
-        }
+        let Some(session_id) = session_id else {
+            return;
+        };
+        let _ = self
+            .detach_other_attach_clients_for_session_identity(
+                session_name,
+                session_id,
+                requester_pid,
+                kill_clients,
+            )
+            .await;
     }
 
     pub(in crate::handler) async fn detach_other_attach_clients_for_session_identity(
@@ -96,9 +97,10 @@ impl RequestHandler {
                 AttachControl::Detach
             };
             if let Ok(detached_session) = self
-                .send_attach_control_for_client_identity(
+                .send_attach_control_for_client_current_session_identity(
                     attach_pid,
                     attach_id,
+                    session_id,
                     control,
                     "attach-session",
                 )

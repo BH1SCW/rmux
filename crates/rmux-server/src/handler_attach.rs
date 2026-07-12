@@ -4,7 +4,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use rmux_proto::{
-    AttachShellCommand, AttachedKeystroke, KeyDispatched, OptionName, PaneTarget, TerminalSize,
+    AttachShellCommand, AttachedKeystroke, KeyDispatched, OptionName, PaneTarget, SessionId,
+    SessionName, TerminalSize,
 };
 use tokio::time::sleep;
 
@@ -17,6 +18,13 @@ use crate::renderer;
 use crate::terminal::TerminalProfile;
 
 pub(super) const ATTACH_CONTROL_BACKLOG_LIMIT: usize = 64;
+
+#[derive(Default)]
+struct AttachControlIdentityExpectation {
+    attach_id: Option<u64>,
+    current_session_id: Option<SessionId>,
+    next_session: Option<(SessionName, SessionId)>,
+}
 
 #[cfg(test)]
 #[derive(Debug, Default)]
@@ -43,25 +51,25 @@ pub(in crate::handler) fn install_attach_control_identity_pause(
 
 #[cfg(test)]
 async fn pause_after_attach_control_identity_capture(attach_pid: u32) {
-    let pause = ATTACH_CONTROL_IDENTITY_PAUSE
-        .lock()
-        .expect("attach control identity pause lock")
-        .as_ref()
-        .filter(|(paused_pid, _)| *paused_pid == attach_pid)
-        .map(|(_, pause)| pause.clone());
+    let pause = {
+        let mut installed = ATTACH_CONTROL_IDENTITY_PAUSE
+            .lock()
+            .expect("attach control identity pause lock");
+        let matches_pid = installed
+            .as_ref()
+            .is_some_and(|(paused_pid, _)| *paused_pid == attach_pid);
+        matches_pid.then(|| {
+            installed
+                .take()
+                .expect("matching pause remains installed")
+                .1
+        })
+    };
     let Some(pause) = pause else {
         return;
     };
     pause.reached.notify_one();
     pause.release.notified().await;
-    let mut installed = ATTACH_CONTROL_IDENTITY_PAUSE
-        .lock()
-        .expect("attach control identity pause lock");
-    if installed.as_ref().is_some_and(|(paused_pid, current)| {
-        *paused_pid == attach_pid && std::sync::Arc::ptr_eq(current, &pause)
-    }) {
-        *installed = None;
-    }
 }
 
 #[path = "handler_attach/key_table.rs"]
@@ -218,9 +226,7 @@ impl RequestHandler {
             attach_pid,
             command,
             command_name,
-            None,
-            None,
-            None,
+            AttachControlIdentityExpectation::default(),
         )
         .await
     }
@@ -238,9 +244,10 @@ impl RequestHandler {
             attach_pid,
             command,
             command_name,
-            None,
-            Some(next_session_name),
-            Some(expected_session_id),
+            AttachControlIdentityExpectation {
+                next_session: Some((next_session_name, expected_session_id)),
+                ..AttachControlIdentityExpectation::default()
+            },
         )
         .await
     }
@@ -258,9 +265,11 @@ impl RequestHandler {
             attach_pid,
             command,
             command_name,
-            Some(expected_attach_id),
-            Some(next_session_name),
-            Some(expected_session_id),
+            AttachControlIdentityExpectation {
+                attach_id: Some(expected_attach_id),
+                next_session: Some((next_session_name, expected_session_id)),
+                ..AttachControlIdentityExpectation::default()
+            },
         )
         .await
     }
@@ -281,9 +290,36 @@ impl RequestHandler {
             attach_pid,
             command,
             command_name,
-            Some(expected_attach_id),
-            None,
-            None,
+            AttachControlIdentityExpectation {
+                attach_id: Some(expected_attach_id),
+                ..AttachControlIdentityExpectation::default()
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn send_attach_control_for_client_current_session_identity(
+        &self,
+        attach_pid: u32,
+        expected_attach_id: u64,
+        expected_current_session_id: rmux_proto::SessionId,
+        command: AttachControl,
+        command_name: &str,
+    ) -> Result<rmux_proto::SessionName, rmux_proto::RmuxError> {
+        if matches!(command, AttachControl::Switch(_)) {
+            return Err(rmux_proto::RmuxError::Server(
+                "session switch requires a stable target session identity".to_owned(),
+            ));
+        }
+        self.send_attach_control_with_expected_identity(
+            attach_pid,
+            command,
+            command_name,
+            AttachControlIdentityExpectation {
+                attach_id: Some(expected_attach_id),
+                current_session_id: Some(expected_current_session_id),
+                ..AttachControlIdentityExpectation::default()
+            },
         )
         .await
     }
@@ -293,10 +329,15 @@ impl RequestHandler {
         attach_pid: u32,
         command: AttachControl,
         command_name: &str,
-        expected_attach_id: Option<u64>,
-        next_session_name: Option<rmux_proto::SessionName>,
-        expected_session_id: Option<rmux_proto::SessionId>,
+        identity: AttachControlIdentityExpectation,
     ) -> Result<rmux_proto::SessionName, rmux_proto::RmuxError> {
+        let expected_attach_id = identity.attach_id;
+        let expected_current_session_id = identity.current_session_id;
+        let (next_session_name, expected_next_session_id) = identity
+            .next_session
+            .map_or((None, None), |(name, session_id)| {
+                (Some(name), Some(session_id))
+            });
         let is_switch = matches!(command, AttachControl::Switch(_));
         let next_session_id = if let Some(session_name) = next_session_name.as_ref() {
             let state = self.state.lock().await;
@@ -305,7 +346,7 @@ impl RequestHandler {
                 .session(session_name)
                 .ok_or_else(|| rmux_proto::RmuxError::SessionNotFound(session_name.to_string()))?
                 .id();
-            if expected_session_id.is_some_and(|expected| expected != session_id) {
+            if expected_next_session_id.is_some_and(|expected| expected != session_id) {
                 return Err(rmux_proto::RmuxError::SessionNotFound(
                     session_name.to_string(),
                 ));
@@ -370,6 +411,9 @@ impl RequestHandler {
             return Err(attached_client_required(command_name));
         };
         if expected_attach_id.is_some_and(|expected| active.id != expected) {
+            return Err(attached_client_required(command_name));
+        }
+        if expected_current_session_id.is_some_and(|expected| active.session_id != expected) {
             return Err(attached_client_required(command_name));
         }
         let previous_session_name = active.session_name.clone();
@@ -1107,6 +1151,7 @@ pub(super) fn option_affects_attached_rendering(option: rmux_proto::OptionName) 
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::time::Duration;
 
     use rmux_core::{command_parser::CommandParser, OptionStore, PaneGeometry};
     use rmux_os::identity::UserIdentity;
@@ -1427,6 +1472,99 @@ mod tests {
             (&active.session_name, active.session_id),
             (&alpha, alpha_id)
         );
+    }
+
+    #[tokio::test]
+    async fn exact_detach_skips_same_attach_generation_after_session_switch() {
+        let handler = RequestHandler::new();
+        let alpha = SessionName::new("detach-current-alpha").expect("valid session name");
+        let beta = SessionName::new("detach-current-beta").expect("valid session name");
+        create_test_session(&handler, &alpha).await;
+        create_test_session(&handler, &beta).await;
+
+        let attach_pid = 91_341;
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+        let attach_id = handler
+            .register_attach(attach_pid, alpha.clone(), control_tx)
+            .await;
+        let terminal_context = handler
+            .terminal_context_for_attached_client(attach_pid)
+            .await
+            .expect("attach terminal context exists");
+        let (alpha_id, beta_id, beta_target) = {
+            let state = handler.state.lock().await;
+            let alpha_id = state.sessions.session(&alpha).expect("alpha exists").id();
+            let beta_id = state.sessions.session(&beta).expect("beta exists").id();
+            let beta_target = attach_target_for_session(
+                &state,
+                &beta,
+                1,
+                &terminal_context,
+                &handler.socket_path(),
+            )
+            .expect("beta target builds");
+            (alpha_id, beta_id, beta_target)
+        };
+
+        let pause = install_attach_control_identity_pause(attach_pid);
+        let detach_handler = handler.clone();
+        let detach_alpha = alpha.clone();
+        let detach = tokio::spawn(async move {
+            detach_handler
+                .detach_other_attach_clients_for_session_identity(
+                    &detach_alpha,
+                    alpha_id,
+                    attach_pid + 1,
+                    false,
+                )
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(1), pause.reached.notified())
+            .await
+            .expect("detach reaches the final identity check");
+        assert_eq!(
+            handler
+                .send_attach_control_for_client_and_session_identity(
+                    attach_pid,
+                    attach_id,
+                    AttachControl::switch(beta_target),
+                    "switch-client",
+                    beta.clone(),
+                    beta_id,
+                )
+                .await
+                .expect("concurrent switch succeeds"),
+            alpha
+        );
+        pause.release.notify_one();
+        detach
+            .await
+            .expect("detach task joins")
+            .expect("original session remains available");
+
+        let mut saw_switch = false;
+        while let Ok(control) = control_rx.try_recv() {
+            match control {
+                AttachControl::Switch(_) => saw_switch = true,
+                AttachControl::Detach | AttachControl::DetachKill => {
+                    panic!("stale detach must not reach the switched client")
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_switch,
+            "the production switch control must be delivered"
+        );
+        let active_attach = handler.active_attach.lock().await;
+        let active = active_attach
+            .by_pid
+            .get(&attach_pid)
+            .expect("switched attach survives");
+        assert_eq!(active.id, attach_id);
+        assert_eq!((&active.session_name, active.session_id), (&beta, beta_id));
+        assert!(!active.closing.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
