@@ -97,6 +97,10 @@ impl RequestHandler {
         };
         if let Some(target_spec) = request.target_spec.as_deref() {
             let current_session = self.current_session_candidate(requester_pid).await;
+            let current_session = match current_session {
+                Some(session_name) => self.switch_session_identity(session_name).await.ok(),
+                None => None,
+            };
             match self
                 .apply_switch_target(
                     target_spec,

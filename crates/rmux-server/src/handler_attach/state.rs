@@ -250,6 +250,7 @@ impl ActiveAttachState {
         Ok(active.flags)
     }
 
+    #[cfg(test)]
     pub(in crate::handler) fn last_session_for_client(
         &self,
         attach_pid: u32,

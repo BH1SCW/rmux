@@ -332,6 +332,25 @@ impl RequestHandler {
             .and_then(|active| active.session_name.clone())
     }
 
+    pub(crate) async fn control_session_identity(
+        &self,
+        requester_pid: u32,
+    ) -> Option<(rmux_proto::SessionName, SessionId)> {
+        let state = self.state.lock().await;
+        let active_control = self.active_control.lock().await;
+        let active = active_control.by_pid.get(&requester_pid)?;
+        if active.closing.load(Ordering::SeqCst) {
+            return None;
+        }
+        let session_name = active.session_name.clone()?;
+        let session_id = active.session_id?;
+        state
+            .sessions
+            .session(&session_name)
+            .is_some_and(|session| session.id() == session_id)
+            .then_some((session_name, session_id))
+    }
+
     pub(crate) async fn is_control_client(&self, requester_pid: u32) -> bool {
         let active_control = self.active_control.lock().await;
         active_control.by_pid.contains_key(&requester_pid)
@@ -659,15 +678,6 @@ impl RequestHandler {
             .by_pid
             .get(&requester_pid)
             .map(|active| active.flags)
-    }
-
-    pub(crate) async fn control_last_session(
-        &self,
-        requester_pid: u32,
-    ) -> Option<rmux_proto::SessionName> {
-        self.control_last_session_identity(requester_pid)
-            .await
-            .map(|(session_name, _)| session_name)
     }
 
     pub(crate) async fn control_last_session_identity(
