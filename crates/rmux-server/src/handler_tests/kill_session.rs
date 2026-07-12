@@ -539,6 +539,11 @@ async fn kill_session_group_selectors_fail_closed_when_target_name_is_recreated(
     let alpha = create_quiet_kill_session(&handler, "kill-all-identity-alpha").await;
     let beta = create_quiet_kill_session(&handler, "kill-all-identity-beta").await;
     let gamma = create_quiet_kill_session(&handler, "kill-all-identity-gamma").await;
+    let beta_attach_pid = 41_001;
+    let (beta_control_tx, mut beta_control_rx) = mpsc::unbounded_channel();
+    let _beta_attach_id = handler
+        .register_attach(beta_attach_pid, beta.clone(), beta_control_tx)
+        .await;
     let pause = handler.install_kill_session_selection_identity_pause(alpha.clone());
 
     let kill_handler = handler.clone();
@@ -577,6 +582,22 @@ async fn kill_session_group_selectors_fail_closed_when_target_name_is_recreated(
     for session in [recreated, beta, gamma] {
         wait_for_session_state(&handler, session, true).await;
     }
+    while let Ok(control) = beta_control_rx.try_recv() {
+        assert!(
+            !matches!(control, AttachControl::Exited),
+            "fail-closed kill-session -a must not exit a surviving victim client"
+        );
+    }
+    assert_eq!(
+        handler
+            .active_attach
+            .lock()
+            .await
+            .by_pid
+            .get(&beta_attach_pid)
+            .map(|active| active.session_name.clone()),
+        Some(session_name("kill-all-identity-beta"))
+    );
 
     let handler = RequestHandler::new();
     let alpha = create_quiet_kill_session(&handler, "kill-group-identity-alpha").await;
@@ -604,6 +625,11 @@ async fn kill_session_group_selectors_fail_closed_when_target_name_is_recreated(
         .await;
     assert!(matches!(grouped, Response::NewSession(_)), "{grouped:?}");
     let keeper = create_quiet_kill_session(&handler, "kill-group-identity-keeper").await;
+    let beta_attach_pid = 41_002;
+    let (beta_control_tx, mut beta_control_rx) = mpsc::unbounded_channel();
+    let _beta_attach_id = handler
+        .register_attach(beta_attach_pid, beta.clone(), beta_control_tx)
+        .await;
     let pause = handler.install_kill_session_selection_identity_pause(alpha.clone());
 
     let kill_handler = handler.clone();
@@ -642,6 +668,157 @@ async fn kill_session_group_selectors_fail_closed_when_target_name_is_recreated(
     for session in [recreated, beta, keeper] {
         wait_for_session_state(&handler, session, true).await;
     }
+    while let Ok(control) = beta_control_rx.try_recv() {
+        assert!(
+            !matches!(control, AttachControl::Exited),
+            "fail-closed kill-session -g must not exit a surviving group client"
+        );
+    }
+    assert_eq!(
+        handler
+            .active_attach
+            .lock()
+            .await
+            .by_pid
+            .get(&beta_attach_pid)
+            .map(|active| active.session_name.clone()),
+        Some(session_name("kill-group-identity-beta"))
+    );
+}
+
+#[tokio::test]
+async fn kill_session_group_selectors_follow_a_renamed_victim_identity() {
+    let handler = RequestHandler::new();
+    let alpha = create_quiet_kill_session(&handler, "kill-all-rename-alpha").await;
+    let beta = create_quiet_kill_session(&handler, "kill-all-rename-beta").await;
+    let gamma = create_quiet_kill_session(&handler, "kill-all-rename-gamma").await;
+    let renamed = session_name("kill-all-rename-delta");
+    let beta_attach_pid = 41_003;
+    let (beta_control_tx, mut beta_control_rx) = mpsc::unbounded_channel();
+    let _beta_attach_id = handler
+        .register_attach(beta_attach_pid, beta.clone(), beta_control_tx)
+        .await;
+    let pause = handler.install_kill_session_selection_identity_pause(alpha.clone());
+
+    let kill_handler = handler.clone();
+    let kill_alpha = alpha.clone();
+    let kill_all_except = tokio::spawn(async move {
+        kill_handler
+            .handle(Request::KillSession(KillSessionRequest {
+                target: kill_alpha,
+                kill_all_except_target: true,
+                clear_alerts: false,
+                kill_group: false,
+            }))
+            .await
+    });
+
+    pause.reached.notified().await;
+    let rename = handler
+        .handle(Request::RenameSession(RenameSessionRequest {
+            target: beta,
+            new_name: renamed.clone(),
+        }))
+        .await;
+    assert!(matches!(rename, Response::RenameSession(_)), "{rename:?}");
+    pause.release.notify_one();
+
+    let response = kill_all_except.await.expect("kill task joins");
+    assert!(matches!(response, Response::KillSession(_)), "{response:?}");
+    wait_for_session_state(&handler, alpha, true).await;
+    wait_for_session_state(&handler, renamed, false).await;
+    wait_for_session_state(&handler, gamma, false).await;
+    let mut beta_exited = false;
+    while let Ok(control) = beta_control_rx.try_recv() {
+        beta_exited |= matches!(control, AttachControl::Exited);
+    }
+    assert!(
+        beta_exited,
+        "kill-session -a must exit the renamed victim client"
+    );
+    assert!(!handler
+        .active_attach
+        .lock()
+        .await
+        .by_pid
+        .contains_key(&beta_attach_pid));
+
+    let handler = RequestHandler::new();
+    let alpha = create_quiet_kill_session(&handler, "kill-group-rename-alpha").await;
+    let beta = session_name("kill-group-rename-beta");
+    let grouped = handler
+        .handle(Request::NewSessionExt(Box::new(NewSessionExtRequest {
+            session_name: Some(beta.clone()),
+            working_directory: None,
+            detached: true,
+            size: None,
+            environment: None,
+            group_target: Some(alpha.clone()),
+            attach_if_exists: false,
+            detach_other_clients: false,
+            kill_other_clients: false,
+            flags: None,
+            window_name: None,
+            print_session_info: false,
+            print_format: None,
+            command: None,
+            process_command: None,
+            client_environment: None,
+            skip_environment_update: false,
+        })))
+        .await;
+    assert!(matches!(grouped, Response::NewSession(_)), "{grouped:?}");
+    let keeper = create_quiet_kill_session(&handler, "kill-group-rename-keeper").await;
+    let renamed = session_name("kill-group-rename-delta");
+    let beta_attach_pid = 41_004;
+    let (beta_control_tx, mut beta_control_rx) = mpsc::unbounded_channel();
+    let _beta_attach_id = handler
+        .register_attach(beta_attach_pid, beta.clone(), beta_control_tx)
+        .await;
+    let pause = handler.install_kill_session_selection_identity_pause(alpha.clone());
+
+    let kill_handler = handler.clone();
+    let kill_alpha = alpha.clone();
+    let kill_group = tokio::spawn(async move {
+        kill_handler
+            .handle(Request::KillSession(KillSessionRequest {
+                target: kill_alpha,
+                kill_all_except_target: false,
+                clear_alerts: false,
+                kill_group: true,
+            }))
+            .await
+    });
+
+    pause.reached.notified().await;
+    let rename = handler
+        .handle(Request::RenameSession(RenameSessionRequest {
+            target: beta,
+            new_name: renamed.clone(),
+        }))
+        .await;
+    assert!(matches!(rename, Response::RenameSession(_)), "{rename:?}");
+    pause.release.notify_one();
+
+    let response = kill_group.await.expect("kill task joins");
+    assert!(matches!(response, Response::KillSession(_)), "{response:?}");
+    wait_for_session_state(&handler, alpha, false).await;
+    wait_for_session_state(&handler, renamed, false).await;
+    wait_for_session_state(&handler, keeper, true).await;
+    let mut beta_exited = false;
+    while let Ok(control) = beta_control_rx.try_recv() {
+        beta_exited |= matches!(control, AttachControl::Exited);
+    }
+    assert!(
+        beta_exited,
+        "kill-session -g must exit the renamed group client"
+    );
+    assert!(!handler
+        .active_attach
+        .lock()
+        .await
+        .by_pid
+        .contains_key(&beta_attach_pid));
 }
 
 async fn wait_for_session_state(

@@ -75,11 +75,11 @@ pub(in crate::handler) struct KillSessionSelectionIdentityPause {
 
 #[cfg(test)]
 static KILL_SESSION_SELECTION_IDENTITY_PAUSE: std::sync::Mutex<
-    Option<(
+    Vec<(
         SessionName,
         std::sync::Arc<KillSessionSelectionIdentityPause>,
     )>,
-> = std::sync::Mutex::new(None);
+> = std::sync::Mutex::new(Vec::new());
 
 use client_environment::{
     new_session_client_environment, new_session_raw_client_environment,
@@ -106,10 +106,11 @@ impl RequestHandler {
         session_name: SessionName,
     ) -> std::sync::Arc<KillSessionSelectionIdentityPause> {
         let pause = std::sync::Arc::new(KillSessionSelectionIdentityPause::default());
-        *KILL_SESSION_SELECTION_IDENTITY_PAUSE
+        let mut pauses = KILL_SESSION_SELECTION_IDENTITY_PAUSE
             .lock()
-            .expect("kill-session selection identity pause lock") =
-            Some((session_name, pause.clone()));
+            .expect("kill-session selection identity pause lock");
+        pauses.retain(|(paused_session, _)| paused_session != &session_name);
+        pauses.push((session_name, pause.clone()));
         pause
     }
 
@@ -121,9 +122,10 @@ impl RequestHandler {
         let pause = KILL_SESSION_SELECTION_IDENTITY_PAUSE
             .lock()
             .expect("kill-session selection identity pause lock")
-            .as_ref()
+            .iter()
             .filter(|(paused_session, _)| paused_session == session_name)
-            .map(|(_, pause)| pause.clone());
+            .map(|(_, pause)| pause.clone())
+            .next();
         let Some(pause) = pause else {
             return;
         };
@@ -132,11 +134,9 @@ impl RequestHandler {
         let mut installed = KILL_SESSION_SELECTION_IDENTITY_PAUSE
             .lock()
             .expect("kill-session selection identity pause lock");
-        if installed.as_ref().is_some_and(|(paused_session, current)| {
-            paused_session == session_name && std::sync::Arc::ptr_eq(current, &pause)
-        }) {
-            *installed = None;
-        }
+        installed.retain(|(paused_session, current)| {
+            paused_session != session_name || !std::sync::Arc::ptr_eq(current, &pause)
+        });
     }
 
     #[cfg(test)]
@@ -975,8 +975,14 @@ impl RequestHandler {
                 .await;
         }
 
-        let sessions_to_remove = {
-            let state = self.state.lock().await;
+        let (
+            response,
+            queued_lifecycle_events,
+            removed_pane_ids,
+            removed_sessions,
+            resize_window_ids,
+        ) = {
+            let mut state = self.state.lock().await;
             if state
                 .sessions
                 .session(&session_name)
@@ -986,8 +992,7 @@ impl RequestHandler {
                     error: RmuxError::SessionNotFound(session_name.to_string()),
                 });
             }
-
-            if request.kill_all_except_target {
+            let sessions_to_remove = if request.kill_all_except_target {
                 let mut sessions = state
                     .sessions
                     .iter()
@@ -1010,22 +1015,7 @@ impl RequestHandler {
                     .collect()
             } else {
                 vec![(session_name.clone(), selected_session_id)]
-            }
-        };
-
-        for (session_name, session_id) in &sessions_to_remove {
-            self.exit_attached_session_identity(session_name, *session_id)
-                .await;
-        }
-
-        let (
-            response,
-            queued_lifecycle_events,
-            removed_pane_ids,
-            removed_sessions,
-            resize_window_ids,
-        ) = {
-            let mut state = self.state.lock().await;
+            };
             let mut queued_events = Vec::new();
             let mut removed_pane_ids = Vec::new();
             let mut removed_sessions: Vec<(SessionName, SessionId)> = Vec::new();
@@ -1129,6 +1119,11 @@ impl RequestHandler {
                 removed_window_ids,
             )
         };
+
+        for (removed_session_name, removed_session_id) in &removed_sessions {
+            self.exit_attached_session_identity(removed_session_name, *removed_session_id)
+                .await;
+        }
 
         #[cfg(test)]
         self.pause_before_kill_session_web_prune(&removed_sessions)
