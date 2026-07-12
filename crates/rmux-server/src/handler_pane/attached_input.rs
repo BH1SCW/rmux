@@ -22,9 +22,12 @@ use super::pane_io_encoding::{
     write_windows_console_input_action_to_target_io, PaneConsoleInputWrite,
     WindowsConsoleInputAction,
 };
-use super::pane_prompt_input::{decode_prompt_input_event, is_extended_key_prefix};
+use super::pane_prompt_input::{
+    decode_prompt_input_event, is_extended_key_prefix, prompt_text_prefix_len,
+};
 use super::{io_other, resolve_input_target, AttachedKeyDispatch};
 use crate::client_flags::ClientFlags;
+use crate::handler::overlay_support::AttachedOverlayInput;
 use crate::input_keys::{decode_extended_key, decode_mouse, ExtendedKeyDecode, MouseDecode};
 use crate::key_table::{decode_attached_key, AttachedKeyDecode};
 use crate::mouse::{classify_mouse_events, layout_for_session, ClassifiedMouseEvent};
@@ -244,13 +247,12 @@ impl RequestHandler {
         Ok(false)
     }
 
-    #[async_recursion::async_recursion]
     async fn handle_attached_prompt_input(
         &self,
         attach_pid: u32,
         pending_input: &mut Vec<u8>,
         bytes: &[u8],
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<Vec<u8>>> {
         // Overlays that decode input as keys (the command prompt here,
         // mode-tree, display-panes, no-job popups) treat a paste as literal
         // text. Strip embedded bracketed-paste markers before decoding —
@@ -267,38 +269,69 @@ impl RequestHandler {
         pending_input.clear();
         pending_input.extend_from_slice(&scrubbed);
         let mut deferred_refresh = false;
+        let mut offset = 0;
+        let mut try_batched_text = true;
 
-        loop {
-            let Some((event, consumed)) = decode_prompt_input_event(pending_input) else {
+        while offset < pending_input.len() {
+            let slice = &pending_input[offset..];
+            if try_batched_text {
+                let text_len = prompt_text_prefix_len(slice);
+                if text_len > 0 {
+                    let text = std::str::from_utf8(&slice[..text_len])
+                        .expect("prompt text prefix is valid UTF-8");
+                    match self
+                        .try_handle_prompt_text_deferred_refresh(
+                            attach_pid,
+                            text,
+                            &mut deferred_refresh,
+                        )
+                        .await
+                    {
+                        Ok(true) => {
+                            offset += text_len;
+                            continue;
+                        }
+                        Ok(false) => try_batched_text = false,
+                        Err(error) => {
+                            pending_input.drain(..offset);
+                            return Err(io_other(error));
+                        }
+                    }
+                }
+            }
+
+            let slice = &pending_input[offset..];
+            let Some((event, consumed)) = decode_prompt_input_event(slice) else {
+                pending_input.drain(..offset);
                 if deferred_refresh {
                     self.flush_attached_prompt_refresh(attach_pid)
                         .await
                         .map_err(io_other)?;
                 }
                 retain_partial_attached_control_input("prompt input", pending_input)?;
-                return Ok(());
+                return Ok(None);
             };
-            pending_input.drain(..consumed);
-            self.handle_prompt_event_deferred_refresh(attach_pid, event, &mut deferred_refresh)
+            offset += consumed;
+            if let Err(error) = self
+                .handle_prompt_event_deferred_refresh(attach_pid, event, &mut deferred_refresh)
                 .await
-                .map_err(io_other)?;
+            {
+                pending_input.drain(..offset);
+                return Err(io_other(error));
+            }
             if !self.prompt_active(attach_pid).await {
                 break;
             }
         }
 
+        pending_input.drain(..offset);
         if deferred_refresh && self.prompt_active(attach_pid).await {
             self.flush_attached_prompt_refresh(attach_pid)
                 .await
                 .map_err(io_other)?;
         }
 
-        if !pending_input.is_empty() {
-            let remaining = std::mem::take(pending_input);
-            Box::pin(self.handle_attached_live_input(attach_pid, pending_input, &remaining))
-                .await?;
-        }
-        Ok(())
+        Ok((!pending_input.is_empty()).then(|| std::mem::take(pending_input)))
     }
 
     async fn handle_attached_mode_tree_input(
@@ -306,7 +339,7 @@ impl RequestHandler {
         attach_pid: u32,
         pending_input: &mut Vec<u8>,
         bytes: &[u8],
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<Vec<u8>>> {
         // See `handle_attached_prompt_input` for the paste-marker strip
         // rationale — mode-tree also decodes input as keys. Strip the
         // concatenated buffer so a marker straddling pending_input / bytes
@@ -336,7 +369,7 @@ impl RequestHandler {
                     MouseDecode::Partial => {
                         pending_input.drain(..offset);
                         retain_partial_attached_control_input("mode-tree mouse", pending_input)?;
-                        return Ok(());
+                        return Ok(None);
                     }
                     MouseDecode::Invalid => {
                         offset += 1;
@@ -371,7 +404,7 @@ impl RequestHandler {
                             "mode-tree extended key",
                             pending_input,
                         )?;
-                        return Ok(());
+                        return Ok(None);
                     }
                     ExtendedKeyDecode::Invalid => {}
                 }
@@ -390,7 +423,7 @@ impl RequestHandler {
                 AttachedKeyDecode::Partial => {
                     pending_input.drain(..offset);
                     retain_partial_attached_control_input("mode-tree attached key", pending_input)?;
-                    return Ok(());
+                    return Ok(None);
                 }
                 AttachedKeyDecode::Invalid => {
                     let Some((event, consumed)) = decode_prompt_input_event(slice) else {
@@ -399,7 +432,7 @@ impl RequestHandler {
                             "mode-tree prompt input",
                             pending_input,
                         )?;
-                        return Ok(());
+                        return Ok(None);
                     };
                     offset += consumed;
                     let _ = self
@@ -414,12 +447,7 @@ impl RequestHandler {
         }
 
         pending_input.drain(..offset);
-        if !pending_input.is_empty() {
-            let remaining = std::mem::take(pending_input);
-            Box::pin(self.handle_attached_live_input(attach_pid, pending_input, &remaining))
-                .await?;
-        }
-        Ok(())
+        Ok((!pending_input.is_empty()).then(|| std::mem::take(pending_input)))
     }
 
     async fn handle_attached_live_mouse(
@@ -632,7 +660,68 @@ impl RequestHandler {
             return Ok(false);
         }
 
+        if pending_input.first() == Some(&b'\x1b') && self.overlay_active(attach_pid).await {
+            return match self
+                .flush_attached_overlay_escape_input(attach_pid, pending_input)
+                .await?
+            {
+                AttachedOverlayInput::Consumed => Ok(false),
+                AttachedOverlayInput::Reroute(bytes) => {
+                    self.handle_attached_live_input_inner(attach_pid, pending_input, &bytes)
+                        .await
+                }
+            };
+        }
+
+        if pending_input.first() == Some(&b'\x1b') && self.mode_tree_active(attach_pid).await {
+            pending_input.drain(..1);
+            let escape = key_string_lookup_string("Escape")
+                .ok_or_else(|| io_other("Escape key is unavailable"))?;
+            self.handle_attached_mode_tree_key_or_prefix(
+                attach_pid,
+                escape,
+                PromptInputEvent::Escape,
+            )
+            .await?;
+            return if pending_input.is_empty() {
+                Ok(false)
+            } else {
+                let remaining = std::mem::take(pending_input);
+                self.handle_attached_live_input_inner(attach_pid, pending_input, &remaining)
+                    .await
+            };
+        }
+
         let bytes = std::mem::take(pending_input);
+        if bytes.first() == Some(&b'\x1b') {
+            let target = self
+                .attached_input_target(attach_pid)
+                .await
+                .map_err(io_other)?;
+            let consumed_by_mode = if self
+                .target_is_in_clock_mode(&target)
+                .await
+                .map_err(io_other)?
+            {
+                self.exit_clock_mode(&target).await.map_err(io_other)?
+            } else {
+                self.handle_attached_copy_mode_key_event(
+                    attach_pid,
+                    target,
+                    PromptInputEvent::Escape,
+                )
+                .await
+                .map_err(io_other)?
+            };
+            if consumed_by_mode {
+                return if let Some(remaining) = bytes.get(1..).filter(|bytes| !bytes.is_empty()) {
+                    self.handle_attached_live_input_inner(attach_pid, pending_input, remaining)
+                        .await
+                } else {
+                    Ok(false)
+                };
+            }
+        }
         self.write_attached_bytes(attach_pid, &bytes).await?;
         pending_input.clear();
         Ok(true)
@@ -687,6 +776,21 @@ impl RequestHandler {
         Ok(mode)
     }
 
+    #[cfg(test)]
+    pub(crate) async fn start_attached_input_capture_for_test(&self, target: &PaneTarget) {
+        let state = self.state.lock().await;
+        state.start_pane_input_capture_for_test(target);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn attached_input_capture_for_test(
+        &self,
+        target: &PaneTarget,
+    ) -> Option<Vec<u8>> {
+        let state = self.state.lock().await;
+        state.pane_input_capture_for_test(target)
+    }
+
     pub(in crate::handler) async fn attached_last_mouse_event(
         &self,
         attach_pid: u32,
@@ -698,7 +802,7 @@ impl RequestHandler {
             .and_then(|active| active.mouse.current_event.as_ref().map(|event| event.raw))
     }
 
-    async fn attached_backspace_byte(&self) -> Option<u8> {
+    pub(in crate::handler) async fn attached_backspace_byte(&self) -> Option<u8> {
         let state = self.state.lock().await;
         state
             .options

@@ -1,7 +1,7 @@
 use rmux_core::{
     command_parser::{CommandArgument, CommandParseError, ParsedCommand, ParsedCommands},
     command_queue::CommandQueue,
-    LifecycleEvent, PaneGeometry, ENVIRON_HIDDEN,
+    LifecycleEvent, PaneGeometry, PaneId, ENVIRON_HIDDEN,
 };
 use rmux_proto::request::Request;
 use rmux_proto::{
@@ -485,6 +485,13 @@ impl RequestHandler {
                     Request::RunShell(request) => request.target.clone(),
                     _ => None,
                 };
+                let explicit_target_run_shell = match explicit_target_run_shell {
+                    Some(target) => self
+                        .pane_id_for_slot_target(&target)
+                        .await
+                        .map(|pane_id| (target, pane_id)),
+                    None => None,
+                };
                 let request = apply_queue_context_to_request(request, context);
                 let request = crate::server_access::apply_access_policy(request, can_write)?;
                 let request_for_hooks = request.clone();
@@ -495,14 +502,18 @@ impl RequestHandler {
                     context.client_name.clone(),
                 ))
                 .await;
-                let targeted_output_delivered = if let Some(target) =
-                    explicit_target_run_shell.as_ref()
-                {
-                    self.deliver_targeted_run_shell_output(requester_pid, target, &outcome.response)
+                let targeted_output_delivered =
+                    if let Some((target, pane_id)) = explicit_target_run_shell.as_ref() {
+                        self.deliver_targeted_run_shell_output(
+                            requester_pid,
+                            target,
+                            *pane_id,
+                            &outcome.response,
+                        )
                         .await
-                } else {
-                    false
-                };
+                    } else {
+                        false
+                    };
                 let inline_hook_names = inline_hooks
                     .iter()
                     .map(|pending| pending.hook)
@@ -607,13 +618,17 @@ impl RequestHandler {
         &self,
         requester_pid: u32,
         target: &PaneTarget,
+        pane_id: PaneId,
         response: &Response,
     ) -> bool {
         let Response::RunShell(response) = response else {
             return false;
         };
         let Some(output) = response.command_output() else {
-            return true;
+            return self
+                .current_target_for_stable_pane(pane_id, Some(target.session_name()))
+                .await
+                .is_some();
         };
         let message = String::from_utf8_lossy(output.stdout())
             .trim_end_matches(['\r', '\n'])
@@ -622,8 +637,9 @@ impl RequestHandler {
             return true;
         }
         matches!(
-            self.handle_display_message(
+            self.handle_display_message_for_stable_pane(
                 requester_pid,
+                pane_id,
                 DisplayMessageRequest {
                     target: Some(Target::Pane(target.clone())),
                     print: false,
@@ -634,6 +650,16 @@ impl RequestHandler {
             .await,
             Response::DisplayMessage(_)
         )
+    }
+
+    async fn pane_id_for_slot_target(&self, target: &PaneTarget) -> Option<PaneId> {
+        let state = self.state.lock().await;
+        state
+            .sessions
+            .session(target.session_name())
+            .and_then(|session| {
+                session.pane_id_in_window(target.window_index(), target.pane_index())
+            })
     }
 
     async fn apply_parse_time_assignments(

@@ -196,6 +196,7 @@ impl RequestHandler {
                 tracing::debug!(?response, "unexpected lease reaper response");
             }
         }
+        self.refresh_hook_identity_aliases().await;
     }
 }
 

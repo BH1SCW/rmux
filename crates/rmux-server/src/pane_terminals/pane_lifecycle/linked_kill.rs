@@ -15,6 +15,18 @@ struct LinkedWindowRemoval {
     destroy_session: bool,
 }
 
+pub(in crate::pane_terminals) struct LinkedWindowTransferRemovalPlan {
+    direct_slots: Vec<WindowLinkSlot>,
+    removals: Vec<LinkedWindowRemoval>,
+}
+
+pub(in crate::pane_terminals) struct DestroyedLinkedSessionRuntime {
+    session_name: SessionName,
+    session_id: u32,
+    current_runtime_owner: Option<SessionName>,
+    next_runtime_owner: Option<SessionName>,
+}
+
 struct LinkedKillSnapshot {
     sessions: SessionStore,
     options: rmux_core::OptionStore,
@@ -85,8 +97,8 @@ impl HandlerState {
         };
         let mut removed_outputs = self.remove_pane_outputs(&runtime_session_name, &[pane_id]);
 
-        let commit = self.commit_linked_window_removals(&direct_slots, &removals);
-        let destroyed_sessions = match commit {
+        let commit = self.commit_linked_window_removals(&direct_slots, &removals, false, true);
+        let destroyed_runtime_plans = match commit {
             Ok(destroyed_sessions) => destroyed_sessions,
             Err(error) => {
                 snapshot.restore(self);
@@ -110,9 +122,13 @@ impl HandlerState {
         removed_outputs.abort_output_readers();
         terminate_removed_terminals(&mut removed_terminals);
         self.remove_pane_lifecycle(pane_id);
-        for (destroyed_session, _) in &destroyed_sessions {
-            self.remove_destroyed_linked_session_runtime(destroyed_session);
+        for destroyed in &destroyed_runtime_plans {
+            self.remove_destroyed_linked_session_runtime(&destroyed.session_name);
         }
+        let destroyed_sessions = destroyed_runtime_plans
+            .into_iter()
+            .map(|destroyed| (destroyed.session_name, destroyed.session_id))
+            .collect::<Vec<_>>();
 
         let affected_sessions = removals
             .iter()
@@ -145,7 +161,9 @@ impl HandlerState {
         &mut self,
         direct_slots: &[WindowLinkSlot],
         removals: &[LinkedWindowRemoval],
-    ) -> Result<Vec<(SessionName, u32)>, RmuxError> {
+        allow_already_removed_windows: bool,
+        synchronize_survivors: bool,
+    ) -> Result<Vec<DestroyedLinkedSessionRuntime>, RmuxError> {
         for slot in direct_slots {
             let _ = self.detach_window_link_slot(&slot.session_name, slot.window_index);
         }
@@ -157,29 +175,100 @@ impl HandlerState {
                 WindowTarget::with_window(removal.session_name.clone(), removal.window_index);
             self.clear_auto_named_window(&removal.session_name, removal.window_index);
             if removal.destroy_session {
+                let current_runtime_owner = self.sessions.runtime_owner(&removal.session_name);
+                let next_runtime_owner = self
+                    .sessions
+                    .runtime_owner_transfer_target(&removal.session_name);
                 let removed = self.sessions.remove_session(&removal.session_name)?;
                 let _ = self.options.remove_session(&removal.session_name);
                 let _ = self.environment.remove_session(&removal.session_name);
                 let _ = self.hooks.remove_session(&removal.session_name);
-                destroyed_sessions.push((removal.session_name.clone(), removed.id().as_u32()));
+                destroyed_sessions.push(DestroyedLinkedSessionRuntime {
+                    session_name: removal.session_name.clone(),
+                    session_id: removed.id().as_u32(),
+                    current_runtime_owner,
+                    next_runtime_owner,
+                });
             } else {
-                self.sessions
+                let session = self
+                    .sessions
                     .session_mut(&removal.session_name)
-                    .ok_or_else(|| session_not_found(&removal.session_name))?
-                    .remove_window(removal.window_index)?;
+                    .ok_or_else(|| session_not_found(&removal.session_name))?;
+                if session.window_at(removal.window_index).is_some() {
+                    session.remove_window(removal.window_index)?;
+                } else if !allow_already_removed_windows {
+                    return Err(RmuxError::invalid_target(
+                        window_target.to_string(),
+                        "window index does not exist in linked session",
+                    ));
+                }
                 let _ = self.options.remove_window(&window_target);
                 let _ = self.hooks.remove_window(&window_target);
                 surviving_sessions.push(removal.session_name.clone());
             }
         }
 
-        surviving_sessions.sort_by(|left, right| left.as_str().cmp(right.as_str()));
-        surviving_sessions.dedup();
-        for surviving_session in surviving_sessions {
-            self.synchronize_session_group_from(&surviving_session)?;
-            self.sync_pane_lifecycle_dimensions_for_session(&surviving_session);
+        if synchronize_survivors {
+            surviving_sessions.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+            surviving_sessions.dedup();
+            for surviving_session in surviving_sessions {
+                self.synchronize_session_group_from(&surviving_session)?;
+                self.sync_pane_lifecycle_dimensions_for_session(&surviving_session);
+            }
         }
         Ok(destroyed_sessions)
+    }
+
+    pub(in crate::pane_terminals) fn linked_last_pane_transfer_removal_plan(
+        &self,
+        target: &PaneTarget,
+        pane_id: PaneId,
+    ) -> Result<Option<LinkedWindowTransferRemovalPlan>, RmuxError> {
+        let session = self
+            .sessions
+            .session(target.session_name())
+            .ok_or_else(|| session_not_found(target.session_name()))?;
+        let window = session.window_at(target.window_index()).ok_or_else(|| {
+            RmuxError::invalid_target(
+                format!("{}:{}", target.session_name(), target.window_index()),
+                "window index does not exist in linked session",
+            )
+        })?;
+        if window.pane_count() != 1 || window.panes().first().map(|pane| pane.id()) != Some(pane_id)
+        {
+            return Ok(None);
+        }
+        if self.window_link_count(target.session_name(), target.window_index()) <= 1 {
+            return Ok(None);
+        }
+
+        let direct_slots = self.window_link_slots_for(target.session_name(), target.window_index());
+        let removals = linked_window_removals(self, &direct_slots, pane_id)?;
+        Ok(Some(LinkedWindowTransferRemovalPlan {
+            direct_slots,
+            removals,
+        }))
+    }
+
+    pub(in crate::pane_terminals) fn commit_linked_last_pane_transfer_removal(
+        &mut self,
+        plan: LinkedWindowTransferRemovalPlan,
+    ) -> Result<Vec<DestroyedLinkedSessionRuntime>, RmuxError> {
+        self.commit_linked_window_removals(&plan.direct_slots, &plan.removals, true, false)
+    }
+
+    pub(in crate::pane_terminals) fn finish_destroyed_linked_session_transfers(
+        &mut self,
+        destroyed_sessions: Vec<DestroyedLinkedSessionRuntime>,
+    ) -> Result<(), RmuxError> {
+        for destroyed in destroyed_sessions {
+            self.remove_session_terminals(
+                &destroyed.session_name,
+                destroyed.current_runtime_owner.as_ref(),
+                destroyed.next_runtime_owner.as_ref(),
+            )?;
+        }
+        Ok(())
     }
 
     fn remove_destroyed_linked_session_runtime(&mut self, session_name: &SessionName) {

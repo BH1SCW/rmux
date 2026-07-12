@@ -229,3 +229,192 @@ async fn rename_session_resolves_unique_prefix_targets() {
         Response::HasSession(rmux_proto::HasSessionResponse { exists: true })
     );
 }
+
+#[tokio::test]
+async fn rename_session_rekeys_timers_before_reused_source_name_can_arm_new_ones() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("rename-timer-alpha");
+    let beta = session_name("rename-timer-beta");
+    let monitor = handler
+        .handle(Request::SetOption(SetOptionRequest {
+            scope: ScopeSelector::Global,
+            option: OptionName::MonitorSilence,
+            value: "60".to_owned(),
+            mode: SetOptionMode::Replace,
+        }))
+        .await;
+    assert!(matches!(monitor, Response::SetOption(_)), "{monitor:?}");
+    let created = handler
+        .handle(Request::NewSession(NewSessionRequest {
+            session_name: alpha.clone(),
+            detached: true,
+            size: None,
+            environment: None,
+        }))
+        .await;
+    assert!(matches!(created, Response::NewSession(_)), "{created:?}");
+    let old_target = rmux_proto::WindowTarget::with_window(alpha.clone(), 0);
+    let old_snapshot = handler
+        .silence_timer_snapshot_for_test(&old_target)
+        .expect("old alpha timer is armed");
+
+    let active_control = handler.active_control.lock().await;
+    let rename_handler = handler.clone();
+    let rename_alpha = alpha.clone();
+    let rename_beta = beta.clone();
+    let rename = tokio::spawn(async move {
+        rename_handler
+            .handle(Request::RenameSession(RenameSessionRequest {
+                target: rename_alpha,
+                new_name: rename_beta,
+            }))
+            .await
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let renamed_in_model = {
+            let state = handler.state.lock().await;
+            state.sessions.contains_session(&beta) && !state.sessions.contains_session(&alpha)
+        };
+        if renamed_in_model {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "rename did not reach the control-session wait"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    let recreate_handler = handler.clone();
+    let recreate_alpha = alpha.clone();
+    let recreate = tokio::spawn(async move {
+        recreate_handler
+            .handle(Request::NewSession(NewSessionRequest {
+                session_name: recreate_alpha,
+                detached: true,
+                size: None,
+                environment: None,
+            }))
+            .await
+    });
+    let new_alpha_snapshot = loop {
+        if let Some(snapshot) = handler.silence_timer_snapshot_for_test(&old_target) {
+            break snapshot;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "reused alpha did not arm its timer before control refresh"
+        );
+        tokio::task::yield_now().await;
+    };
+    drop(active_control);
+
+    let recreated = recreate.await.expect("new alpha task joins");
+    assert!(
+        matches!(recreated, Response::NewSession(_)),
+        "{recreated:?}"
+    );
+    let renamed = rename.await.expect("rename task joins");
+    assert!(matches!(renamed, Response::RenameSession(_)), "{renamed:?}");
+    assert_eq!(
+        handler.silence_timer_snapshot_for_test(&old_target),
+        Some(new_alpha_snapshot),
+        "late rename cleanup must not cancel the reused name's timer"
+    );
+    assert_eq!(
+        handler
+            .silence_timer_snapshot_for_test(&rmux_proto::WindowTarget::with_window(beta, 0))
+            .expect("renamed session timer follows beta")
+            .1,
+        old_snapshot.1,
+        "rename must preserve the old session's absolute silence deadline"
+    );
+}
+
+#[tokio::test]
+async fn stale_timer_expiry_and_cancel_fail_closed_after_session_name_reuse() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("timer-aba-alpha");
+    let monitor = handler
+        .handle(Request::SetOption(SetOptionRequest {
+            scope: ScopeSelector::Global,
+            option: OptionName::MonitorSilence,
+            value: "60".to_owned(),
+            mode: SetOptionMode::Replace,
+        }))
+        .await;
+    assert!(matches!(monitor, Response::SetOption(_)), "{monitor:?}");
+    let created = handler
+        .handle(Request::NewSession(NewSessionRequest {
+            session_name: alpha.clone(),
+            detached: true,
+            size: None,
+            environment: None,
+        }))
+        .await;
+    assert!(matches!(created, Response::NewSession(_)), "{created:?}");
+    let target = rmux_proto::WindowTarget::with_window(alpha.clone(), 0);
+    let old_identity = handler
+        .silence_timer_identity_for_test(&target)
+        .expect("old incarnation timer identity exists");
+
+    let killed = handler
+        .handle(Request::KillSession(KillSessionRequest {
+            target: alpha.clone(),
+            kill_all_except_target: false,
+            kill_group: false,
+            clear_alerts: false,
+        }))
+        .await;
+    assert!(matches!(killed, Response::KillSession(_)), "{killed:?}");
+    let recreated = handler
+        .handle(Request::NewSession(NewSessionRequest {
+            session_name: alpha.clone(),
+            detached: true,
+            size: None,
+            environment: None,
+        }))
+        .await;
+    assert!(
+        matches!(recreated, Response::NewSession(_)),
+        "{recreated:?}"
+    );
+    let new_identity = handler
+        .silence_timer_identity_for_test(&target)
+        .expect("new incarnation timer identity exists");
+    assert_ne!(old_identity.0, new_identity.0, "SessionId must change");
+
+    handler
+        .expire_silence_timer_for_test(
+            target.clone(),
+            old_identity.0,
+            old_identity.1,
+            old_identity.2,
+        )
+        .await;
+    assert_eq!(
+        handler.silence_timer_identity_for_test(&target),
+        Some(new_identity),
+        "stale expiry must not claim the new incarnation's timer"
+    );
+    {
+        let state = handler.state.lock().await;
+        assert!(
+            state
+                .sessions
+                .session(&alpha)
+                .expect("new alpha exists")
+                .winlink_alert_flags(0)
+                .is_empty(),
+            "stale expiry must not alert the reused session name"
+        );
+    }
+
+    handler.cancel_session_silence_timers(&alpha).await;
+    assert_eq!(
+        handler.silence_timer_identity_for_test(&target),
+        Some(new_identity),
+        "late retired-session cancellation must preserve current SessionId timers"
+    );
+}

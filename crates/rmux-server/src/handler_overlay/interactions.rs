@@ -12,7 +12,6 @@ use super::menu::{
 };
 use super::mouse::{popup_handle_mouse, PopupMouseOutcome};
 use super::state::ClientOverlayState;
-use super::support::decode_prompt_key_guess;
 use crate::handler_support::attached_client_required;
 use crate::input_keys::{encode_mouse_event, MouseForwardEvent};
 use crate::renderer::OverlayRect;
@@ -280,12 +279,7 @@ impl RequestHandler {
         if bytes.is_empty() {
             return Ok(true);
         }
-        if (bytes == b"\x1b"
-            || bytes == b"\x03"
-            || matches!(
-                decode_prompt_key_guess(bytes),
-                Some(PromptInputEvent::Escape | PromptInputEvent::Ctrl('c'))
-            ))
+        if (bytes == b"\x1b" || bytes == b"\x03")
             && ((!popup.close_on_exit && !popup.close_on_zero_exit) || popup.no_job)
         {
             self.clear_interactive_overlay(attach_pid, true)

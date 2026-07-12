@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use rmux_core::{EnvironmentStore, PaneId, Session};
+use rmux_core::{AlertFlags, EnvironmentStore, PaneId, Session};
 use rmux_proto::{
     LinkWindowRequest, MoveWindowResponse, RmuxError, SessionName, SwapWindowResponse, WindowTarget,
 };
@@ -8,12 +8,6 @@ use rmux_proto::{
 use crate::pane_terminals::{WindowLinkGroup, WindowLinkSlot};
 
 use super::super::{session_not_found, window_pane_ids, HandlerState};
-
-pub(super) struct DetachedWindowLinkRuntimeTransfer {
-    source_runtime: SessionName,
-    destination_runtime: SessionName,
-    pane_ids: Vec<PaneId>,
-}
 
 impl HandlerState {
     pub(super) fn swap_window_across_sessions(
@@ -57,6 +51,8 @@ impl HandlerState {
                     "window index does not exist in session",
                 )
             })?;
+        let source_alert_flags = previous_source_session.winlink_alert_flags(source.window_index());
+        let target_alert_flags = previous_target_session.winlink_alert_flags(target.window_index());
         let source_pane_ids = window_pane_ids(
             &previous_source_session,
             &source_session_name,
@@ -85,6 +81,20 @@ impl HandlerState {
             .session_mut(&target_session_name)
             .ok_or_else(|| session_not_found(&target_session_name))?
             .replace_window(target.window_index(), source_window)?;
+        replace_winlink_alert_flags(
+            self.sessions
+                .session_mut(&source_session_name)
+                .expect("validated swap source session exists"),
+            source.window_index(),
+            target_alert_flags,
+        );
+        replace_winlink_alert_flags(
+            self.sessions
+                .session_mut(&target_session_name)
+                .expect("validated swap target session exists"),
+            target.window_index(),
+            source_alert_flags,
+        );
         self.options.swap_window_overrides(&source, &target);
         self.hooks.swap_window_hooks(&source, &target);
         self.swap_window_link_slots_between(
@@ -352,6 +362,7 @@ impl HandlerState {
                     "window index does not exist in session",
                 )
             })?;
+        let source_alert_flags = previous_source_session.winlink_alert_flags(source.window_index());
         let target_exists = previous_target_session
             .window_at(target.window_index())
             .is_some();
@@ -434,6 +445,13 @@ impl HandlerState {
                 .ok_or_else(|| session_not_found(&target_session_name))?
                 .insert_existing_window(target.window_index(), source_window)?;
         }
+        replace_winlink_alert_flags(
+            self.sessions
+                .session_mut(&target_session_name)
+                .expect("validated move target session exists"),
+            target.window_index(),
+            source_alert_flags,
+        );
 
         if !source_was_last_window {
             let source_removal_result = self
@@ -661,60 +679,6 @@ impl HandlerState {
         })
     }
 
-    pub(super) fn transfer_detached_window_link_runtime(
-        &mut self,
-        source_runtime: &SessionName,
-        survivor_slot: &WindowLinkSlot,
-        pane_ids: &[PaneId],
-    ) -> Result<Option<DetachedWindowLinkRuntimeTransfer>, RmuxError> {
-        let destination_runtime = self.runtime_session_name(&survivor_slot.session_name);
-        self.set_window_link_runtime_session_for_slot(survivor_slot, destination_runtime.clone());
-        if source_runtime == &destination_runtime || pane_ids.is_empty() {
-            return Ok(None);
-        }
-
-        self.terminals.move_panes_between_sessions(
-            source_runtime,
-            &destination_runtime,
-            pane_ids,
-        )?;
-        if let Err(error) =
-            self.move_pane_outputs_between_sessions(source_runtime, &destination_runtime, pane_ids)
-        {
-            self.terminals.move_panes_between_sessions(
-                &destination_runtime,
-                source_runtime,
-                pane_ids,
-            )?;
-            return Err(error);
-        }
-
-        Ok(Some(DetachedWindowLinkRuntimeTransfer {
-            source_runtime: source_runtime.clone(),
-            destination_runtime,
-            pane_ids: pane_ids.to_vec(),
-        }))
-    }
-
-    pub(super) fn rollback_detached_window_link_runtime(
-        &mut self,
-        transfer: &Option<DetachedWindowLinkRuntimeTransfer>,
-    ) -> Result<(), RmuxError> {
-        let Some(transfer) = transfer else {
-            return Ok(());
-        };
-        self.move_pane_outputs_between_sessions(
-            &transfer.destination_runtime,
-            &transfer.source_runtime,
-            &transfer.pane_ids,
-        )?;
-        self.terminals.move_panes_between_sessions(
-            &transfer.destination_runtime,
-            &transfer.source_runtime,
-            &transfer.pane_ids,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn move_linked_window_across_sessions(
         &mut self,
@@ -734,6 +698,7 @@ impl HandlerState {
         let previous_window_link_groups = self.window_link_groups.clone();
         let previous_environment = self.environment.clone();
         let source_was_last_window = previous_source_session.windows().len() == 1;
+        let source_alert_flags = previous_source_session.winlink_alert_flags(source.window_index());
         let source_group_members_before = if source_was_last_window {
             self.sessions.session_group_members(&source_session_name)
         } else {
@@ -746,7 +711,9 @@ impl HandlerState {
             after: false,
             before: false,
             kill_destination,
-            detached,
+            // Selection happens after the moved winlink's alert flags are
+            // installed, matching the atomic same-session move path.
+            detached: true,
         }) {
             self.restore_linked_window_move_state(
                 &source_session_name,
@@ -762,6 +729,13 @@ impl HandlerState {
             )?;
             return Err(error);
         }
+        replace_winlink_alert_flags(
+            self.sessions
+                .session_mut(&target_session_name)
+                .expect("validated linked move target session exists"),
+            target.window_index(),
+            source_alert_flags,
+        );
 
         self.hooks.move_window_hooks(&source, &target);
 
@@ -906,5 +880,12 @@ impl HandlerState {
             previous_target_session,
         )?;
         self.resize_two_sessions(source_session_name, target_session_name)
+    }
+}
+
+fn replace_winlink_alert_flags(session: &mut Session, window_index: u32, flags: AlertFlags) {
+    let _ = session.clear_all_winlink_alert_flags(window_index);
+    if !flags.is_empty() {
+        let _ = session.add_winlink_alert_flags(window_index, flags);
     }
 }

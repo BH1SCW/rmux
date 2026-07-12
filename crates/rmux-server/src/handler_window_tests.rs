@@ -75,6 +75,18 @@ async fn create_grouped_session(handler: &RequestHandler, name: &str, group_targ
     assert!(matches!(created, Response::NewSession(_)));
 }
 
+async fn enable_global_monitor_silence(handler: &RequestHandler) {
+    let response = handler
+        .handle(Request::SetOption(SetOptionRequest {
+            scope: ScopeSelector::Global,
+            option: OptionName::MonitorSilence,
+            value: "60".to_owned(),
+            mode: SetOptionMode::Replace,
+        }))
+        .await;
+    assert!(matches!(response, Response::SetOption(_)), "{response:?}");
+}
+
 #[cfg(unix)]
 fn quiet_window_test_command() -> Vec<String> {
     ["/bin/sh", "-c", "sleep 60"]
@@ -165,6 +177,11 @@ mod listing_refresh;
 
 #[path = "handler_window_tests/move_window.rs"]
 mod move_window;
+
+#[path = "handler_window_tests/relative_group_transactions.rs"]
+mod relative_group_transactions;
+#[path = "handler_window_tests/relative_metadata.rs"]
+mod relative_metadata;
 
 #[path = "handler_window_tests/swap_rotate.rs"]
 mod swap_rotate;

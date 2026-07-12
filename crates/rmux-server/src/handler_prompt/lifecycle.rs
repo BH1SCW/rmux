@@ -235,6 +235,29 @@ impl RequestHandler {
         Ok(())
     }
 
+    pub(in crate::handler) async fn try_handle_prompt_text_deferred_refresh(
+        &self,
+        attach_pid: u32,
+        text: &str,
+        deferred_refresh: &mut bool,
+    ) -> Result<bool, RmuxError> {
+        let inserted = {
+            let mut active_attach = self.active_attach.lock().await;
+            let active = active_attach
+                .by_pid
+                .get_mut(&attach_pid)
+                .ok_or_else(|| RmuxError::Server("attached client disappeared".to_owned()))?;
+            active
+                .prompt
+                .as_mut()
+                .is_some_and(|prompt| prompt.insert_batched_text(text))
+        };
+        if inserted {
+            *deferred_refresh = true;
+        }
+        Ok(inserted)
+    }
+
     pub(in crate::handler) async fn flush_attached_prompt_refresh(
         &self,
         attach_pid: u32,

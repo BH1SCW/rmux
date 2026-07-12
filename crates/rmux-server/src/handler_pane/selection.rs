@@ -91,8 +91,8 @@ impl RequestHandler {
                     if let Some((old, new)) = state.set_pane_title(&request.target, title)? {
                         title_changed_target = Some(request.target.clone());
                         if let Some(pane_id) = pane_id_for_select_target(&state, &request.target) {
-                            let generation = state
-                                .pane_output_generation(request.target.session_name(), pane_id);
+                            let generation =
+                                state.pane_output_generation_for_target(&request.target, pane_id);
                             title_state_event = Some((pane_id, generation, old, new));
                         }
                     }
@@ -129,8 +129,8 @@ impl RequestHandler {
                     state.synchronize_pane_alias_options_from_target(&request.target)?;
                     if outcome.changed {
                         if let Some(pane_id) = pane_id_for_select_target(&state, &request.target) {
-                            let generation = state
-                                .pane_output_generation(request.target.session_name(), pane_id);
+                            let generation =
+                                state.pane_output_generation_for_target(&request.target, pane_id);
                             pane_option_event = Some((pane_id, generation, outcome));
                         }
                     }
@@ -271,8 +271,8 @@ impl RequestHandler {
                     if let Some((old, new)) = state.set_pane_title(&request.target, title)? {
                         title_changed_target = Some(request.target.clone());
                         if let Some(pane_id) = pane_id_for_select_target(&state, &request.target) {
-                            let generation = state
-                                .pane_output_generation(request.target.session_name(), pane_id);
+                            let generation =
+                                state.pane_output_generation_for_target(&request.target, pane_id);
                             title_state_event = Some((pane_id, generation, old, new));
                         }
                     }

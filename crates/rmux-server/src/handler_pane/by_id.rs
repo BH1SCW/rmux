@@ -5,13 +5,14 @@ use rmux_proto::{
     SessionName, SetOptionMode, Target, WindowTarget,
 };
 
-use super::super::{prepare_lifecycle_event, RequestHandler};
+use super::super::RequestHandler;
 #[cfg(windows)]
 use super::pane_io_encoding::{
     prepare_pane_console_input_write, tokens_emulate_windows_cmd_select_all,
     tokens_route_windows_control_as_pty_bytes, windows_console_input_for_target_tokens,
     write_windows_console_input_action_to_target_io,
 };
+use super::pane_kill_effects::KillPaneSessionHookBatch;
 #[cfg(windows)]
 use super::pane_windows_console_sequence::prepare_single_pane_windows_console_input_sequence;
 use super::{
@@ -233,54 +234,54 @@ impl RequestHandler {
                     return Response::Error(ErrorResponse { error });
                 }
             };
+            let hook_batch = KillPaneSessionHookBatch::capture(&state, &target);
             let layout_window = target.window_index();
             let removed_subscription_keys = state
                 .pane_output_subscription_keys_for_kill(&target, request.kill_all_except)
                 .unwrap_or_default();
+            let timer_mutation = self.plan_all_window_mutation_silence_timers_locked(&state);
             match state.kill_pane_with_options(target.clone(), request.kill_all_except) {
                 Ok(result) => {
+                    self.apply_window_mutation_silence_timers_and_arm_all_locked(
+                        &state,
+                        timer_mutation,
+                        Vec::new(),
+                        &[],
+                    );
                     let affected_sessions = result.affected_sessions.clone();
                     let destroyed_sessions = result.destroyed_sessions.clone();
-                    let queued_session = if result.session_destroyed {
-                        let _ = state.hooks.remove_session(&session_name);
-                        result.removed_session_id.map(|session_id| {
-                            prepare_lifecycle_event(
-                                &mut state,
-                                &LifecycleEvent::SessionClosed {
-                                    session_name: session_name.clone(),
-                                    session_id: Some(session_id),
-                                },
+                    let mut session_events = hook_batch.prepare_destroyed(
+                        &mut state,
+                        &session_name,
+                        &destroyed_sessions,
+                    );
+                    let queued_session = session_events
+                        .first()
+                        .filter(|event| {
+                            matches!(
+                                &event.event,
+                                LifecycleEvent::SessionClosed { session_name: closed, .. }
+                                    if closed == &session_name
                             )
                         })
-                    } else if result.response.window_destroyed {
+                        .cloned();
+                    if queued_session.is_some() {
+                        session_events.remove(0);
+                    }
+                    if !result.session_destroyed && result.response.window_destroyed {
                         let _ = state.hooks.remove_window(&WindowTarget::with_window(
                             session_name.clone(),
                             layout_window,
                         ));
-                        None
-                    } else {
+                    } else if !result.session_destroyed {
                         let _ = state.hooks.remove_pane(&target);
-                        None
-                    };
-                    let extra_session_closed = destroyed_sessions
-                        .iter()
-                        .filter(|(destroyed_session, _)| destroyed_session != &session_name)
-                        .map(|(destroyed_session, session_id)| {
-                            prepare_lifecycle_event(
-                                &mut state,
-                                &LifecycleEvent::SessionClosed {
-                                    session_name: destroyed_session.clone(),
-                                    session_id: Some(*session_id),
-                                },
-                            )
-                        })
-                        .collect::<Vec<_>>();
+                    }
                     self.record_panes_closed_as_killed(&result.removed_pane_ids);
                     (
                         Response::KillPane(result.response),
                         None,
                         queued_session,
-                        extra_session_closed,
+                        session_events,
                         affected_sessions,
                         destroyed_sessions,
                         removed_subscription_keys,
@@ -313,13 +314,13 @@ impl RequestHandler {
             self.forget_pane_snapshot_coalescers(&removed_pane_ids);
         }
         if let Some(event) = queued_pane_exited {
-            self.emit_prepared(event);
+            self.emit_prepared(event).await;
         }
         if let Some(event) = queued_session_closed {
-            self.emit_prepared(event);
+            self.emit_prepared(event).await;
         }
         for event in extra_session_closed {
-            self.emit_prepared(event);
+            self.emit_prepared(event).await;
         }
         if matches!(response, Response::KillPane(_)) {
             self.cleanup_pane_output_subscriptions(&removed_subscription_keys)
@@ -335,7 +336,6 @@ impl RequestHandler {
                     self.cancel_session_silence_timers(&affected_session).await;
                     self.refresh_control_session(&affected_session).await;
                 } else {
-                    self.sync_session_silence_timers(&affected_session).await;
                     self.dismiss_mode_tree_for_session(&affected_session).await;
                     self.refresh_attached_session(&affected_session).await;
                 }
@@ -407,6 +407,7 @@ impl RequestHandler {
                 Ok(pane_id) => pane_id,
                 Err(error) => return Response::Error(ErrorResponse { error }),
             };
+            let generation_target = request.target.clone();
             match state.respawn_pane(
                 request,
                 &socket_path,
@@ -418,7 +419,8 @@ impl RequestHandler {
                 Ok(response) => {
                     self.record_pane_respawn_boundary(pane_id);
                     if let Some(outcome) = keep_alive_outcome.as_ref() {
-                        let generation = state.pane_output_generation(&session_name, pane_id);
+                        let generation =
+                            state.pane_output_generation_for_target(&generation_target, pane_id);
                         self.record_pane_option_mutation(pane_id, Some(generation), outcome);
                     }
                     (Response::RespawnPane(response), Some(pane_id))
@@ -485,7 +487,7 @@ impl RequestHandler {
                         title_changed_target = Some(target.clone());
                         if let Some(pane_id) = pane_id_for_select_target(&state, &target) {
                             let generation =
-                                state.pane_output_generation(target.session_name(), pane_id);
+                                state.pane_output_generation_for_target(&target, pane_id);
                             title_state_event = Some((pane_id, generation, old, new));
                         }
                     }

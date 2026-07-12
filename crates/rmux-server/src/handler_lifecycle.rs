@@ -4,10 +4,14 @@ use std::pin::Pin;
 
 use rmux_core::{
     command_parser::{CommandArgument, ParsedCommand},
-    HookDispatch, LifecycleEvent,
+    HookDispatch, HookScopeIdentity, HookStore, LifecycleEvent, PaneId, WindowId,
 };
-use rmux_proto::{HookName, PaneTarget, Request, Response, ScopeSelector, Target, WindowTarget};
-use tokio::sync::{broadcast, watch};
+use rmux_proto::{
+    HookName, PaneTarget, Request, Response, ScopeSelector, SessionId, Target, WindowTarget,
+};
+#[cfg(test)]
+use tokio::sync::broadcast;
+use tokio::sync::{mpsc, oneshot};
 use tracing::warn;
 
 use crate::hook_runtime::{
@@ -27,31 +31,169 @@ pub(crate) struct QueuedLifecycleEvent {
     pub(in crate::handler) hooks: Vec<HookDispatch>,
     pub(in crate::handler) formats: Vec<(String, String)>,
     pub(in crate::handler) current_target: Option<Target>,
+    stable_current_target_identity: Option<StableLifecycleTargetIdentity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StableLifecycleTargetIdentity {
+    Session {
+        session_id: SessionId,
+    },
+    Window {
+        session_id: SessionId,
+        window: StableWindowIdentity,
+    },
+    Pane {
+        session_id: SessionId,
+        window: StableWindowIdentity,
+        pane_id: PaneId,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HookDispatchCurrentTarget {
+    Dynamic(Option<Target>),
+    Stable(StableLifecycleTargetIdentity),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StableWindowIdentity {
+    window_id: WindowId,
+    preferred_index: u32,
+}
+
+impl StableLifecycleTargetIdentity {
+    fn capture(state: &crate::pane_terminals::HandlerState, target: &Target) -> Option<Self> {
+        let session = state.sessions.session(target.session_name())?;
+        let session_id = session.id();
+        match target {
+            Target::Session(_) => Some(Self::Session { session_id }),
+            Target::Window(target) => Some(Self::Window {
+                session_id,
+                window: stable_window_identity(session, target.window_index())?,
+            }),
+            Target::Pane(target) => {
+                let window = session.window_at(target.window_index())?;
+                let pane_id = window.pane(target.pane_index())?.id();
+                Some(Self::Pane {
+                    session_id,
+                    window: stable_window_identity(session, target.window_index())?,
+                    pane_id,
+                })
+            }
+        }
+    }
+
+    fn resolve(&self, state: &crate::pane_terminals::HandlerState) -> Option<Target> {
+        let session_id = match self {
+            Self::Session { session_id }
+            | Self::Window { session_id, .. }
+            | Self::Pane { session_id, .. } => *session_id,
+        };
+        let (session_name, session) = state
+            .sessions
+            .iter()
+            .find(|(_, session)| session.id() == session_id)?;
+        match self {
+            Self::Session { .. } => Some(Target::Session(session_name.clone())),
+            Self::Window { window, .. } => {
+                let (window_index, _) = resolve_stable_window_identity(session, *window)?;
+                Some(Target::Window(WindowTarget::with_window(
+                    session_name.clone(),
+                    window_index,
+                )))
+            }
+            Self::Pane {
+                window, pane_id, ..
+            } => {
+                let (window_index, window) = resolve_stable_window_identity(session, *window)?;
+                let pane_index = window
+                    .panes()
+                    .iter()
+                    .find(|pane| pane.id() == *pane_id)?
+                    .index();
+                Some(Target::Pane(PaneTarget::with_window(
+                    session_name.clone(),
+                    window_index,
+                    pane_index,
+                )))
+            }
+        }
+    }
+}
+
+fn stable_window_identity(
+    session: &rmux_core::Session,
+    window_index: u32,
+) -> Option<StableWindowIdentity> {
+    let window_id = session.window_at(window_index)?.id();
+    Some(StableWindowIdentity {
+        window_id,
+        preferred_index: window_index,
+    })
+}
+
+fn resolve_stable_window_identity(
+    session: &rmux_core::Session,
+    identity: StableWindowIdentity,
+) -> Option<(u32, &rmux_core::Window)> {
+    if let Some(window) = session
+        .window_at(identity.preferred_index)
+        .filter(|window| window.id() == identity.window_id)
+    {
+        return Some((identity.preferred_index, window));
+    }
+
+    session.windows().iter().find_map(|(window_index, window)| {
+        (window.id() == identity.window_id).then_some((*window_index, window))
+    })
+}
+
+#[derive(Debug)]
+pub(crate) struct LifecycleDispatchItem {
+    event: QueuedLifecycleEvent,
+    completion: Option<oneshot::Sender<()>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeferredLifecycleEvent {
+    queued: QueuedLifecycleEvent,
+    dispatch_scope: ScopeSelector,
+    dispatch_identity: Option<HookScopeIdentity>,
 }
 
 impl RequestHandler {
+    #[cfg(test)]
     pub(crate) fn subscribe_lifecycle_events(&self) -> broadcast::Receiver<QueuedLifecycleEvent> {
         self.hook_events.subscribe()
     }
 
+    pub(crate) fn take_lifecycle_dispatch_receiver(
+        &self,
+    ) -> Option<mpsc::Receiver<LifecycleDispatchItem>> {
+        self.lifecycle_dispatch.activate()
+    }
+
     pub(crate) async fn consume_lifecycle_hooks(
         &self,
-        mut events: broadcast::Receiver<QueuedLifecycleEvent>,
-        mut shutdown: watch::Receiver<()>,
+        mut events: mpsc::Receiver<LifecycleDispatchItem>,
+        mut shutdown: oneshot::Receiver<()>,
     ) {
         loop {
             tokio::select! {
                 result = events.recv() => {
                     match result {
-                        Ok(event) => self.dispatch_lifecycle_hook(event).await,
-                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                            warn!(skipped, "lifecycle hook consumer lagged; dropping events");
-                        }
-                        Err(broadcast::error::RecvError::Closed) => break,
+                        Some(item) => self.dispatch_lifecycle_item(item).await,
+                        None => break,
                     }
                 }
-                result = shutdown.changed() => {
+                result = &mut shutdown => {
                     let _ = result;
+                    self.lifecycle_dispatch.deactivate();
+                    events.close();
+                    while let Some(item) = events.recv().await {
+                        self.dispatch_lifecycle_item(item).await;
+                    }
                     self.shutdown_wait_for();
                     break;
                 }
@@ -71,7 +213,7 @@ impl RequestHandler {
             let mut state = self.state.lock().await;
             prepare_lifecycle_event(&mut state, &event)
         };
-        self.emit_prepared(queued);
+        self.emit_prepared(queued).await;
     }
 
     pub(in crate::handler) async fn emit_without_attached_refresh(&self, event: LifecycleEvent) {
@@ -82,17 +224,58 @@ impl RequestHandler {
             let mut state = self.state.lock().await;
             prepare_lifecycle_event(&mut state, &event)
         };
-        self.emit_prepared(queued);
+        self.emit_prepared(queued).await;
     }
 
-    pub(in crate::handler) fn emit_prepared(&self, event: QueuedLifecycleEvent) {
+    pub(in crate::handler) async fn emit_prepared(&self, event: QueuedLifecycleEvent) {
         if hooks_disabled() {
             return;
         }
-        let _ = self.hook_events.send(event);
+        let _ = self.hook_events.send(event.clone());
+        let item = LifecycleDispatchItem {
+            event,
+            completion: None,
+        };
+        if self.lifecycle_dispatch.send_if_active(item).await.is_err() {
+            warn!("lifecycle dispatch queue closed before server shutdown");
+        }
     }
 
-    pub(in crate::handler) fn shutdown_wait_for(&self) {
+    pub(in crate::handler) async fn emit_and_wait(&self, event: LifecycleEvent) {
+        if let LifecycleEvent::PaneModeChanged { target } = &event {
+            self.refresh_automatic_window_name_for_pane_target(target)
+                .await;
+        }
+        if hooks_disabled() {
+            return;
+        }
+        let queued = {
+            let mut state = self.state.lock().await;
+            prepare_lifecycle_event(&mut state, &event)
+        };
+        let _ = self.hook_events.send(queued.clone());
+        let (completion_tx, completion_rx) = oneshot::channel();
+        let item = LifecycleDispatchItem {
+            event: queued.clone(),
+            completion: Some(completion_tx),
+        };
+        match self.lifecycle_dispatch.send_if_active(item).await {
+            Ok(true) => {
+                let _ = completion_rx.await;
+            }
+            Ok(false) => {}
+            Err(_) => warn!("lifecycle dispatch queue closed before ordered hook completed"),
+        }
+    }
+
+    async fn dispatch_lifecycle_item(&self, item: LifecycleDispatchItem) {
+        self.dispatch_lifecycle_hook(item.event).await;
+        if let Some(completion) = item.completion {
+            let _ = completion.send(());
+        }
+    }
+
+    pub(crate) fn shutdown_wait_for(&self) {
         if let Ok(mut wait_for) = self.wait_for.lock() {
             wait_for.shutdown();
         }
@@ -117,7 +300,11 @@ impl RequestHandler {
         if event.hooks.is_empty() {
             return;
         }
-        let current_target = self.lifecycle_dispatch_current_target(&event).await;
+        let current_target = if let Some(identity) = event.stable_current_target_identity.clone() {
+            HookDispatchCurrentTarget::Stable(identity)
+        } else {
+            HookDispatchCurrentTarget::Dynamic(self.lifecycle_dispatch_current_target(&event).await)
+        };
 
         self.execute_hook_dispatches(
             std::process::id(),
@@ -268,7 +455,12 @@ impl RequestHandler {
 
         let hooks = {
             let mut state = self.state.lock().await;
-            state.hooks.dispatch(&scope, hook_name)
+            match super::resolve_hook_scope_identity(&state, &scope) {
+                Ok(identity) => state
+                    .hooks
+                    .dispatch_with_identity_or_scope(&identity, &scope, hook_name),
+                Err(_) => state.hooks.dispatch(&scope, hook_name),
+            }
         };
         if hooks.is_empty() {
             return;
@@ -277,7 +469,7 @@ impl RequestHandler {
         self.execute_hook_dispatches(
             requester_pid,
             hooks,
-            current_target,
+            HookDispatchCurrentTarget::Dynamic(current_target),
             formats,
             hook_name,
             source,
@@ -289,7 +481,7 @@ impl RequestHandler {
         &self,
         requester_pid: u32,
         hooks: Vec<HookDispatch>,
-        current_target: Option<Target>,
+        current_target: HookDispatchCurrentTarget,
         formats: Vec<(String, String)>,
         hook_name: HookName,
         source: &'static str,
@@ -297,8 +489,23 @@ impl RequestHandler {
         Box::pin(async move {
             with_hook_execution(formats, async {
                 for hook in hooks {
-                    let command_current_target =
-                        self.valid_hook_command_target(current_target.clone()).await;
+                    let command_current_target = match &current_target {
+                        HookDispatchCurrentTarget::Stable(identity) => {
+                            let Some(target) = self.stable_hook_command_target(identity).await
+                            else {
+                                warn!(
+                                    hook = ?hook_name,
+                                    source,
+                                    "stopping lifecycle hook dispatch because its stable target no longer exists"
+                                );
+                                break;
+                            };
+                            Some(target)
+                        }
+                        HookDispatchCurrentTarget::Dynamic(target) => {
+                            self.valid_hook_command_target(target.clone()).await
+                        }
+                    };
                     if let Err(error) = self
                         .execute_hook_command_with_context(
                             requester_pid,
@@ -340,6 +547,15 @@ impl RequestHandler {
             }
         }
         self.fallback_target_from_current_hook_formats().await
+    }
+
+    async fn stable_hook_command_target(
+        &self,
+        identity: &StableLifecycleTargetIdentity,
+    ) -> Option<Target> {
+        let state = self.state.lock().await;
+        let target = identity.resolve(&state)?;
+        pane_target_for_existing_target(&state, &target).or(Some(target))
     }
 
     async fn lifecycle_dispatch_current_target(
@@ -394,16 +610,89 @@ pub(in crate::handler) fn prepare_lifecycle_event(
     state: &mut crate::pane_terminals::HandlerState,
     event: &LifecycleEvent,
 ) -> QueuedLifecycleEvent {
+    let deferred = defer_lifecycle_event(state, event);
+    let hooks = match &deferred.dispatch_identity {
+        Some(identity) => state.hooks.dispatch_with_identity_or_scope(
+            identity,
+            &deferred.dispatch_scope,
+            deferred.queued.hook_name,
+        ),
+        None => state
+            .hooks
+            .dispatch(&deferred.dispatch_scope, deferred.queued.hook_name),
+    };
+    deferred.with_hooks(hooks)
+}
+
+pub(in crate::handler) fn defer_lifecycle_event(
+    state: &crate::pane_terminals::HandlerState,
+    event: &LifecycleEvent,
+) -> DeferredLifecycleEvent {
     let hook_name = event.hook_name();
     let current_target = lifecycle_hook_current_target(state, event);
+    let stable_current_target_identity = if requires_stable_current_target(event) {
+        current_target
+            .as_ref()
+            .and_then(|target| StableLifecycleTargetIdentity::capture(state, target))
+    } else {
+        None
+    };
     let dispatch_scope = lifecycle_hook_dispatch_scope(event, current_target.as_ref());
-    QueuedLifecycleEvent {
-        event: event.clone(),
-        hook_name,
-        hooks: state.hooks.dispatch(&dispatch_scope, hook_name),
-        formats: lifecycle_hook_formats(state, event),
-        current_target,
+    let dispatch_identity = super::lifecycle_hook_scope_identity(state, &dispatch_scope, event);
+    DeferredLifecycleEvent {
+        queued: QueuedLifecycleEvent {
+            event: event.clone(),
+            hook_name,
+            hooks: Vec::new(),
+            formats: lifecycle_hook_formats(state, event),
+            current_target,
+            stable_current_target_identity,
+        },
+        dispatch_scope,
+        dispatch_identity,
     }
+}
+
+pub(in crate::handler) fn prepare_deferred_lifecycle_event(
+    state: &mut crate::pane_terminals::HandlerState,
+    hook_snapshot: &mut HookStore,
+    deferred: DeferredLifecycleEvent,
+) -> QueuedLifecycleEvent {
+    if hooks_disabled() {
+        return deferred.queued;
+    }
+    let hooks = match &deferred.dispatch_identity {
+        Some(identity) => state.hooks.dispatch_deferred_with_identity_or_scope(
+            hook_snapshot,
+            identity,
+            &deferred.dispatch_scope,
+            deferred.queued.hook_name,
+        ),
+        None => state.hooks.dispatch_deferred_from(
+            hook_snapshot,
+            &deferred.dispatch_scope,
+            deferred.queued.hook_name,
+        ),
+    };
+    deferred.with_hooks(hooks)
+}
+
+impl DeferredLifecycleEvent {
+    fn with_hooks(mut self, hooks: Vec<HookDispatch>) -> QueuedLifecycleEvent {
+        self.queued.hooks = hooks;
+        self.queued
+    }
+}
+
+const fn requires_stable_current_target(event: &LifecycleEvent) -> bool {
+    matches!(
+        event,
+        LifecycleEvent::AlertBell { .. }
+            | LifecycleEvent::AlertActivity { .. }
+            | LifecycleEvent::AlertSilence { .. }
+            | LifecycleEvent::PaneSetClipboard { .. }
+            | LifecycleEvent::PaneTitleChanged { .. }
+    )
 }
 
 fn lifecycle_hook_dispatch_scope(
@@ -763,12 +1052,146 @@ fn pane_target_for_existing_target(
 mod tests {
     use super::*;
     use rmux_proto::{
-        HookLifecycle, NewSessionRequest, NewWindowRequest, ScopeSelector, SplitDirection,
-        SplitWindowRequest, SplitWindowTarget, TerminalSize,
+        HookLifecycle, LinkWindowRequest, NewSessionRequest, NewWindowRequest, ScopeSelector,
+        SetHookMutationRequest, SplitDirection, SplitWindowRequest, SplitWindowTarget,
+        TerminalSize,
     };
 
     fn session_name(value: &str) -> rmux_proto::SessionName {
         rmux_proto::SessionName::new(value).expect("valid session name")
+    }
+
+    #[tokio::test]
+    async fn pane_output_hooks_capture_stable_pane_target_identity() {
+        let handler = RequestHandler::new();
+        let session = session_name("hook-stable-pane-output");
+        let response = handler
+            .handle(Request::NewSession(NewSessionRequest {
+                session_name: session.clone(),
+                detached: true,
+                size: Some(TerminalSize { cols: 80, rows: 24 }),
+                environment: None,
+            }))
+            .await;
+        assert!(matches!(response, Response::NewSession(_)));
+
+        let target = PaneTarget::with_window(session, 0, 0);
+        let mut state = handler.state.lock().await;
+        for event in [
+            LifecycleEvent::PaneTitleChanged {
+                target: target.clone(),
+            },
+            LifecycleEvent::PaneSetClipboard {
+                target: target.clone(),
+            },
+        ] {
+            let queued = prepare_lifecycle_event(&mut state, &event);
+            let identity = queued
+                .stable_current_target_identity
+                .expect("pane output hook captures a stable target identity");
+            assert_eq!(identity.resolve(&state), Some(Target::Pane(target.clone())));
+        }
+    }
+
+    #[tokio::test]
+    async fn stable_alert_hook_chain_survives_removing_a_duplicate_alias() {
+        let handler = RequestHandler::new();
+        let session = session_name("hook-stable-duplicate-alias");
+        let response = handler
+            .handle(Request::NewSession(NewSessionRequest {
+                session_name: session.clone(),
+                detached: true,
+                size: Some(TerminalSize { cols: 80, rows: 24 }),
+                environment: None,
+            }))
+            .await;
+        assert!(matches!(response, Response::NewSession(_)));
+
+        let original = WindowTarget::with_window(session.clone(), 0);
+        let duplicate = WindowTarget::with_window(session.clone(), 1);
+        let response = handler
+            .handle(Request::LinkWindow(LinkWindowRequest {
+                source: original.clone(),
+                target: duplicate.clone(),
+                after: false,
+                before: false,
+                kill_destination: false,
+                detached: true,
+            }))
+            .await;
+        assert!(matches!(response, Response::LinkWindow(_)), "{response:?}");
+
+        for (command, append) in [
+            (format!("unlink-window -t {duplicate}"), false),
+            (
+                "set-buffer -b stable-duplicate-alias continued".to_owned(),
+                true,
+            ),
+        ] {
+            let response = handler
+                .handle(Request::SetHookMutation(SetHookMutationRequest {
+                    scope: ScopeSelector::Window(original.clone()),
+                    hook: HookName::AlertActivity,
+                    command: Some(command),
+                    lifecycle: HookLifecycle::Persistent,
+                    append,
+                    unset: false,
+                    run_immediately: false,
+                    index: None,
+                }))
+                .await;
+            assert!(matches!(response, Response::SetHook(_)), "{response:?}");
+        }
+
+        let (queued, original_window_id) = {
+            let mut state = handler.state.lock().await;
+            let original_window_id = state
+                .sessions
+                .session(&session)
+                .and_then(|session| session.window_at(original.window_index()))
+                .expect("original alias exists before dispatch")
+                .id();
+            (
+                prepare_lifecycle_event(
+                    &mut state,
+                    &LifecycleEvent::AlertActivity {
+                        target: original.clone(),
+                    },
+                ),
+                original_window_id,
+            )
+        };
+        assert_eq!(
+            queued.hooks.len(),
+            2,
+            "both hooks are frozen before dispatch"
+        );
+
+        handler.dispatch_lifecycle_hook(queued).await;
+
+        let state = handler.state.lock().await;
+        let surviving = state
+            .sessions
+            .session(&session)
+            .and_then(|session| session.window_at(original.window_index()))
+            .expect("original alias survives the first hook");
+        assert_eq!(surviving.id(), original_window_id);
+        assert!(
+            state
+                .sessions
+                .session(&session)
+                .and_then(|session| session.window_at(duplicate.window_index()))
+                .is_none(),
+            "the first hook removes only the duplicate alias"
+        );
+        assert_eq!(
+            state
+                .buffers
+                .show(Some("stable-duplicate-alias"))
+                .expect("second hook stores its sentinel")
+                .1,
+            b"continued"
+        );
     }
 
     #[tokio::test]

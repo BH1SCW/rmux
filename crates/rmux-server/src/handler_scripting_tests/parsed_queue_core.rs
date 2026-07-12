@@ -55,12 +55,12 @@ async fn read_only_control_rejects_parse_time_assignments() {
 }
 
 #[tokio::test]
-async fn read_only_control_rejects_inserted_parse_time_assignments() {
+async fn read_only_control_rejects_nested_assignment_in_an_unselected_runtime_branch() {
     let handler = RequestHandler::new();
     let requester_pid = 42_002;
     register_read_only_control_client(&handler, requester_pid).await;
     let parsed = CommandParser::new()
-        .parse("if-shell -F 1 { FOO=bar list-sessions }")
+        .parse("if-shell -F 0 { FOO=bar list-sessions }")
         .expect("commands parse");
 
     let result = handler
@@ -76,6 +76,33 @@ async fn read_only_control_rejects_inserted_parse_time_assignments() {
     );
     let state = handler.state.lock().await;
     assert_eq!(state.environment.global_value("FOO"), None);
+}
+
+#[tokio::test]
+async fn nested_assignments_apply_at_parse_time_across_runtime_branches_and_hooks() {
+    let handler = RequestHandler::new();
+    let parsed = CommandParser::new()
+        .parse(
+            "if-shell -F 0 { FALSE_BRANCH=parsed } { ELSE_BRANCH=parsed } ; set-hook -g after-new-window { HOOK_BODY=parsed }",
+        )
+        .expect("commands parse");
+
+    let output = handler
+        .execute_parsed_commands_for_test(std::process::id(), parsed)
+        .await
+        .expect("queue succeeds");
+
+    assert!(output.stdout().is_empty());
+    let state = handler.state.lock().await;
+    assert_eq!(
+        state.environment.global_value("FALSE_BRANCH"),
+        Some("parsed")
+    );
+    assert_eq!(
+        state.environment.global_value("ELSE_BRANCH"),
+        Some("parsed")
+    );
+    assert_eq!(state.environment.global_value("HOOK_BODY"), Some("parsed"));
 }
 
 #[tokio::test]

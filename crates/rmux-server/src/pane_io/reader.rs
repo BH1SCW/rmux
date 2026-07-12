@@ -538,8 +538,8 @@ fn publish_pane_bytes(context: PanePublishContext<'_>, bytes: Vec<u8>) -> Vec<u8
     if !pane_output.accepts_generation(generation) {
         return Vec::new();
     }
-    let Some((_sequence, (append_result, clipboard_set, clipboard_writes))) = pane_output
-        .publish_for_generation(generation, bytes, |bytes| {
+    let Some((_sequence, append_result)) =
+        pane_output.publish_for_generation(generation, bytes, |bytes| {
             let mut transcript = transcript
                 .lock()
                 .expect("pane transcript mutex must not be poisoned");
@@ -550,10 +550,20 @@ fn publish_pane_bytes(context: PanePublishContext<'_>, bytes: Vec<u8>) -> Vec<u8
                 .iter()
                 .filter_map(osc52_clipboard_write_payload)
                 .collect::<Vec<_>>();
-            (
-                (append_result, clipboard_set, clipboard_writes),
-                passthroughs,
-            )
+            if let Some(callback) = pane_alert_callback {
+                callback(PaneAlertEvent {
+                    session_name: session_name.clone(),
+                    pane_id,
+                    bell_count: append_result.bell_count,
+                    title_changed: append_result.title_changed,
+                    title_change: append_result.title_change.clone(),
+                    clipboard_set,
+                    clipboard_writes,
+                    queue_activity_alert: emit_no_bell_alert || append_result.bell_count > 0,
+                    generation,
+                });
+            }
+            (append_result, passthroughs)
         })
     else {
         return Vec::new();
@@ -570,19 +580,6 @@ fn publish_pane_bytes(context: PanePublishContext<'_>, bytes: Vec<u8>) -> Vec<u8
             dropped = dropped_passthrough_count,
             "dropped terminal passthrough events due to parser safety limits"
         );
-    }
-    if let Some(callback) = pane_alert_callback {
-        callback(PaneAlertEvent {
-            session_name: session_name.clone(),
-            pane_id,
-            bell_count: append_result.bell_count,
-            title_changed: append_result.title_changed,
-            title_change: append_result.title_change.clone(),
-            clipboard_set,
-            clipboard_writes,
-            queue_activity_alert: emit_no_bell_alert || append_result.bell_count > 0,
-            generation,
-        });
     }
     replies
 }
@@ -923,10 +920,18 @@ fn spawn_blocking_pane_output_reader_inner(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
     use super::{
         decode_base64_standard, osc52_clipboard_write_payload, osc52_payload_is_clipboard_set,
+        publish_pane_bytes, PanePublishContext,
     };
-    use rmux_core::TerminalPassthrough;
+    use rmux_core::{PaneId, TerminalPassthrough};
+    use rmux_proto::{SessionName, TerminalSize};
+
+    use crate::pane_io::{pane_output_channel, PaneAlertCallback};
+    use crate::pane_transcript::PaneTranscript;
 
     #[test]
     fn osc52_clipboard_set_requires_write_payload() {
@@ -1029,6 +1034,39 @@ mod tests {
             ))
             .is_none()
         );
+    }
+
+    #[test]
+    fn title_alert_callback_runs_inside_the_transcript_publication_boundary() {
+        let transcript = PaneTranscript::shared(2_000, TerminalSize { cols: 80, rows: 24 });
+        let callback_transcript = Arc::clone(&transcript);
+        let callback_observed = Arc::new(AtomicBool::new(false));
+        let callback_observed_clone = Arc::clone(&callback_observed);
+        let callback: PaneAlertCallback = Arc::new(move |event| {
+            assert!(event.title_change.is_some(), "OSC 2 must change the title");
+            assert!(
+                callback_transcript.try_lock().is_err(),
+                "the title callback must run before the transcript publication lock is released"
+            );
+            callback_observed_clone.store(true, Ordering::Release);
+        });
+        let output = pane_output_channel();
+        let session_name = SessionName::new("title-linearization").expect("valid session name");
+
+        let _ = publish_pane_bytes(
+            PanePublishContext {
+                session_name: &session_name,
+                pane_id: PaneId::new(1),
+                transcript: &transcript,
+                pane_output: &output,
+                generation: None,
+                pane_alert_callback: Some(&callback),
+                emit_no_bell_alert: false,
+            },
+            b"\x1b]2;linearized-title\x07".to_vec(),
+        );
+
+        assert!(callback_observed.load(Ordering::Acquire));
     }
 }
 

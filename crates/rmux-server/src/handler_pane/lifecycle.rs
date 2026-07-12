@@ -212,6 +212,8 @@ impl RequestHandler {
                             let next_runtime_owner = state
                                 .sessions
                                 .runtime_owner_transfer_target(target.session_name());
+                            let timer_mutation =
+                                self.plan_all_window_mutation_silence_timers_locked(&state);
                             let removed_session =
                                 match state.sessions.remove_session(target.session_name()) {
                                     Ok(removed_session) => removed_session,
@@ -257,6 +259,12 @@ impl RequestHandler {
                                 target.session_name().clone(),
                                 removed_session.id(),
                             )));
+                            self.apply_window_mutation_silence_timers_and_arm_all_locked(
+                                &state,
+                                timer_mutation,
+                                Vec::new(),
+                                &[],
+                            );
                             Some(PaneExitPlan::RemoveSession {
                                 runtime_session_name,
                                 session_name: target.session_name().clone(),
@@ -269,8 +277,16 @@ impl RequestHandler {
                                 output,
                             })
                         } else {
+                            let timer_mutation =
+                                self.plan_all_window_mutation_silence_timers_locked(&state);
                             match state.kill_pane(target.clone()) {
                                 Ok(result) => {
+                                    self.apply_window_mutation_silence_timers_and_arm_all_locked(
+                                        &state,
+                                        timer_mutation,
+                                        Vec::new(),
+                                        &[],
+                                    );
                                     if result.response.window_destroyed {
                                         let _ =
                                             state.hooks.remove_window(&WindowTarget::with_window(
@@ -349,6 +365,10 @@ impl RequestHandler {
             }
         };
 
+        {
+            let mut state = self.state.lock().await;
+            crate::handler::prune_dead_hook_identities(&mut state);
+        }
         self.pause_after_pane_exit_commit().await;
 
         match plan {
@@ -379,7 +399,7 @@ impl RequestHandler {
                         reason: PaneStateClosedReason::DiedKept,
                     },
                 );
-                self.emit_prepared(pane_event);
+                self.emit_prepared(pane_event).await;
                 let session_names = if self.attached_count(target.session_name()).await == 0 {
                     let mut state = self.state.lock().await;
                     match apply_dead_pane_automatic_window_name(&mut state, &target) {
@@ -426,12 +446,12 @@ impl RequestHandler {
                 self.forget_pane_snapshot_coalescers(&removed_pane_ids);
                 self.cleanup_exited_pane_output_subscription(&runtime_session_name, event.pane_id)
                     .await;
-                self.emit_prepared(pane_event);
+                self.emit_prepared(pane_event).await;
                 if let Some(window_event) = window_event {
-                    self.emit_prepared(window_event);
+                    self.emit_prepared(window_event).await;
                 }
                 for session_event in session_events {
-                    self.emit_prepared(session_event);
+                    self.emit_prepared(session_event).await;
                 }
                 if !window_destroyed {
                     self.emit(LifecycleEvent::WindowLayoutChanged {
@@ -453,7 +473,6 @@ impl RequestHandler {
                         self.cancel_session_silence_timers(&affected_session).await;
                         self.refresh_control_session(&affected_session).await;
                     } else {
-                        self.sync_session_silence_timers(&affected_session).await;
                         self.refresh_attached_session(&affected_session).await;
                         self.refresh_control_session(&affected_session).await;
                     }
@@ -487,9 +506,9 @@ impl RequestHandler {
                     .await;
                 self.exit_attached_session(&session_name).await;
                 self.cancel_session_silence_timers(&session_name).await;
-                self.emit_prepared(pane_event);
-                self.emit_prepared(window_event);
-                self.emit_prepared(session_event);
+                self.emit_prepared(pane_event).await;
+                self.emit_prepared(window_event).await;
+                self.emit_prepared(session_event).await;
                 self.refresh_control_session(&session_name).await;
                 let _ = self.request_shutdown_if_server_empty().await;
             }
