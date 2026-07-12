@@ -1299,10 +1299,11 @@ impl RequestHandler {
             }
         };
         if matches!(response, Response::RenameSession(_)) {
-            self.emit(LifecycleEvent::SessionRenamed {
+            let event = LifecycleEvent::SessionRenamed {
                 session_name: new_name.clone(),
-            })
-            .await;
+            };
+            self.emit_for_session_identity(event, &new_name, session_id)
+                .await;
             self.refresh_attached_session(&new_name).await;
         }
 

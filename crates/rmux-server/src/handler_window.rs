@@ -341,7 +341,7 @@ impl RequestHandler {
     ) -> Response {
         let session_name = request.target.session_name().clone();
         let target_window_index = request.target.window_index();
-        let (response, window_changed, resize_sessions) = {
+        let (response, window_changed, resize_sessions, session_id) = {
             let mut state = self.state.lock().await;
             if let Err(error) = super::require_expected_window_identity(&state, &request.target) {
                 return Response::Error(ErrorResponse { error });
@@ -350,6 +350,10 @@ impl RequestHandler {
                 .sessions
                 .session(&session_name)
                 .map(|session| session.active_window_index());
+            let session_id = state
+                .sessions
+                .session(&session_name)
+                .map(rmux_core::Session::id);
             let window_changed =
                 previous_window_index.is_some_and(|window| window != target_window_index);
             let resize_sessions = previous_window_index
@@ -367,8 +371,14 @@ impl RequestHandler {
                     Response::SelectWindow(response),
                     window_changed,
                     resize_sessions,
+                    session_id,
                 ),
-                Err(error) => (Response::Error(ErrorResponse { error }), false, Vec::new()),
+                Err(error) => (
+                    Response::Error(ErrorResponse { error }),
+                    false,
+                    Vec::new(),
+                    None,
+                ),
             }
         };
 
@@ -383,11 +393,12 @@ impl RequestHandler {
                 drop(active_attach);
                 self.bump_active_attach_epoch();
             }
-            if window_changed {
-                self.emit(LifecycleEvent::SessionWindowChanged {
+            if let (true, Some(session_id)) = (window_changed, session_id) {
+                let event = LifecycleEvent::SessionWindowChanged {
                     session_name: session_name.clone(),
-                })
-                .await;
+                };
+                self.emit_for_session_identity(event, &session_name, session_id)
+                    .await;
             }
             self.queue_inline_hook(
                 HookName::AfterSelectWindow,
@@ -442,7 +453,7 @@ impl RequestHandler {
         request: rmux_proto::NextWindowRequest,
     ) -> Response {
         let session_name = request.target;
-        let (response, resize_sessions) = {
+        let (response, resize_sessions, session_id) = {
             let mut state = self.state.lock().await;
             let previous_window_index = state
                 .sessions
@@ -450,6 +461,11 @@ impl RequestHandler {
                 .map(|session| session.active_window_index());
             match state.next_window(&session_name, request.alerts_only) {
                 Ok(response) => {
+                    let session_id = state
+                        .sessions
+                        .session(&session_name)
+                        .map(rmux_core::Session::id)
+                        .expect("next-window target session survives its mutation");
                     let resize_sessions = previous_window_index
                         .map(|previous| {
                             linked_resize_sessions_for_window_change(
@@ -460,17 +476,22 @@ impl RequestHandler {
                             )
                         })
                         .unwrap_or_else(|| vec![session_name.clone()]);
-                    (Response::NextWindow(response), resize_sessions)
+                    (
+                        Response::NextWindow(response),
+                        resize_sessions,
+                        Some(session_id),
+                    )
                 }
-                Err(error) => (Response::Error(ErrorResponse { error }), Vec::new()),
+                Err(error) => (Response::Error(ErrorResponse { error }), Vec::new(), None),
             }
         };
 
-        if matches!(response, Response::NextWindow(_)) {
-            self.emit(LifecycleEvent::SessionWindowChanged {
+        if let (Response::NextWindow(_), Some(session_id)) = (&response, session_id) {
+            let event = LifecycleEvent::SessionWindowChanged {
                 session_name: session_name.clone(),
-            })
-            .await;
+            };
+            self.emit_for_session_identity(event, &session_name, session_id)
+                .await;
             if let Response::NextWindow(success) = &response {
                 self.queue_inline_hook(
                     HookName::AfterSelectWindow,
@@ -491,7 +512,7 @@ impl RequestHandler {
         request: rmux_proto::PreviousWindowRequest,
     ) -> Response {
         let session_name = request.target;
-        let (response, resize_sessions) = {
+        let (response, resize_sessions, session_id) = {
             let mut state = self.state.lock().await;
             let previous_window_index = state
                 .sessions
@@ -499,6 +520,11 @@ impl RequestHandler {
                 .map(|session| session.active_window_index());
             match state.previous_window(&session_name, request.alerts_only) {
                 Ok(response) => {
+                    let session_id = state
+                        .sessions
+                        .session(&session_name)
+                        .map(rmux_core::Session::id)
+                        .expect("previous-window target session survives its mutation");
                     let resize_sessions = previous_window_index
                         .map(|previous| {
                             linked_resize_sessions_for_window_change(
@@ -509,17 +535,22 @@ impl RequestHandler {
                             )
                         })
                         .unwrap_or_else(|| vec![session_name.clone()]);
-                    (Response::PreviousWindow(response), resize_sessions)
+                    (
+                        Response::PreviousWindow(response),
+                        resize_sessions,
+                        Some(session_id),
+                    )
                 }
-                Err(error) => (Response::Error(ErrorResponse { error }), Vec::new()),
+                Err(error) => (Response::Error(ErrorResponse { error }), Vec::new(), None),
             }
         };
 
-        if matches!(response, Response::PreviousWindow(_)) {
-            self.emit(LifecycleEvent::SessionWindowChanged {
+        if let (Response::PreviousWindow(_), Some(session_id)) = (&response, session_id) {
+            let event = LifecycleEvent::SessionWindowChanged {
                 session_name: session_name.clone(),
-            })
-            .await;
+            };
+            self.emit_for_session_identity(event, &session_name, session_id)
+                .await;
             if let Response::PreviousWindow(success) = &response {
                 self.queue_inline_hook(
                     HookName::AfterSelectWindow,
@@ -540,7 +571,7 @@ impl RequestHandler {
         request: rmux_proto::LastWindowRequest,
     ) -> Response {
         let session_name = request.target;
-        let (response, resize_sessions) = {
+        let (response, resize_sessions, session_id) = {
             let mut state = self.state.lock().await;
             let previous_window_index = state
                 .sessions
@@ -548,6 +579,11 @@ impl RequestHandler {
                 .map(|session| session.active_window_index());
             match state.last_window(&session_name) {
                 Ok(response) => {
+                    let session_id = state
+                        .sessions
+                        .session(&session_name)
+                        .map(rmux_core::Session::id)
+                        .expect("last-window target session survives its mutation");
                     let resize_sessions = previous_window_index
                         .map(|previous| {
                             linked_resize_sessions_for_window_change(
@@ -558,17 +594,22 @@ impl RequestHandler {
                             )
                         })
                         .unwrap_or_else(|| vec![session_name.clone()]);
-                    (Response::LastWindow(response), resize_sessions)
+                    (
+                        Response::LastWindow(response),
+                        resize_sessions,
+                        Some(session_id),
+                    )
                 }
-                Err(error) => (Response::Error(ErrorResponse { error }), Vec::new()),
+                Err(error) => (Response::Error(ErrorResponse { error }), Vec::new(), None),
             }
         };
 
-        if matches!(response, Response::LastWindow(_)) {
-            self.emit(LifecycleEvent::SessionWindowChanged {
+        if let (Response::LastWindow(_), Some(session_id)) = (&response, session_id) {
+            let event = LifecycleEvent::SessionWindowChanged {
                 session_name: session_name.clone(),
-            })
-            .await;
+            };
+            self.emit_for_session_identity(event, &session_name, session_id)
+                .await;
             if let Response::LastWindow(success) = &response {
                 self.queue_inline_hook(
                     HookName::AfterSelectWindow,
