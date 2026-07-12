@@ -136,6 +136,7 @@ use lifecycle_dispatch_queue::BoundedDispatchQueue;
 pub(in crate::handler) use lifecycle_support::after_hook_format_values;
 pub(in crate::handler) use lifecycle_support::{
     defer_lifecycle_event, prepare_deferred_lifecycle_event, prepare_lifecycle_event,
+    prepare_lifecycle_event_if_enabled,
 };
 pub(crate) use lifecycle_support::{
     DeferredLifecycleEvent, LifecycleDispatchItem, QueuedLifecycleEvent,
@@ -231,6 +232,8 @@ pub(crate) struct RequestHandler {
     #[cfg(test)]
     window_lifecycle_mutation_pause: Arc<StdMutex<Option<Arc<WindowLifecycleMutationPause>>>>,
     #[cfg(test)]
+    window_lifecycle_emit_pause: Arc<StdMutex<Option<Arc<WindowLifecycleEmitPause>>>>,
+    #[cfg(test)]
     silence_timer_apply_pause: Arc<StdMutex<Option<Arc<SilenceTimerApplyPause>>>>,
     #[cfg(test)]
     pane_state_lag_rebase_pause: Arc<StdMutex<Option<Arc<PaneStateLagRebasePause>>>>,
@@ -301,6 +304,8 @@ impl Clone for RequestHandler {
             paste_buffer_delete_pause: self.paste_buffer_delete_pause.clone(),
             #[cfg(test)]
             window_lifecycle_mutation_pause: self.window_lifecycle_mutation_pause.clone(),
+            #[cfg(test)]
+            window_lifecycle_emit_pause: self.window_lifecycle_emit_pause.clone(),
             #[cfg(test)]
             silence_timer_apply_pause: self.silence_timer_apply_pause.clone(),
             #[cfg(test)]
@@ -410,6 +415,8 @@ impl WeakRequestHandler {
             #[cfg(test)]
             window_lifecycle_mutation_pause: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
+            window_lifecycle_emit_pause: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
             silence_timer_apply_pause: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             pane_state_lag_rebase_pause: Arc::new(StdMutex::new(None)),
@@ -435,6 +442,13 @@ struct PasteBufferDeletePause {
 #[cfg(test)]
 #[derive(Debug, Default)]
 struct WindowLifecycleMutationPause {
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct WindowLifecycleEmitPause {
     reached: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
@@ -648,6 +662,8 @@ impl RequestHandler {
             #[cfg(test)]
             window_lifecycle_mutation_pause: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
+            window_lifecycle_emit_pause: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
             silence_timer_apply_pause: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             pane_state_lag_rebase_pause: Arc::new(StdMutex::new(None)),
@@ -839,6 +855,32 @@ impl RequestHandler {
 
     #[cfg(not(test))]
     async fn pause_before_window_lifecycle_mutation(&self) {}
+
+    #[cfg(test)]
+    fn install_window_lifecycle_emit_pause(&self) -> Arc<WindowLifecycleEmitPause> {
+        let pause = Arc::new(WindowLifecycleEmitPause::default());
+        *self
+            .window_lifecycle_emit_pause
+            .lock()
+            .expect("window lifecycle emit pause") = Some(pause.clone());
+        pause
+    }
+
+    #[cfg(test)]
+    async fn pause_before_window_lifecycle_emit(&self) {
+        let pause = self
+            .window_lifecycle_emit_pause
+            .lock()
+            .expect("window lifecycle emit pause")
+            .take();
+        if let Some(pause) = pause {
+            pause.reached.notify_one();
+            pause.release.notified().await;
+        }
+    }
+
+    #[cfg(not(test))]
+    async fn pause_before_window_lifecycle_emit(&self) {}
 
     #[cfg(test)]
     fn install_alert_plan_effect_pause(&self) -> Arc<AlertPlanEffectPause> {

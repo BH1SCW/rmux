@@ -5,7 +5,7 @@ use rmux_proto::{
 };
 
 use super::super::{
-    defer_lifecycle_event, prepare_deferred_lifecycle_event,
+    defer_lifecycle_event, prepare_deferred_lifecycle_event, prepare_lifecycle_event_if_enabled,
     scripting_support::format_context_for_target, DeferredLifecycleEvent, QueuedLifecycleEvent,
     RequestHandler,
 };
@@ -369,10 +369,14 @@ impl RequestHandler {
         let print_target = request.print_target;
         let print_format = request.format.clone();
         let explicit_name = request.name.is_some();
-        let (response, effects, removed_sessions, source_layout_target) = {
+        let (response, effects, removed_sessions, source_layout_target, linked_event) = {
             let mut state = self.state.lock().await;
             let mut timer_mutation = self.plan_all_window_mutation_silence_timers_locked(&state);
             let timer_target_plan = BreakPaneTimerTargetPlan::capture(&state, &request);
+            let timer_fanout_source = WindowTarget::with_window(
+                request.source.session_name().clone(),
+                request.source.window_index(),
+            );
             let source_window = BreakSourceWindowIdentity::capture(&state, &request);
             let effects = PaneTransferEffects::capture(
                 &state,
@@ -394,6 +398,11 @@ impl RequestHandler {
                             None => timer_mutation.remove_target(source),
                         }
                     }
+                    timer_mutation.fanout_target_to_destination_group_locked(
+                        &state,
+                        timer_fanout_source,
+                        &destination,
+                    );
                     self.apply_window_mutation_silence_timers_and_arm_all_locked(
                         &state,
                         timer_mutation,
@@ -413,7 +422,28 @@ impl RequestHandler {
             };
             let effects = matches!(response, Response::BreakPane(_))
                 .then(|| effects.prepare_emitted(&mut state, &removed_sessions));
-            (response, effects, removed_sessions, source_layout_target)
+            let linked_event = if let Response::BreakPane(success) = &response {
+                let target_window = WindowTarget::with_window(
+                    success.target.session_name().clone(),
+                    success.target.window_index(),
+                );
+                prepare_lifecycle_event_if_enabled(
+                    &mut state,
+                    &LifecycleEvent::WindowLinked {
+                        session_name: target_session_name.clone(),
+                        target: Some(target_window),
+                    },
+                )
+            } else {
+                None
+            };
+            (
+                response,
+                effects,
+                removed_sessions,
+                source_layout_target,
+                linked_event,
+            )
         };
 
         if let Some(effects) = effects {
@@ -422,16 +452,9 @@ impl RequestHandler {
                 self.emit(LifecycleEvent::WindowLayoutChanged { target })
                     .await;
             }
-            if let Response::BreakPane(success) = &response {
-                let target_window = WindowTarget::with_window(
-                    success.target.session_name().clone(),
-                    success.target.window_index(),
-                );
-                self.emit(LifecycleEvent::WindowLinked {
-                    session_name: target_session_name.clone(),
-                    target: Some(target_window.clone()),
-                })
-                .await;
+            if let Some(linked_event) = linked_event {
+                self.pause_before_window_lifecycle_emit().await;
+                self.emit_prepared(linked_event).await;
             }
             self.finish_pane_transfer_effects(effects, &removed_sessions, &target_session_name)
                 .await;

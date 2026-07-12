@@ -834,6 +834,16 @@ pub(in crate::handler) fn prepare_lifecycle_event(
     deferred.with_hooks(hooks)
 }
 
+pub(in crate::handler) fn prepare_lifecycle_event_if_enabled(
+    state: &mut crate::pane_terminals::HandlerState,
+    event: &LifecycleEvent,
+) -> Option<QueuedLifecycleEvent> {
+    if hooks_disabled() {
+        return None;
+    }
+    Some(prepare_lifecycle_event(state, event))
+}
+
 pub(in crate::handler) fn defer_lifecycle_event(
     state: &crate::pane_terminals::HandlerState,
     event: &LifecycleEvent,

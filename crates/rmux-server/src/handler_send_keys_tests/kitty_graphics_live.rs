@@ -46,7 +46,7 @@ async fn live_attach_kitty_graphics_apc_passes_through_unchanged_when_chunked() 
 }
 
 #[tokio::test]
-async fn live_attach_kitty_graphics_apc_does_not_capture_meta_underscore() {
+async fn live_attach_meta_underscore_forwards_unchanged_after_escape_timeout() {
     let handler = RequestHandler::new();
     let alpha = session_name("alpha");
     let requester_pid = std::process::id();
@@ -72,6 +72,14 @@ async fn live_attach_kitty_graphics_apc_does_not_capture_meta_underscore() {
         .handle_attached_live_input(requester_pid, &mut pending_input, b"\x1b_")
         .await
         .expect("meta underscore input");
+    assert_eq!(pending_input, b"\x1b_");
+    assert!(
+        handler
+            .flush_attached_pending_escape_input(requester_pid, &mut pending_input)
+            .await
+            .expect("meta underscore escape timeout"),
+        "timed-out meta underscore is forwarded",
+    );
     assert!(pending_input.is_empty());
 
     handler

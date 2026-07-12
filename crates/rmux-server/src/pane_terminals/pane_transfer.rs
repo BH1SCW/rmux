@@ -124,31 +124,39 @@ impl HandlerState {
         &mut self,
         request: BreakPaneRequest,
     ) -> Result<BreakPaneResponse, RmuxError> {
+        let explicit_name = request.name.is_some();
         let destination_session_name = request.target.as_ref().map_or_else(
             || request.source.session_name().clone(),
             |target| target.session_name().clone(),
         );
+        let shares_grouped_window_state = sessions_share_grouped_window_state(
+            &self.sessions,
+            request.source.session_name(),
+            &destination_session_name,
+        );
 
         if request.source.session_name() != &destination_session_name
-            && sessions_share_grouped_window_state(
-                &self.sessions,
-                request.source.session_name(),
-                &destination_session_name,
-            )
+            && shares_grouped_window_state
             && pane_is_only_pane_in_window(&self.sessions, &request.source)
         {
             return Err(RmuxError::Server("sessions are grouped".to_owned()));
         }
 
-        if sessions_share_grouped_window_state(
-            &self.sessions,
-            request.source.session_name(),
-            &destination_session_name,
-        ) {
-            return self.break_pane_within_group(request, destination_session_name);
+        let response = if shares_grouped_window_state {
+            self.break_pane_within_group(request, destination_session_name)
+        } else {
+            self.break_pane_across_sessions(request, destination_session_name)
+        }?;
+        if explicit_name {
+            // `-n` pins the destination name. A moved window can carry the
+            // source's auto-name marker, which would otherwise override the
+            // explicit name on the next pane activity callback.
+            self.clear_auto_named_window_family(
+                response.target.session_name(),
+                response.target.window_index(),
+            );
         }
-
-        self.break_pane_across_sessions(request, destination_session_name)
+        Ok(response)
     }
 }
 

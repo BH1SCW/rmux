@@ -12,7 +12,8 @@ use super::super::{
     RequestHandler,
 };
 use super::pane_io_encoding::{
-    encode_mouse_for_target, prepare_attached_pane_input_writes, write_attached_bytes_to_target_io,
+    encode_mouse_for_target, prepare_attached_pane_input_writes, prepare_pane_input_write,
+    write_attached_bytes_to_target_io, PaneInputLiveness,
 };
 use super::pane_prompt_input::{
     decode_prompt_input_event, is_extended_key_prefix, prompt_text_prefix_len,
@@ -546,6 +547,25 @@ impl RequestHandler {
                 .map_err(io_other)?;
         }
         Ok(())
+    }
+
+    async fn write_attached_target_bytes(&self, attach_pid: u32, bytes: &[u8]) -> io::Result<()> {
+        if self.attached_client_input_is_read_only(attach_pid).await? {
+            return Ok(());
+        }
+
+        let target = self
+            .attached_input_target(attach_pid)
+            .await
+            .map_err(io_other)?;
+        let write = {
+            let mut state = self.state.lock().await;
+            prepare_pane_input_write(&mut state, &target, bytes, PaneInputLiveness::TolerateDead)
+                .map_err(io_other)?
+        };
+        write_attached_bytes_to_target_io(write, bytes.to_vec())
+            .await
+            .map_err(io_other)
     }
 
     async fn write_attached_bracketed_paste(&self, attach_pid: u32, body: &[u8]) -> io::Result<()> {

@@ -17,6 +17,13 @@ pub(super) fn decode_kitty_graphics_apc_after_append(
     input: &[u8],
     new_input_at: usize,
 ) -> KittyGraphicsApcDecode {
+    if !input.is_empty()
+        && input.len() < KITTY_GRAPHICS_APC_START.len()
+        && KITTY_GRAPHICS_APC_START.starts_with(input)
+    {
+        return KittyGraphicsApcDecode::Partial;
+    }
+
     if input.starts_with(KITTY_GRAPHICS_APC_START) {
         // Bytes before the delimiter overlap were already searched while this
         // partial APC was retained.
@@ -45,6 +52,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 mod tests {
     use super::{
         decode_kitty_graphics_apc, decode_kitty_graphics_apc_after_append, KittyGraphicsApcDecode,
+        KITTY_GRAPHICS_APC_START,
     };
 
     #[test]
@@ -90,11 +98,22 @@ mod tests {
     }
 
     #[test]
-    fn leaves_meta_underscore_for_key_decoder() {
+    fn retains_ambiguous_meta_underscore_prefix() {
         assert_eq!(
             decode_kitty_graphics_apc(b"\x1b_"),
-            KittyGraphicsApcDecode::NotKittyGraphics
+            KittyGraphicsApcDecode::Partial
         );
+    }
+
+    #[test]
+    fn retains_every_fragmented_start_prefix() {
+        for split in 1..KITTY_GRAPHICS_APC_START.len() {
+            assert_eq!(
+                decode_kitty_graphics_apc(&KITTY_GRAPHICS_APC_START[..split]),
+                KittyGraphicsApcDecode::Partial,
+                "Kitty APC start split at byte {split}",
+            );
+        }
     }
 
     #[test]

@@ -233,8 +233,9 @@ mod tests {
     use super::*;
     use crate::pane_io::AttachControl;
     use rmux_proto::{
-        NewSessionRequest, NewWindowRequest, PaneTarget, ResolveTargetRequest, Response,
-        SelectPaneRequest, SplitDirection, SplitWindowRequest, SplitWindowTarget, Target,
+        HookLifecycle, HookName, NewSessionRequest, NewWindowRequest, PaneKillRequest, PaneTarget,
+        PaneTargetRef, ResolveTargetRequest, Response, ScopeSelector, SelectPaneRequest,
+        SetHookRequest, SplitDirection, SplitWindowRequest, SplitWindowTarget, Target,
         TerminalSize,
     };
 
@@ -430,6 +431,72 @@ mod tests {
             RequesterEnvironmentContext::default()
         );
     }
+
+    #[tokio::test]
+    async fn pane_kill_after_target_stays_in_the_addressed_detached_session() {
+        let handler = RequestHandler::new();
+        let alpha = session_name("after-pane-kill-alpha");
+        let zeta = session_name("after-pane-kill-zeta");
+        for session in [&alpha, &zeta] {
+            let response = handler
+                .handle(Request::NewSession(NewSessionRequest {
+                    session_name: session.clone(),
+                    detached: true,
+                    size: Some(TerminalSize { cols: 80, rows: 24 }),
+                    environment: None,
+                }))
+                .await;
+            assert!(matches!(response, Response::NewSession(_)), "{response:?}");
+        }
+        let split = handler
+            .handle(Request::SplitWindow(SplitWindowRequest {
+                target: SplitWindowTarget::Session(zeta.clone()),
+                direction: SplitDirection::Vertical,
+                before: false,
+                environment: None,
+            }))
+            .await;
+        assert!(matches!(split, Response::SplitWindow(_)), "{split:?}");
+        let removed_pane_id = {
+            let state = handler.state.lock().await;
+            state
+                .sessions
+                .session(&zeta)
+                .and_then(|session| session.window_at(0))
+                .and_then(|window| window.pane(1))
+                .expect("second zeta pane exists")
+                .id()
+        };
+        let hook = handler
+            .handle(Request::SetHook(SetHookRequest {
+                scope: ScopeSelector::Session(zeta.clone()),
+                hook: HookName::AfterKillPane,
+                command: "set-buffer -b pane-kill-after local".to_owned(),
+                lifecycle: HookLifecycle::Persistent,
+            }))
+            .await;
+        assert!(matches!(hook, Response::SetHook(_)), "{hook:?}");
+        let request = Request::PaneKill(PaneKillRequest {
+            target: PaneTargetRef::by_id(zeta.clone(), removed_pane_id),
+            kill_all_except: false,
+        });
+        let response = handler.handle(request.clone()).await;
+        assert!(matches!(response, Response::KillPane(_)), "{response:?}");
+
+        let state = handler.state.lock().await;
+        assert_eq!(
+            state
+                .buffers
+                .show(Some("pane-kill-after"))
+                .expect("addressed session-local after-kill-pane hook ran")
+                .1,
+            b"local"
+        );
+        assert_eq!(
+            target_for_request_response(&state, &request, &response, None),
+            Some(Target::Pane(PaneTarget::with_window(zeta, 0, 0)))
+        );
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -622,6 +689,9 @@ pub(in crate::handler) fn target_for_request_response(
                 .map(|target| Target::Pane(target.clone()))
                 .or_else(|| fallback_current_target(state, attached_session)),
             Request::KillPane(request) => Some(Target::Pane(request.target.clone())),
+            Request::PaneKill(request) => {
+                active_session_target(&state.sessions, request.target.session_name())
+            }
             Request::ResizePane(request) => Some(Target::Pane(request.target.clone())),
             Request::CapturePane(request) => Some(Target::Pane(request.target.clone())),
             Request::PaneSnapshot(request) => Some(Target::Pane(request.target.clone())),

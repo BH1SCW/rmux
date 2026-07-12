@@ -607,8 +607,11 @@ impl RequestHandler {
                         self.write_attached_bytes(attach_pid, &pending_input[raw_start..offset])
                             .await?;
                     }
-                    self.write_attached_bytes(attach_pid, &pending_input[offset..offset + size])
-                        .await?;
+                    self.write_attached_target_bytes(
+                        attach_pid,
+                        &pending_input[offset..offset + size],
+                    )
+                    .await?;
                     forwarded_to_pane = true;
                     offset += size;
                     raw_start = offset;
@@ -636,8 +639,11 @@ impl RequestHandler {
                     forwarded_to_pane = true;
                 }
                 if target_focus_events {
-                    self.write_attached_bytes(attach_pid, &pending_input[offset..offset + 3])
-                        .await?;
+                    self.write_attached_target_bytes(
+                        attach_pid,
+                        &pending_input[offset..offset + 3],
+                    )
+                    .await?;
                     forwarded_to_pane = true;
                 }
                 self.handle_attached_terminal_control_event(attach_pid, &target, event)
@@ -679,6 +685,21 @@ impl RequestHandler {
                             });
                         }
                     }
+                    continue;
+                }
+                TerminalResponseDecode::PaneBound { size } => {
+                    if raw_start < offset {
+                        self.write_attached_bytes(attach_pid, &pending_input[raw_start..offset])
+                            .await?;
+                    }
+                    self.write_attached_target_bytes(
+                        attach_pid,
+                        &pending_input[offset..offset + size],
+                    )
+                    .await?;
+                    forwarded_to_pane = true;
+                    offset += size;
+                    raw_start = offset;
                     continue;
                 }
                 TerminalResponseDecode::Partial => {

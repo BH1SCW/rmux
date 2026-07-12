@@ -8,16 +8,20 @@ use rmux_proto::{SessionId, SessionName, WindowId, WindowTarget};
 
 use super::super::super::RequestHandler;
 use super::super::SilenceTimerState;
-use super::{
-    desired_silence_timer, desired_silence_timers, monitor_silence_seconds, DesiredSilenceTimer,
-};
+use super::{desired_silence_timers, monitor_silence_seconds, DesiredSilenceTimer};
 use crate::pane_terminals::HandlerState;
+
+#[path = "window_mutations/fanout.rs"]
+mod fanout;
+
+use fanout::resolve_silence_timer_target;
 
 #[derive(Clone)]
 pub(in crate::handler) struct SilenceTimerWindowMutation {
     timers: Vec<PlannedSilenceTimer>,
     windows: Vec<PlannedWindowIdentity>,
     target_overrides: HashMap<WindowTarget, Option<WindowTarget>>,
+    fanout_targets: HashMap<WindowTarget, Vec<WindowTarget>>,
 }
 
 #[derive(Clone)]
@@ -37,11 +41,6 @@ struct PlannedWindowIdentity {
     occurrence: StableWindowOccurrence,
     was_monitored: bool,
     had_matching_timer: bool,
-}
-
-struct ResolvedSilenceTimerTarget {
-    target: WindowTarget,
-    session_id: SessionId,
 }
 
 #[derive(Clone, Copy)]
@@ -168,6 +167,7 @@ impl RequestHandler {
             timers,
             windows,
             target_overrides: HashMap::new(),
+            fanout_targets: HashMap::new(),
         }
     }
 
@@ -184,6 +184,7 @@ impl RequestHandler {
             timers: planned_timers,
             windows: planned_windows,
             target_overrides,
+            fanout_targets,
         } = mutation;
         let mut represented_targets = HashSet::new();
         let mut expired_targets = HashSet::new();
@@ -213,7 +214,7 @@ impl RequestHandler {
             .filter(|desired| !target_has_silence_flag(state, &desired.target))
             .filter(|desired| !target_group_contains_any(state, &desired.target, &expired_targets))
             .collect::<Vec<_>>();
-        let resolved = planned_timers
+        let primary_resolved = planned_timers
             .into_iter()
             .map(|planned| {
                 let destination = (!removed_targets.contains(&planned.source))
@@ -230,24 +231,40 @@ impl RequestHandler {
                     })
                     .flatten()
                     .and_then(|target| {
-                        desired_silence_timer(
-                            state,
-                            target.clone(),
-                            monitor_silence_seconds(
-                                &state.options,
-                                target.session_name(),
-                                target.window_index(),
-                            ),
-                        )
-                        .filter(|desired| {
-                            desired.window_id == planned.window_id && desired.seconds > 0
-                        })
-                        .map(|desired| ResolvedSilenceTimerTarget {
-                            target,
-                            session_id: desired.session_id,
-                        })
+                        resolve_silence_timer_target(state, target, planned.window_id)
                     });
                 (planned, destination)
+            })
+            .collect::<Vec<_>>();
+        let primary_targets = primary_resolved
+            .iter()
+            .filter_map(|(_, destination)| {
+                destination
+                    .as_ref()
+                    .map(|destination| destination.target.clone())
+            })
+            .collect::<HashSet<_>>();
+        let resolved = primary_resolved
+            .into_iter()
+            .map(|(planned, primary)| {
+                let mut destinations = primary.into_iter().collect::<Vec<_>>();
+                if let Some(fanout) = fanout_targets.get(&planned.source) {
+                    for target in fanout {
+                        if destinations
+                            .iter()
+                            .any(|destination| destination.target == *target)
+                            || primary_targets.contains(target)
+                        {
+                            continue;
+                        }
+                        if let Some(destination) =
+                            resolve_silence_timer_target(state, target.clone(), planned.window_id)
+                        {
+                            destinations.push(destination);
+                        }
+                    }
+                }
+                (planned, destinations)
             })
             .collect::<Vec<_>>();
 
@@ -259,11 +276,11 @@ impl RequestHandler {
             .lock()
             .expect("silence timer mutex must not be poisoned");
         let mut original_generations = HashMap::new();
-        for (planned, destination) in &resolved {
+        for (planned, destinations) in &resolved {
             if let Some(timer) = timers.get(&planned.source) {
                 let _ = original_generations.insert(planned.source.clone(), timer.generation);
             }
-            if let Some(destination) = destination {
+            for destination in destinations {
                 if let Some(timer) = timers.get(&destination.target) {
                     let _ =
                         original_generations.insert(destination.target.clone(), timer.generation);
@@ -280,10 +297,13 @@ impl RequestHandler {
         // chains overlap (for example 2->1 while the removed window occupied
         // 1), so incremental moves would overwrite a still-live timer.
         let mut extracted = Vec::new();
-        for (planned, destination) in resolved {
-            if destination.as_ref().is_some_and(|destination| {
-                destination.target == planned.source && destination.session_id == planned.session_id
-            }) {
+        for (planned, destinations) in resolved {
+            if destinations.len() == 1
+                && destinations.first().is_some_and(|destination| {
+                    destination.target == planned.source
+                        && destination.session_id == planned.session_id
+                })
+            {
                 continue;
             }
             let matches_plan = timers.get(&planned.source).is_some_and(|timer| {
@@ -298,44 +318,46 @@ impl RequestHandler {
                 .remove(&planned.source)
                 .expect("validated silence timer must still exist");
             timer.task.abort();
-            extracted.push((planned, destination, timer));
+            extracted.push((planned, destinations, timer));
         }
 
-        for (planned, destination, timer) in extracted {
-            let Some(destination) = destination else {
-                continue;
-            };
-            if timers.contains_key(&destination.target) {
-                continue;
-            }
-            let generation = timer
-                .generation
-                .max(
-                    original_generations
-                        .get(&destination.target)
-                        .copied()
-                        .unwrap_or(0),
-                )
-                .saturating_add(1);
-            let deadline = timer.deadline;
-            let task = self.spawn_silence_timer_task(
-                destination.target.clone(),
-                destination.session_id,
-                planned.window_id,
-                generation,
-                deadline,
-            );
-            let previous = timers.insert(
-                destination.target,
-                SilenceTimerState {
-                    session_id: destination.session_id,
-                    window_id: planned.window_id,
+        for (planned, destinations, timer) in extracted {
+            for destination in destinations {
+                if timers.contains_key(&destination.target) {
+                    continue;
+                }
+                let generation = timer
+                    .generation
+                    .max(
+                        original_generations
+                            .get(&destination.target)
+                            .copied()
+                            .unwrap_or(0),
+                    )
+                    .saturating_add(1);
+                let deadline = timer.deadline;
+                let task = self.spawn_silence_timer_task(
+                    destination.target.clone(),
+                    destination.session_id,
+                    planned.window_id,
                     generation,
                     deadline,
-                    task,
-                },
-            );
-            debug_assert!(previous.is_none(), "silence timer move must be injective");
+                );
+                let previous = timers.insert(
+                    destination.target,
+                    SilenceTimerState {
+                        session_id: destination.session_id,
+                        window_id: planned.window_id,
+                        generation,
+                        deadline,
+                        task,
+                    },
+                );
+                debug_assert!(
+                    previous.is_none(),
+                    "silence timer fanout destinations must be injective"
+                );
+            }
         }
 
         // A structural window mutation arms only missing post-mutation targets.

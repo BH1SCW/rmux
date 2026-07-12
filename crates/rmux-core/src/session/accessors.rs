@@ -29,14 +29,14 @@ fn remap_local_winlink_alert_flags(
     previous_flags: &BTreeMap<u32, AlertFlags>,
     synchronized_windows: &BTreeMap<u32, Window>,
     source_flags: &BTreeMap<u32, AlertFlags>,
-    explicit_index_map: Option<&BTreeMap<u32, u32>>,
+    winlink_alert_map: Option<&BTreeMap<u32, u32>>,
 ) -> BTreeMap<u32, AlertFlags> {
     let mut synchronized_indices = BTreeMap::new();
     let mut claimed = BTreeSet::new();
 
-    if let Some(explicit_index_map) = explicit_index_map {
+    if let Some(winlink_alert_map) = winlink_alert_map {
         for (&previous_index, previous_window) in previous_windows {
-            let Some(&next_index) = explicit_index_map.get(&previous_index) else {
+            let Some(&next_index) = winlink_alert_map.get(&previous_index) else {
                 continue;
             };
             if synchronized_windows
@@ -205,6 +205,27 @@ impl Session {
 
     /// Synchronizes shared grouped-session window state from the source session while preserving the local current window when possible.
     pub fn synchronize_group_from(&mut self, source: &Session) {
+        self.synchronize_group_from_with_optional_winlink_alert_map(source, None);
+    }
+
+    /// Synchronizes grouped windows by identity while applying an authoritative
+    /// permutation to peer-local winlink alert flags.
+    pub fn synchronize_group_from_with_winlink_alert_map(
+        &mut self,
+        source: &Session,
+        winlink_alert_map: &BTreeMap<u32, u32>,
+    ) {
+        self.synchronize_group_from_with_optional_winlink_alert_map(
+            source,
+            Some(winlink_alert_map),
+        );
+    }
+
+    fn synchronize_group_from_with_optional_winlink_alert_map(
+        &mut self,
+        source: &Session,
+        winlink_alert_map: Option<&BTreeMap<u32, u32>>,
+    ) {
         debug_assert_ne!(self.name, source.name);
         let previous_active = self.active_window;
         let previous_last = self.last_window;
@@ -232,7 +253,12 @@ impl Session {
                     && source.windows.contains_key(&previous_active))
                 .then_some(previous_active)
             });
-        self.synchronize_group_windows(source, synchronized_active, synchronized_last, None);
+        self.synchronize_group_windows(
+            source,
+            synchronized_active,
+            synchronized_last,
+            winlink_alert_map,
+        );
     }
 
     /// Synchronizes grouped window state while remapping selected source slots explicitly.
@@ -241,10 +267,23 @@ impl Session {
         source: &Session,
         index_map: &BTreeMap<u32, u32>,
     ) {
+        self.synchronize_group_from_with_window_selection_and_winlink_alert_maps(
+            source, index_map, index_map,
+        );
+    }
+
+    /// Synchronizes grouped windows with independent maps for peer selection
+    /// and peer-local winlink alert flags.
+    pub fn synchronize_group_from_with_window_selection_and_winlink_alert_maps(
+        &mut self,
+        source: &Session,
+        window_selection_map: &BTreeMap<u32, u32>,
+        winlink_alert_map: &BTreeMap<u32, u32>,
+    ) {
         debug_assert_ne!(self.name, source.name);
         let previous_active = self.active_window;
         let previous_last = self.last_window;
-        let synchronized_active = index_map
+        let synchronized_active = window_selection_map
             .get(&previous_active)
             .copied()
             .unwrap_or(previous_active);
@@ -255,7 +294,7 @@ impl Session {
         };
         let synchronized_last = previous_last
             .map(|window_index| {
-                index_map
+                window_selection_map
                     .get(&window_index)
                     .copied()
                     .unwrap_or(window_index)
@@ -267,7 +306,7 @@ impl Session {
             source,
             synchronized_active,
             synchronized_last,
-            Some(index_map),
+            Some(winlink_alert_map),
         );
     }
 
@@ -276,14 +315,14 @@ impl Session {
         source: &Session,
         active_window: u32,
         last_window: Option<u32>,
-        explicit_index_map: Option<&BTreeMap<u32, u32>>,
+        winlink_alert_map: Option<&BTreeMap<u32, u32>>,
     ) {
         let synchronized_alert_flags = remap_local_winlink_alert_flags(
             &self.windows,
             &self.winlink_alert_flags,
             &source.windows,
             &source.winlink_alert_flags,
-            explicit_index_map,
+            winlink_alert_map,
         );
         self.windows = source.windows.clone();
         self.winlink_alert_flags = synchronized_alert_flags;

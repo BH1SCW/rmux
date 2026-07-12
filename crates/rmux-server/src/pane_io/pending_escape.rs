@@ -10,7 +10,7 @@ pub(super) fn is_pending_escape(input: &[u8]) -> bool {
         b"\x1b]12;",
         b"\x1b]52;",
     ];
-    matches!(input, b"\x1b" | b"\x1b[" | b"\x1bO")
+    matches!(input, b"\x1b" | b"\x1b[" | b"\x1bO" | b"\x1b_")
         || CONSUMED_OSC_PREFIXES.iter().any(|prefix| {
             !input.is_empty() && input.len() < prefix.len() && prefix.starts_with(input)
         })
@@ -61,6 +61,10 @@ mod tests {
         assert!(flush.deadline().is_some());
         flush.sync(b"\x1bO", Duration::from_millis(500));
         assert!(flush.deadline().is_some());
+        flush.sync(b"\x1b_", Duration::from_millis(500));
+        assert!(flush.deadline().is_some());
+        flush.sync(b"\x1b_G", Duration::from_millis(500));
+        assert!(flush.deadline().is_none());
         flush.sync(b"\x1b]52", Duration::from_millis(500));
         assert!(flush.deadline().is_some());
         flush.sync(b"\x1b]52;", Duration::from_millis(500));

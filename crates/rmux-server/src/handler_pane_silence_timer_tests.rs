@@ -696,9 +696,9 @@ async fn cross_session_single_pane_break_preserves_moved_and_shifted_alias_deadl
     );
 
     let inserted_peer = timer_snapshot(&handler, &WindowTarget::with_window(peer, 1));
-    let old_deadlines = before.map(|snapshot| snapshot.1);
-    assert!(
-        !old_deadlines.contains(&inserted_peer.1),
-        "the new non-syntactic group alias must arm a fresh silence deadline"
+    assert_eq!(
+        inserted_peer.1, before[0].1,
+        "the new non-syntactic group alias inherits the addressed source deadline"
     );
+    assert!(inserted_peer.0 > before[0].0);
 }

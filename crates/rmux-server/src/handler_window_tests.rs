@@ -146,6 +146,25 @@ async fn insert_window(handler: &RequestHandler, session_name: &SessionName, win
         .expect("window terminal insert succeeds");
 }
 
+async fn link_duplicate_window(
+    handler: &RequestHandler,
+    session_name: &SessionName,
+    source_index: u32,
+    destination_index: u32,
+) {
+    let response = handler
+        .handle(Request::LinkWindow(LinkWindowRequest {
+            source: WindowTarget::with_window(session_name.clone(), source_index),
+            target: WindowTarget::with_window(session_name.clone(), destination_index),
+            after: false,
+            before: false,
+            kill_destination: false,
+            detached: true,
+        }))
+        .await;
+    assert!(matches!(response, Response::LinkWindow(_)), "{response:?}");
+}
+
 fn assert_refresh(control: AttachControl) {
     assert!(matches!(control, AttachControl::Switch(_)));
 }
@@ -185,6 +204,9 @@ mod relative_metadata;
 
 #[path = "handler_window_tests/swap_rotate.rs"]
 mod swap_rotate;
+
+#[path = "handler_window_tests/silence_fanout.rs"]
+mod silence_fanout;
 
 #[path = "handler_window_tests/link_unlink.rs"]
 mod link_unlink;

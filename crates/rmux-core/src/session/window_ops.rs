@@ -144,7 +144,9 @@ impl Session {
         }
 
         let removed = if kill_destination {
-            self.replace_window(window_index, window)?
+            let removed = self.replace_window(window_index, window)?;
+            let _ = self.clear_all_winlink_alert_flags(window_index);
+            removed
         } else {
             self.insert_existing_window(window_index, window)?;
             return if select_destination {

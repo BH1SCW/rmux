@@ -9,7 +9,8 @@ use rmux_proto::{
 
 use super::super::{
     defer_lifecycle_event, prepare_deferred_lifecycle_event, prepare_lifecycle_event,
-    DeferredLifecycleEvent, QueuedLifecycleEvent, RequestHandler,
+    prepare_lifecycle_event_if_enabled, DeferredLifecycleEvent, QueuedLifecycleEvent,
+    RequestHandler,
 };
 use crate::pane_terminals::HandlerState;
 
@@ -23,7 +24,7 @@ pub(super) struct MoveWindowEffects {
 }
 
 pub(super) struct PreparedMoveWindowEffects {
-    linked_event: Option<LifecycleEvent>,
+    linked_event: Option<QueuedLifecycleEvent>,
     lifecycle_events: Vec<PreparedLifecycleEffect>,
     removed_sessions: Vec<SessionName>,
     refresh_sessions: Vec<SessionName>,
@@ -154,7 +155,8 @@ impl MoveWindowEffects {
             .then(|| LifecycleEvent::WindowLinked {
                 session_name: response.session_name.clone(),
                 target: response.target.clone(),
-            });
+            })
+            .and_then(|event| prepare_lifecycle_event_if_enabled(state, &event));
         let removed_sessions = source_family_sessions
             .iter()
             .filter(|session_name| state.sessions.session(session_name).is_none())
@@ -219,7 +221,8 @@ impl MoveWindowEffects {
 impl RequestHandler {
     pub(super) async fn finish_move_window_effects(&self, effects: PreparedMoveWindowEffects) {
         if let Some(event) = effects.linked_event {
-            self.emit(event).await;
+            self.pause_before_window_lifecycle_emit().await;
+            self.emit_prepared(event).await;
         }
         for effect in effects.lifecycle_events {
             match effect {

@@ -309,6 +309,127 @@ async fn cross_session_single_pane_break_moves_window_metadata() {
 }
 
 #[tokio::test]
+async fn cross_session_single_pane_break_explicit_name_clears_automatic_tracking() {
+    let handler = RequestHandler::new();
+    let source_session = create_session(&handler, "named-break-source").await;
+    let destination_session = create_session(&handler, "named-break-destination").await;
+    let source_window = WindowTarget::with_window(source_session.clone(), 0);
+    let destination_window = WindowTarget::with_window(destination_session.clone(), 1);
+    mark_auto_named(&handler, &source_window).await;
+
+    let response = handler
+        .handle(Request::BreakPane(Box::new(BreakPaneRequest {
+            source: PaneTarget::with_window(source_session, 0, 0),
+            target: Some(destination_window.clone()),
+            name: Some("pinned".to_owned()),
+            detached: true,
+            after: false,
+            before: false,
+            print_target: false,
+            format: None,
+        })))
+        .await;
+    assert!(matches!(response, Response::BreakPane(_)), "{response:?}");
+
+    let state = handler.state.lock().await;
+    let window = state
+        .sessions
+        .session(&destination_session)
+        .and_then(|session| session.window_at(1))
+        .expect("explicitly named destination window exists");
+    assert_eq!(window.name(), Some("pinned"));
+    assert!(!window.automatic_rename());
+    assert!(!state.tracks_auto_named_window(&destination_session, 1));
+}
+
+#[tokio::test]
+async fn same_session_single_pane_break_explicit_name_clears_automatic_tracking() {
+    let handler = RequestHandler::new();
+    let session = create_session(&handler, "named-same-break").await;
+    create_window(&handler, &session, 1).await;
+    let source_window = WindowTarget::with_window(session.clone(), 1);
+    let destination_window = WindowTarget::with_window(session.clone(), 3);
+    mark_auto_named(&handler, &source_window).await;
+
+    let response = handler
+        .handle(Request::BreakPane(Box::new(BreakPaneRequest {
+            source: PaneTarget::with_window(session.clone(), 1, 0),
+            target: Some(destination_window),
+            name: Some("pinned".to_owned()),
+            detached: true,
+            after: false,
+            before: false,
+            print_target: false,
+            format: None,
+        })))
+        .await;
+    assert!(matches!(response, Response::BreakPane(_)), "{response:?}");
+
+    let state = handler.state.lock().await;
+    let window = state
+        .sessions
+        .session(&session)
+        .and_then(|session| session.window_at(3))
+        .expect("explicitly named destination window exists");
+    assert_eq!(window.name(), Some("pinned"));
+    assert!(!window.automatic_rename());
+    assert!(!state.tracks_auto_named_window(&session, 3));
+}
+
+#[tokio::test]
+async fn linked_last_pane_break_explicit_name_clears_family_automatic_tracking() {
+    let handler = RequestHandler::new();
+    let source_session = create_session(&handler, "named-linked-break-source").await;
+    create_window(&handler, &source_session, 1).await;
+    let linked_session = create_session(&handler, "named-linked-break-peer").await;
+    let destination_session = create_session(&handler, "named-linked-break-destination").await;
+    let source_window = WindowTarget::with_window(source_session.clone(), 1);
+    let linked_window = WindowTarget::with_window(linked_session.clone(), 1);
+    let destination_window = WindowTarget::with_window(destination_session.clone(), 1);
+    mark_auto_named(&handler, &source_window).await;
+    let linked = handler
+        .handle(Request::LinkWindow(LinkWindowRequest {
+            source: source_window.clone(),
+            target: linked_window.clone(),
+            after: false,
+            before: false,
+            kill_destination: false,
+            detached: true,
+        }))
+        .await;
+    assert!(matches!(linked, Response::LinkWindow(_)), "{linked:?}");
+
+    let response = handler
+        .handle(Request::BreakPane(Box::new(BreakPaneRequest {
+            source: PaneTarget::with_window(source_session, 1, 0),
+            target: Some(destination_window.clone()),
+            name: Some("pinned".to_owned()),
+            detached: true,
+            after: false,
+            before: false,
+            print_target: false,
+            format: None,
+        })))
+        .await;
+    assert!(matches!(response, Response::BreakPane(_)), "{response:?}");
+
+    let state = handler.state.lock().await;
+    for target in [&destination_window, &linked_window] {
+        let window = state
+            .sessions
+            .session(target.session_name())
+            .and_then(|session| session.window_at(target.window_index()))
+            .unwrap_or_else(|| panic!("explicitly named linked window {target} exists"));
+        assert_eq!(window.name(), Some("pinned"), "unexpected name at {target}");
+        assert!(
+            !window.automatic_rename(),
+            "auto rename enabled at {target}"
+        );
+        assert!(!state.tracks_auto_named_window(target.session_name(), target.window_index()));
+    }
+}
+
+#[tokio::test]
 async fn linked_single_pane_break_moves_metadata_to_the_new_alias() {
     let handler = RequestHandler::new();
     let source_session = create_session(&handler, "metadata-linked-source").await;

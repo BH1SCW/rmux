@@ -294,6 +294,37 @@ async fn wait_for_two_pane_activity_to_settle(
     }
 }
 
+async fn wait_for_silence_timer_to_settle(
+    handler: &RequestHandler,
+    target: &WindowTarget,
+) -> (u64, tokio::time::Instant) {
+    let deadline = tokio::time::Instant::now() + ACTIVITY_BASELINE_TIMEOUT;
+    let mut previous = handler
+        .silence_timer_snapshot_for_test(target)
+        .unwrap_or_else(|| panic!("silence timer for {target} is armed"));
+    let mut stable_since = tokio::time::Instant::now();
+
+    loop {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let current = handler
+            .silence_timer_snapshot_for_test(target)
+            .unwrap_or_else(|| panic!("silence timer for {target} remains armed"));
+        let now = tokio::time::Instant::now();
+        if current == previous {
+            if now.duration_since(stable_since) >= ACTIVITY_BASELINE_SETTLE {
+                return current;
+            }
+        } else {
+            previous = current;
+            stable_since = now;
+        }
+        assert!(
+            now < deadline,
+            "silence timer baseline did not settle for {target}; last snapshot: {previous:?}"
+        );
+    }
+}
+
 #[cfg(unix)]
 fn quiet_alert_command() -> Vec<String> {
     ["/bin/sh", "-c", "sleep 60"]
@@ -2499,12 +2530,15 @@ async fn link_window_after_moves_silence_expiry_to_new_target_without_delay() {
         &handler,
         ScopeSelector::Window(shifted_target.clone()),
         OptionName::MonitorSilence,
-        "2",
+        "4",
     )
     .await;
-    let original_deadline = handler
-        .silence_timer_snapshot_for_test(&shifted_target)
-        .expect("timer to shift is armed")
+    // ConPTY can deliver the final quiet-command startup activity after pane
+    // startup itself has completed. Establish the timer baseline only after
+    // that coalesced activity has drained; this test exercises structural
+    // rekeying, not startup scheduling latency.
+    let original_deadline = wait_for_silence_timer_to_settle(&handler, &shifted_target)
+        .await
         .1;
     tokio::time::sleep(Duration::from_secs(1)).await;
 

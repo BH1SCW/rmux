@@ -253,7 +253,7 @@ impl RequestHandler {
         let socket_path = self.socket_path();
         #[cfg(windows)]
         let mut deferred_initial_spawn = None;
-        let response = {
+        let (response, silence_template_session) = {
             let mut state = self.state.lock().await;
             let creation_options = resolve_session_creation_options(
                 &state.options,
@@ -446,11 +446,16 @@ impl RequestHandler {
                 }
             }
 
-            Response::NewSession(NewSessionResponse {
-                session_name,
-                detached,
-                output: None,
-            })
+            let silence_template_session =
+                created_group.and_then(|created| created.template_session);
+            (
+                Response::NewSession(NewSessionResponse {
+                    session_name,
+                    detached,
+                    output: None,
+                }),
+                silence_template_session,
+            )
         };
 
         let Response::NewSession(success) = &response else {
@@ -469,8 +474,13 @@ impl RequestHandler {
             )
             .await;
         }
-        self.finish_new_session_lifecycle(requester_pid, &session_name, detached)
-            .await;
+        self.finish_new_session_lifecycle(
+            requester_pid,
+            &session_name,
+            silence_template_session.as_ref(),
+            detached,
+        )
+        .await;
 
         if !request.print_session_info {
             return response;

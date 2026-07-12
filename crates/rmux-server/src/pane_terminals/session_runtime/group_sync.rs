@@ -116,6 +116,46 @@ impl HandlerState {
         source_session_name: &SessionName,
         index_map: &BTreeMap<u32, u32>,
     ) -> Result<Vec<SessionName>, RmuxError> {
+        self.synchronize_session_group_from_with_window_selection_and_winlink_alert_maps(
+            source_session_name,
+            index_map,
+            index_map,
+        )
+    }
+
+    pub(crate) fn synchronize_session_group_from_with_winlink_alert_map(
+        &mut self,
+        source_session_name: &SessionName,
+        winlink_alert_map: &BTreeMap<u32, u32>,
+    ) -> Result<Vec<SessionName>, RmuxError> {
+        self.synchronize_session_group_from_using(source_session_name, |member, source| {
+            member.synchronize_group_from_with_winlink_alert_map(source, winlink_alert_map);
+        })
+    }
+
+    pub(crate) fn synchronize_session_group_from_with_window_selection_and_winlink_alert_maps(
+        &mut self,
+        source_session_name: &SessionName,
+        window_selection_map: &BTreeMap<u32, u32>,
+        winlink_alert_map: &BTreeMap<u32, u32>,
+    ) -> Result<Vec<SessionName>, RmuxError> {
+        self.synchronize_session_group_from_using(source_session_name, |member, source| {
+            member.synchronize_group_from_with_window_selection_and_winlink_alert_maps(
+                source,
+                window_selection_map,
+                winlink_alert_map,
+            );
+        })
+    }
+
+    fn synchronize_session_group_from_using<F>(
+        &mut self,
+        source_session_name: &SessionName,
+        synchronize: F,
+    ) -> Result<Vec<SessionName>, RmuxError>
+    where
+        F: Fn(&mut Session, &Session),
+    {
         let source_session = self
             .sessions
             .session(source_session_name)
@@ -133,7 +173,7 @@ impl HandlerState {
                 continue;
             }
             self.synchronize_group_member(&source_session, &member_name, |member, source| {
-                member.synchronize_group_from_with_window_selection_map(source, index_map);
+                synchronize(member, source);
             })?;
             synchronized.push(member_name);
         }

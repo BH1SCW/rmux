@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rmux_core::{HookStore, OptionStore, Session};
 use rmux_proto::{
@@ -172,8 +172,19 @@ impl HandlerState {
 
         let adjusted_source =
             WindowTarget::with_window(session_name.clone(), adjusted_source_index);
-        let response =
-            self.move_window_within_session(adjusted_source, destination_index, false, detached);
+        let winlink_alert_map = relative_move_winlink_alert_map(
+            &previous_session,
+            &index_map,
+            adjusted_source_index,
+            destination_index,
+        );
+        let response = self.move_window_within_session(
+            adjusted_source,
+            destination_index,
+            false,
+            detached,
+            &winlink_alert_map,
+        );
         if let Err(error) = response {
             self.restore_move_window_relative_state(&session_name, rollback_state)?;
             return Err(error);
@@ -211,6 +222,30 @@ impl HandlerState {
         self.window_link_groups = rollback_state.window_link_groups;
         Ok(())
     }
+}
+
+fn relative_move_winlink_alert_map(
+    previous_session: &Session,
+    insertion_map: &BTreeMap<u32, u32>,
+    adjusted_source_index: u32,
+    destination_index: u32,
+) -> BTreeMap<u32, u32> {
+    previous_session
+        .windows()
+        .keys()
+        .map(|&previous_index| {
+            let shifted_index = insertion_map
+                .get(&previous_index)
+                .copied()
+                .unwrap_or(previous_index);
+            let final_index = if shifted_index == adjusted_source_index {
+                destination_index
+            } else {
+                shifted_index
+            };
+            (previous_index, final_index)
+        })
+        .collect()
 }
 
 struct MoveWindowRelativeRollbackState {

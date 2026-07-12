@@ -217,6 +217,7 @@ impl RequestHandler {
             affected_sessions,
             destroyed_sessions,
             removed_subscription_keys,
+            subscription_rekeys,
             removed_pane_ids,
             layout_window,
         ) = {
@@ -230,7 +231,7 @@ impl RequestHandler {
             let hook_batch =
                 KillPaneLifecycleBatch::capture(&state, &target, request.kill_all_except);
             let layout_window = target.window_index();
-            let removed_subscription_keys = state
+            let previous_subscription_keys = state
                 .pane_output_subscription_keys_for_kill(&target, request.kill_all_except)
                 .unwrap_or_default();
             let timer_mutation = self.plan_all_window_mutation_silence_timers_locked(&state);
@@ -255,12 +256,27 @@ impl RequestHandler {
                         let _ = state.hooks.remove_pane(&target);
                     }
                     self.record_panes_closed_as_killed(&result.removed_pane_ids);
+                    let mut removed_subscription_keys = Vec::new();
+                    let mut subscription_rekeys = Vec::new();
+                    for previous_key in previous_subscription_keys {
+                        if result.removed_pane_ids.contains(&previous_key.pane_id()) {
+                            removed_subscription_keys.push(previous_key);
+                            continue;
+                        }
+                        if let Some(current_key) = state
+                            .pane_output_subscription_key_for_pane_id(previous_key.pane_id())
+                            .filter(|current_key| current_key != &previous_key)
+                        {
+                            subscription_rekeys.push((previous_key, current_key));
+                        }
+                    }
                     (
                         Response::KillPane(result.response),
                         lifecycle_events,
                         affected_sessions,
                         destroyed_sessions,
                         removed_subscription_keys,
+                        subscription_rekeys,
                         result.removed_pane_ids,
                         layout_window,
                     )
@@ -272,10 +288,15 @@ impl RequestHandler {
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
+                    Vec::new(),
                     layout_window,
                 ),
             }
         };
+
+        if matches!(response, Response::KillPane(_)) {
+            self.rekey_pane_output_subscriptions(&subscription_rekeys);
+        }
 
         for (destroyed_session, session_id) in &destroyed_sessions {
             self.prune_web_session(Some((
