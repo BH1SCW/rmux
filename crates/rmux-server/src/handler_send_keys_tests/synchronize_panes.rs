@@ -343,16 +343,36 @@ async fn create_synchronized_two_pane_session(
     handler: &RequestHandler,
     alpha: &rmux_proto::SessionName,
 ) {
-    create_send_keys_test_session(handler, alpha).await;
+    // Inert, silent panes: these tests stamp DEC private modes onto the
+    // transcripts and assert per-pane input encoding, so a real login shell's
+    // startup output must not race the stamped modes (the same class as the
+    // double-click content race fixed in live_attach.rs).
+    create_quiet_mouse_session(handler, alpha).await;
     let split = handler
-        .handle(Request::SplitWindow(SplitWindowRequest {
-            target: SplitWindowTarget::Pane(PaneTarget::new(alpha.clone(), 0)),
-            direction: SplitDirection::Horizontal,
-            before: false,
-            environment: None,
-        }))
+        .handle(Request::SplitWindowExt(Box::new(
+            rmux_proto::SplitWindowExtRequest {
+                target: SplitWindowTarget::Pane(PaneTarget::new(alpha.clone(), 0)),
+                direction: SplitDirection::Horizontal,
+                before: false,
+                environment: None,
+                command: Some(quiet_pane_command()),
+                process_command: None,
+                start_directory: None,
+                keep_alive_on_exit: None,
+                detached: false,
+                size: None,
+                preserve_zoom: false,
+                full_size: false,
+                stdin_payload: None,
+            },
+        )))
         .await;
-    assert!(matches!(split, Response::SplitWindow(_)));
+    let Response::SplitWindow(split) = split else {
+        panic!("expected split-window response: {split:?}");
+    };
+    handler
+        .wait_for_pane_startup_to_finish_for_test(&split.pane)
+        .await;
 
     let select_first = handler
         .handle(Request::SelectPane(Box::new(SelectPaneRequest {

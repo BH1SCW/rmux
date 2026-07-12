@@ -191,6 +191,38 @@ impl RequestHandler {
         .await
     }
 
+    /// Flushes retained input that starts with the ambiguous `ESC ]` bytes
+    /// once the escape deadline fires. Reaching the deadline resolves the
+    /// ambiguity between a fragmented consumed terminal response (OSC
+    /// 4/10/11/12/52) and keyboard input in favor of the keyboard: dispatch
+    /// M-] through the normal key path (key tables, copy mode, per-pane key
+    /// encoding) and reroute any accumulated body bytes as ordinary input.
+    /// Writing the raw bytes to the pane instead would start an unterminated
+    /// OSC inside the pane's own parser and swallow subsequent input there.
+    pub(super) async fn flush_attached_consumed_osc_prefix(
+        &self,
+        attach_pid: u32,
+        pending_input: &mut Vec<u8>,
+    ) -> io::Result<bool> {
+        let bytes = std::mem::take(pending_input);
+        let backspace = self.attached_backspace_byte().await;
+        let AttachedKeyDecode::Matched { size, key } = decode_live_attached_key(&bytes, backspace)
+        else {
+            // `ESC ]` always decodes as M-]; keep the raw forward as a
+            // defensive fallback rather than dropping the input.
+            self.write_attached_bytes(attach_pid, &bytes).await?;
+            return Ok(true);
+        };
+        let handled = self.handle_attached_live_key(attach_pid, key).await?;
+        let mut forwarded = !handled;
+        if let Some(remaining) = bytes.get(size..).filter(|rest| !rest.is_empty()) {
+            forwarded |= self
+                .handle_attached_live_input_inner(attach_pid, pending_input, remaining)
+                .await?;
+        }
+        Ok(forwarded)
+    }
+
     async fn handle_attached_live_input_inner_cached(
         &self,
         attach_pid: u32,

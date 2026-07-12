@@ -61,6 +61,44 @@ pub(super) fn decode_bracketed_paste_after_append(
     BracketedPasteDecode::NotPaste
 }
 
+/// Removes complete bracketed-paste markers from `input`, leaving the pasted
+/// body as literal bytes. Used when routing input to an overlay such as the
+/// command prompt, which treats a paste as literal text: without stripping, the
+/// leading `ESC` of `ESC[200~` cancels the overlay and the body leaks to the
+/// pane. Only whole `ESC[200~` / `ESC[201~` sequences are removed; any other
+/// bytes (including the pasted content's own control characters) are preserved.
+///
+/// The scan iterates to a fixed point so crafted clipboard fragments that
+/// reassemble into a live marker after a single removal pass (for example
+/// `b"\x1b[20" + BRACKETED_PASTE_START + b"0~body"` collapses to a live
+/// `ESC[200~` if the middle marker is removed in isolation) are also
+/// eliminated.
+pub(in crate::handler) fn strip_bracketed_paste_markers(input: &[u8]) -> Vec<u8> {
+    let mut current = input.to_vec();
+    loop {
+        let mut out = Vec::with_capacity(current.len());
+        let mut index = 0;
+        let mut removed = false;
+        while index < current.len() {
+            let rest = &current[index..];
+            if rest.starts_with(BRACKETED_PASTE_START) {
+                index += BRACKETED_PASTE_START.len();
+                removed = true;
+            } else if rest.starts_with(BRACKETED_PASTE_END) {
+                index += BRACKETED_PASTE_END.len();
+                removed = true;
+            } else {
+                out.push(current[index]);
+                index += 1;
+            }
+        }
+        if !removed {
+            return out;
+        }
+        current = out;
+    }
+}
+
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
@@ -71,7 +109,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 mod tests {
     use super::{
         decode_bracketed_paste, decode_bracketed_paste_after_append,
-        encode_bracketed_paste_for_mode, BracketedPasteDecode,
+        encode_bracketed_paste_for_mode, strip_bracketed_paste_markers, BracketedPasteDecode,
     };
 
     #[test]
@@ -160,6 +198,53 @@ mod tests {
         assert_eq!(
             decode_bracketed_paste(b"\x1b[201~"),
             BracketedPasteDecode::NotPaste
+        );
+    }
+
+    #[test]
+    fn strip_removes_complete_markers() {
+        assert_eq!(
+            strip_bracketed_paste_markers(b"\x1b[200~hello\x1b[201~"),
+            b"hello".to_vec()
+        );
+    }
+
+    #[test]
+    fn strip_preserves_ordinary_bytes_and_lone_escape() {
+        assert_eq!(
+            strip_bracketed_paste_markers(b"hi\x1bworld"),
+            b"hi\x1bworld".to_vec()
+        );
+    }
+
+    #[test]
+    fn strip_collapses_fragmented_end_marker_into_nothing() {
+        // Hostile clipboard: ESC[20 + ESC[201~ + 1~body.
+        // A single-pass strip would remove the middle complete marker and leave
+        // ESC[201~body — a live end-marker; the fixed-point loop must remove it.
+        let mut input = Vec::new();
+        input.extend_from_slice(b"\x1b[20");
+        input.extend_from_slice(b"\x1b[201~");
+        input.extend_from_slice(b"1~body");
+        assert_eq!(strip_bracketed_paste_markers(&input), b"body".to_vec());
+    }
+
+    #[test]
+    fn strip_collapses_fragmented_start_marker_into_nothing() {
+        let mut input = Vec::new();
+        input.extend_from_slice(b"\x1b[");
+        input.extend_from_slice(b"\x1b[200~");
+        input.extend_from_slice(b"200~body");
+        assert_eq!(strip_bracketed_paste_markers(&input), b"body".to_vec());
+    }
+
+    #[test]
+    fn strip_is_idempotent_on_pasted_control_characters() {
+        // ESC-less control characters must be preserved verbatim so a pasted
+        // Ctrl-C stays a Ctrl-C in the overlay's decoded stream.
+        assert_eq!(
+            strip_bracketed_paste_markers(b"\x1b[200~a\x03b\x1b[201~"),
+            b"a\x03b".to_vec()
         );
     }
 }

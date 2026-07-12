@@ -419,7 +419,18 @@ impl RequestHandler {
         pending_input: &mut Vec<u8>,
         bytes: &[u8],
     ) -> io::Result<Option<Vec<u8>>> {
+        // See `handle_attached_prompt_input` for the paste-marker strip
+        // rationale — display-panes decodes input as digit/letter keys and a
+        // bracketed-paste envelope would cancel the overlay and leak the body.
+        // The one-byte tmux prefix (e.g. C-b = 0x02) survives the strip so the
+        // prefix passthrough path still triggers. Strip the CONCATENATED
+        // buffer so a marker that straddles the pending_input / bytes seam
+        // still collapses.
+        use super::strip_bracketed_paste_markers;
         pending_input.extend_from_slice(bytes);
+        let scrubbed = strip_bracketed_paste_markers(pending_input);
+        pending_input.clear();
+        pending_input.extend_from_slice(&scrubbed);
         match self
             .display_panes_prefix_input(attach_pid, pending_input)
             .await

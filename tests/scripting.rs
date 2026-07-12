@@ -113,18 +113,21 @@ fn targeted_run_shell_falls_back_to_the_caller_if_the_target_disappears(
         assert_success(&harness.run(&["new-session", "-d", "-s", session])?);
         assert_success(&harness.run(&["split-window", "-d", "-t", session])?);
         let target = format!("{session}:0.1");
-        let config = harness.tmpdir().join(format!("{session}-target-dies.conf"));
-        let started = harness
-            .tmpdir()
-            .join(format!("{session}-target-dies-started"));
-        let release = harness
-            .tmpdir()
-            .join(format!("{session}-target-dies-release"));
+        let original_pane_id = stdout(&harness.run(&[
+            "display-message",
+            "-p",
+            "-t",
+            target.as_str(),
+            "#{pane_id}",
+        ])?);
+        let started = harness.tmpdir().join(format!("{session}-started"));
+        let release = harness.tmpdir().join(format!("{session}-release"));
         let shell_command = format!(
-            "touch {}; while [ ! -f {} ]; do sleep 0.02; done; printf hello",
+            "printf '%s' \"$RMUX_PANE\" > {}; while [ ! -f {} ]; do sleep 0.02; done; printf hello",
             shell_quote(&started),
-            shell_quote(&release)
+            shell_quote(&release),
         );
+        let config = harness.tmpdir().join(format!("{session}-target-dies.conf"));
         if source_file {
             fs::write(
                 &config,
@@ -142,11 +145,11 @@ fn targeted_run_shell_falls_back_to_the_caller_if_the_target_disappears(
             command.args(["run-shell", "-t", target.as_str(), shell_command.as_str()]);
         }
         let caller = std::thread::spawn(move || command.output());
-        if let Err(error) = wait_for_file(&started) {
+        if let Err(error) = wait_for_file_text(&started, original_pane_id.trim()) {
             let _ = fs::write(&release, b"");
             return Err(error);
         }
-        let killed = harness.run(&["kill-pane", "-t", target.as_str()]);
+        let killed = run_concurrent_cli(&harness, &["kill-pane", "-t", target.as_str()]);
         fs::write(&release, b"")?;
         assert_success(&killed?);
         let output = caller
@@ -177,12 +180,12 @@ fn targeted_run_shell_does_not_deliver_to_a_replacement_in_the_same_pane_slot(
             target.as_str(),
             "#{pane_id}",
         ])?);
-        let marker = harness.tmpdir().join(format!("{session}-started"));
+        let started = harness.tmpdir().join(format!("{session}-started"));
         let release = harness.tmpdir().join(format!("{session}-release"));
         let shell_command = format!(
             "printf '%s' \"$RMUX_PANE\" > {}; while [ ! -f {} ]; do sleep 0.02; done; printf replacement-safe",
-            shell_quote(&marker),
-            shell_quote(&release)
+            shell_quote(&started),
+            shell_quote(&release),
         );
         let config = harness
             .tmpdir()
@@ -204,22 +207,16 @@ fn targeted_run_shell_does_not_deliver_to_a_replacement_in_the_same_pane_slot(
             command.args(["run-shell", "-t", target.as_str(), shell_command.as_str()]);
         }
         let caller = std::thread::spawn(move || command.output());
-        if let Err(error) = wait_for_file(&marker) {
+        if let Err(error) = wait_for_file_text(&started, original_pane_id.trim()) {
             let _ = fs::write(&release, b"");
             return Err(error);
         }
-        let started_pane_id = fs::read_to_string(&marker);
-        let killed = harness.run(&["kill-pane", "-t", target.as_str()]);
+        let killed = run_concurrent_cli(&harness, &["kill-pane", "-t", target.as_str()]);
         let replacement = harness.run(&["split-window", "-d", "-t", session]);
         let replacement_pane =
             harness.run(&["display-message", "-p", "-t", target.as_str(), "#{pane_id}"]);
         fs::write(&release, b"")?;
 
-        assert_eq!(
-            started_pane_id?,
-            original_pane_id.trim(),
-            "run-shell must start with the original pane identity"
-        );
         assert_success(&killed?);
         assert_success(&replacement?);
         let replacement_pane_id = stdout(&replacement_pane?);
@@ -3172,6 +3169,37 @@ fn wait_for_file(path: &std::path::Path) -> Result<(), Box<dyn Error>> {
         std::thread::sleep(Duration::from_millis(20));
     }
     Err(format!("timed out waiting for {}", path.display()).into())
+}
+
+fn wait_for_file_text(path: &std::path::Path, expected: &str) -> Result<(), Box<dyn Error>> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut last = None;
+    while Instant::now() < deadline {
+        match fs::read_to_string(path) {
+            Ok(contents) if contents == expected => return Ok(()),
+            Ok(contents) => last = Some(contents),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Err(format!(
+        "timed out waiting for {} to contain {expected:?}; last={last:?}",
+        path.display()
+    )
+    .into())
+}
+
+fn run_concurrent_cli(
+    harness: &CliHarness,
+    arguments: &[&str],
+) -> Result<std::process::Output, Box<dyn Error>> {
+    // These lifecycle probes intentionally overlap a blocking run-shell request.
+    // The suite-wide CLI lock is for sequential probes and can delay this
+    // mutation until after the shell has completed under full-suite load.
+    let mut command = harness.base_command();
+    command.args(arguments).stdin(Stdio::null());
+    Ok(command.output()?)
 }
 
 fn wait_for_option_value(

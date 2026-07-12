@@ -23,6 +23,7 @@ struct StablePaneAlertIdentity {
 pub(in crate::handler) struct PreparedPaneAlertEvent {
     identity: StablePaneAlertIdentity,
     inactive_refresh_sessions: Vec<SessionId>,
+    clipboard_writes: Vec<Vec<u8>>,
     lifecycle_events: Vec<QueuedLifecycleEvent>,
     alert_flags: Option<AlertFlags>,
 }
@@ -146,6 +147,11 @@ impl RequestHandler {
         let mut window_alerts = HashMap::<WindowId, PendingStableWindowAlert>::new();
         for prepared in prepared_events {
             inactive_refresh_session_ids.extend(prepared.inactive_refresh_sessions);
+            // tmux stores an inbound OSC 52 write before queuing the
+            // pane-set-clipboard hook, so the hook can observe the new buffer.
+            for content in prepared.clipboard_writes {
+                let _ = self.store_buffer(None, content).await;
+            }
             for lifecycle_event in prepared.lifecycle_events {
                 self.emit_prepared(lifecycle_event).await;
             }
@@ -302,6 +308,10 @@ impl RequestHandler {
         } else {
             Vec::new()
         };
+        let set_clipboard_on = matches!(
+            state.options.resolve(None, OptionName::SetClipboard),
+            Some("on")
+        );
         let mut lifecycle_events = Vec::new();
         if event.title_changed {
             lifecycle_events.push(prepare_lifecycle_event(
@@ -311,12 +321,7 @@ impl RequestHandler {
                 },
             ));
         }
-        if event.clipboard_set
-            && matches!(
-                state.options.resolve(None, OptionName::SetClipboard),
-                Some("on")
-            )
-        {
+        if event.clipboard_set && set_clipboard_on {
             lifecycle_events.push(prepare_lifecycle_event(
                 &mut state,
                 &LifecycleEvent::PaneSetClipboard {
@@ -324,6 +329,11 @@ impl RequestHandler {
                 },
             ));
         }
+        let clipboard_writes = if set_clipboard_on {
+            event.clipboard_writes
+        } else {
+            Vec::new()
+        };
         let alert_flags = (event.queue_activity_alert || event.bell_count > 0).then_some(
             if event.bell_count > 0 {
                 WINDOW_ACTIVITY.union(WINDOW_BELL)
@@ -335,6 +345,7 @@ impl RequestHandler {
         Some(PreparedPaneAlertEvent {
             identity,
             inactive_refresh_sessions,
+            clipboard_writes,
             lifecycle_events,
             alert_flags,
         })

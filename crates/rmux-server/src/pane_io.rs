@@ -788,6 +788,16 @@ pub(crate) async fn forward_attach(
                             &mut pending_input,
                         )
                         .await?;
+                    // Rerouting flushed remainder bytes can retain a fresh
+                    // ambiguous prefix (e.g. a second ESC ] inside the body);
+                    // re-arm its deadline now rather than waiting for the
+                    // next client read.
+                    sync_pending_escape_flush(
+                        &mut pending_escape_flush,
+                        &live_input,
+                        &pending_input,
+                    )
+                    .await;
                 }
                 control = recv_attach_control(&mut deferred_controls, attach_controls.as_mut(), &control_backlog) => {
                     match control {

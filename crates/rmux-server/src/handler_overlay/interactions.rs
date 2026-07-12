@@ -261,6 +261,21 @@ impl RequestHandler {
             return Ok(false);
         }
 
+        // A no-job popup consumes bytes as keys (Escape closes, close_any_key
+        // closes on any input). A bracketed-paste envelope arriving here would
+        // otherwise let the leading ESC close the popup and leak the body to
+        // the underlying pane — so scrub markers when we're in the key-decoding
+        // mode. A job-backed popup forwards bytes verbatim to the child
+        // process (which handles its own ?2004h), so keep those raw.
+        let scrubbed = if popup.no_job || popup.job.is_none() {
+            Some(crate::handler::pane_support::strip_bracketed_paste_markers(
+                bytes,
+            ))
+        } else {
+            None
+        };
+        let bytes: &[u8] = scrubbed.as_deref().unwrap_or(bytes);
+
         if bytes.is_empty() {
             return Ok(true);
         }

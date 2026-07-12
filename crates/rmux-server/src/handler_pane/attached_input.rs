@@ -27,7 +27,7 @@ use crate::mouse::{classify_mouse_events, layout_for_session, ClassifiedMouseEve
 use crate::pane_io::{AttachControl, OverlayFrame};
 
 #[path = "attached_input/bracketed_paste.rs"]
-mod bracketed_paste;
+pub(super) mod bracketed_paste;
 #[path = "attached_input/kitty_graphics.rs"]
 mod kitty_graphics;
 #[path = "attached_input/live.rs"]
@@ -181,7 +181,21 @@ impl RequestHandler {
         pending_input: &mut Vec<u8>,
         bytes: &[u8],
     ) -> io::Result<Option<Vec<u8>>> {
+        // Overlays that decode input as keys (the command prompt here,
+        // mode-tree, display-panes, no-job popups) treat a paste as literal
+        // text. Strip embedded bracketed-paste markers before decoding —
+        // otherwise the leading ESC of ESC[200~ cancels the overlay and the
+        // pasted body leaks to the pane's shell. On Windows the attach client
+        // wraps a console-input burst in these markers (issue #92); on Unix a
+        // real terminal paste into an ?2004h attach hits the same class, so
+        // the strip runs on every platform. Scrub the CONCATENATED buffer so
+        // a marker whose bytes straddle the pending_input / bytes seam
+        // (delivered across two socket reads or attach-input frames) still
+        // collapses to nothing.
         pending_input.extend_from_slice(bytes);
+        let scrubbed = bracketed_paste::strip_bracketed_paste_markers(pending_input);
+        pending_input.clear();
+        pending_input.extend_from_slice(&scrubbed);
         let mut deferred_refresh = false;
         let mut offset = 0;
         let mut try_batched_text = true;
@@ -254,7 +268,14 @@ impl RequestHandler {
         pending_input: &mut Vec<u8>,
         bytes: &[u8],
     ) -> io::Result<Option<Vec<u8>>> {
+        // See `handle_attached_prompt_input` for the paste-marker strip
+        // rationale — mode-tree also decodes input as keys. Strip the
+        // concatenated buffer so a marker straddling pending_input / bytes
+        // still collapses.
         pending_input.extend_from_slice(bytes);
+        let scrubbed = bracketed_paste::strip_bracketed_paste_markers(pending_input);
+        pending_input.clear();
+        pending_input.extend_from_slice(&scrubbed);
         let backspace = self.attached_backspace_byte().await;
         let mut offset = 0;
 
@@ -635,6 +656,18 @@ impl RequestHandler {
                 self.handle_attached_live_input_inner(attach_pid, pending_input, &remaining)
                     .await
             };
+        }
+
+        if pending_input.starts_with(b"\x1b]") {
+            // Ambiguous between a fragmented consumed terminal response and
+            // the M-] keystroke; the expired deadline resolves it as keyboard
+            // input. Dispatch through the live key path (key tables, copy
+            // mode, per-pane encoding) instead of the raw ESC handling below,
+            // which would treat the retained bytes as a bare Escape plus
+            // literal text.
+            return self
+                .flush_attached_consumed_osc_prefix(attach_pid, pending_input)
+                .await;
         }
 
         let bytes = std::mem::take(pending_input);

@@ -40,6 +40,9 @@ impl PaneAlertCoalescer {
                 pending.bell_count = pending.bell_count.saturating_add(event.bell_count);
                 pending.title_changed |= event.title_changed;
                 pending.clipboard_set |= event.clipboard_set;
+                pending
+                    .clipboard_writes
+                    .extend(event.clipboard_writes.iter().cloned());
                 pending.queue_activity_alert |= event.queue_activity_alert;
             })
             .or_insert(event);
@@ -69,6 +72,7 @@ mod tests {
             title_changed: false,
             title_change: None,
             clipboard_set: false,
+            clipboard_writes: Vec::new(),
             queue_activity_alert: true,
             generation,
         }

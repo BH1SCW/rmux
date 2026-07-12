@@ -9,6 +9,10 @@ impl RequestHandler {
         session_id: SessionId,
         template_session: Option<&SessionName>,
     ) {
+        // Serialize with cancel_session_silence_timers: every state-derived
+        // timer producer holds the state lock across its timers-map mutation,
+        // or a concurrent kill-session can cancel between our state read and
+        // our insert and the dead session resurrects an orphan timer.
         let state = self.state.lock().await;
         let (desired, inherited_from) = {
             let Some(session) = state

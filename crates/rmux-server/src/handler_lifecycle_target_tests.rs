@@ -85,6 +85,10 @@ async fn session_renamed_hook_chain_keeps_target_identity_after_first_hook_renam
         "{response:?}"
     );
 
+    // "beta" exists after the rename unless the first hook renamed it away;
+    // waiting on it (not only on "gamma", which never exists if the chain
+    // never ran) proves the hook chain actually executed.
+    wait_for_session_absent(&handler, &session_name("beta")).await;
     wait_for_session_absent(&handler, &session_name("gamma")).await;
     let state = handler.state.lock().await;
     assert!(state.sessions.session(&session_name("keeper")).is_some());
@@ -182,6 +186,10 @@ async fn session_window_changed_hook_chain_follows_session_through_rename() {
         "{response:?}"
     );
 
+    // "alpha" survives unless the first hook renamed it away; waiting on it
+    // (not only on "beta", which never exists if the chain never ran) proves
+    // the hook chain actually executed.
+    wait_for_session_absent(&handler, &session_name("alpha")).await;
     wait_for_session_absent(&handler, &session_name("beta")).await;
     let state = handler.state.lock().await;
     assert!(state.sessions.session(&session_name("keeper")).is_some());

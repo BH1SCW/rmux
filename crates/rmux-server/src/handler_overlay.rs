@@ -29,7 +29,7 @@ pub(crate) enum AttachedOverlayInput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AttachedOverlayRoute {
     Menu(u64),
-    Popup(u64),
+    Popup { id: u64, job_backed: bool },
 }
 #[path = "handler_overlay/layout.rs"]
 mod layout;
@@ -97,12 +97,13 @@ impl RequestHandler {
             .and_then(|active| active.overlay.as_ref())
             .map(|overlay| match overlay {
                 ClientOverlayState::Menu(menu) => AttachedOverlayRoute::Menu(menu.id),
-                ClientOverlayState::Popup(popup) => popup
-                    .nested_menu
-                    .as_ref()
-                    .map_or(AttachedOverlayRoute::Popup(popup.id), |menu| {
-                        AttachedOverlayRoute::Menu(menu.id)
-                    }),
+                ClientOverlayState::Popup(popup) => popup.nested_menu.as_ref().map_or_else(
+                    || AttachedOverlayRoute::Popup {
+                        id: popup.id,
+                        job_backed: !popup.no_job && popup.job.is_some(),
+                    },
+                    |menu| AttachedOverlayRoute::Menu(menu.id),
+                ),
             })
     }
 
@@ -118,7 +119,24 @@ impl RequestHandler {
             return Ok(AttachedOverlayInput::Reroute(std::mem::take(pending_input)));
         };
 
-        if matches!(overlay_route, AttachedOverlayRoute::Popup(_)) {
+        // Menus and no-job popups decode bytes as keys. Strip a complete
+        // bracketed-paste envelope from the concatenated buffer before the
+        // leading ESC can close the overlay and reroute the body to the pane.
+        // Job-backed popups keep raw bytes for the child process's ?2004h path.
+        if matches!(
+            overlay_route,
+            AttachedOverlayRoute::Menu(_)
+                | AttachedOverlayRoute::Popup {
+                    job_backed: false,
+                    ..
+                }
+        ) {
+            let scrubbed = super::pane_support::strip_bracketed_paste_markers(pending_input);
+            pending_input.clear();
+            pending_input.extend_from_slice(&scrubbed);
+        }
+
+        if matches!(overlay_route, AttachedOverlayRoute::Popup { .. }) {
             let backspace = self.attached_backspace_byte().await;
             let mut offset = 0;
             while offset < pending_input.len() {
@@ -269,7 +287,7 @@ impl RequestHandler {
                     .await
                     .map_err(io::Error::other)?;
             }
-            AttachedOverlayRoute::Popup(_) => {
+            AttachedOverlayRoute::Popup { .. } => {
                 let _ = self.handle_popup_raw_input(attach_pid, b"\x1b").await?;
             }
         }

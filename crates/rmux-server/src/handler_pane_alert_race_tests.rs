@@ -225,6 +225,7 @@ fn pane_event(
         title_changed: true,
         title_change: None,
         clipboard_set: true,
+        clipboard_writes: Vec::new(),
         queue_activity_alert: true,
         generation,
     }
