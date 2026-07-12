@@ -1625,6 +1625,40 @@ async fn live_attach_fragmented_arrow_survives_target_extended_key_mode() {
 }
 
 #[tokio::test]
+async fn live_attach_invalid_extended_sequence_does_not_repeat_preceding_bytes() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("alpha");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+
+    // Cursor-position reports intentionally pass through to the pane. Their
+    // numeric CSI prefix also enters the extended-key decoder before rejection.
+    let expected = b"a\x1b[12;40R";
+    let capture = RawPaneInputProbe::start(
+        &handler,
+        &alpha,
+        "live-attach-invalid-extended-prefix",
+        expected.len(),
+    )
+    .await;
+    let mut pending_input = Vec::new();
+
+    handler
+        .handle_attached_live_input(requester_pid, &mut pending_input, expected)
+        .await
+        .expect("cursor-position response with plain prefix");
+
+    assert!(pending_input.is_empty());
+    capture.finish(&handler, &alpha).await;
+    capture.assert_contents(&handler, expected).await;
+}
+
+#[tokio::test]
 async fn live_attach_ambiguous_escape_prefixes_wait_for_suffix() {
     let handler = RequestHandler::new();
     let alpha = session_name("alpha");
@@ -2509,6 +2543,37 @@ async fn live_attach_focus_sequences_forward_when_pane_focus_mode_is_enabled() {
 
     capture.finish(&handler, &alpha).await;
     capture.assert_contents(&handler, expected).await;
+}
+
+#[tokio::test]
+async fn live_attach_fragmented_mouse_does_not_repeat_preceding_bytes() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("alpha");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+
+    let capture =
+        RawPaneInputProbe::start(&handler, &alpha, "live-attach-fragmented-mouse-prefix", 1).await;
+    let mut pending_input = Vec::new();
+    handler
+        .handle_attached_live_input(requester_pid, &mut pending_input, b"a\x1b[<0;12")
+        .await
+        .expect("partial SGR mouse with plain prefix");
+    assert_eq!(pending_input, b"\x1b[<0;12");
+
+    handler
+        .handle_attached_live_input(requester_pid, &mut pending_input, b";34M")
+        .await
+        .expect("SGR mouse suffix");
+
+    assert!(pending_input.is_empty());
+    capture.finish(&handler, &alpha).await;
+    capture.assert_contents(&handler, b"a").await;
 }
 
 #[tokio::test]

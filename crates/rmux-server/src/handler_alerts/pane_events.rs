@@ -11,25 +11,12 @@ use super::pane_alert_coalescer::PANE_ALERT_COALESCE_DELAY;
 use crate::pane_io::{PaneAlertCallback, PaneAlertEvent};
 use crate::pane_state_journal::PaneStateChange;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct StableWindowOccurrence {
-    window_id: WindowId,
-    ordinal: usize,
-    occurrence_count: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct StableWindowAlertIdentity {
-    session_id: SessionId,
-    window: StableWindowOccurrence,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StablePaneAlertIdentity {
     event_runtime_session: SessionName,
     pane_id: PaneId,
     generation: Option<u64>,
-    window: StableWindowAlertIdentity,
+    window_id: WindowId,
 }
 
 #[derive(Debug)]
@@ -45,16 +32,6 @@ struct PendingStableWindowAlert {
     events: Vec<(StablePaneAlertIdentity, AlertFlags)>,
 }
 
-impl StableWindowAlertIdentity {
-    fn capture(state: &crate::pane_terminals::HandlerState, target: &WindowTarget) -> Option<Self> {
-        let session = state.sessions.session(target.session_name())?;
-        Some(Self {
-            session_id: session.id(),
-            window: stable_window_occurrence(session, target.window_index())?,
-        })
-    }
-}
-
 impl StablePaneAlertIdentity {
     fn capture(
         state: &crate::pane_terminals::HandlerState,
@@ -63,17 +40,13 @@ impl StablePaneAlertIdentity {
         pane_id: PaneId,
         generation: Option<u64>,
     ) -> Option<Self> {
-        let window_target = WindowTarget::with_window(
-            pane_target.session_name().clone(),
-            pane_target.window_index(),
-        );
         let session = state.sessions.session(pane_target.session_name())?;
         let window = session.window_at(pane_target.window_index())?;
         (window.pane(pane_target.pane_index())?.id() == pane_id).then_some(Self {
             event_runtime_session,
             pane_id,
             generation,
-            window: StableWindowAlertIdentity::capture(state, &window_target)?,
+            window_id: window.id(),
         })
     }
 
@@ -84,36 +57,14 @@ impl StablePaneAlertIdentity {
             self.generation,
         )?;
         let pane_target = state.pane_target_for_runtime_pane(&runtime_session, self.pane_id)?;
-        let window_target = WindowTarget::with_window(
-            pane_target.session_name().clone(),
-            pane_target.window_index(),
-        );
-        (StableWindowAlertIdentity::capture(state, &window_target)? == self.window)
+        let window = state
+            .sessions
+            .session(pane_target.session_name())?
+            .window_at(pane_target.window_index())?;
+        (window.id() == self.window_id
+            && window.pane(pane_target.pane_index())?.id() == self.pane_id)
             .then_some(pane_target)
     }
-}
-
-fn stable_window_occurrence(
-    session: &rmux_core::Session,
-    window_index: u32,
-) -> Option<StableWindowOccurrence> {
-    let window_id = session.window_at(window_index)?.id();
-    let mut ordinal = None;
-    let mut occurrence_count = 0;
-    for (candidate_index, candidate) in session.windows() {
-        if candidate.id() != window_id {
-            continue;
-        }
-        if *candidate_index == window_index {
-            ordinal = Some(occurrence_count);
-        }
-        occurrence_count += 1;
-    }
-    Some(StableWindowOccurrence {
-        window_id,
-        ordinal: ordinal?,
-        occurrence_count,
-    })
 }
 
 impl RequestHandler {
@@ -192,8 +143,7 @@ impl RequestHandler {
         prepared_events: Vec<PreparedPaneAlertEvent>,
     ) -> HashSet<SessionName> {
         let mut inactive_refresh_session_ids = HashSet::new();
-        let mut window_alerts =
-            HashMap::<StableWindowAlertIdentity, PendingStableWindowAlert>::new();
+        let mut window_alerts = HashMap::<WindowId, PendingStableWindowAlert>::new();
         for prepared in prepared_events {
             inactive_refresh_session_ids.extend(prepared.inactive_refresh_sessions);
             for lifecycle_event in prepared.lifecycle_events {
@@ -201,7 +151,7 @@ impl RequestHandler {
             }
             if let Some(flags) = prepared.alert_flags {
                 window_alerts
-                    .entry(prepared.identity.window)
+                    .entry(prepared.identity.window_id)
                     .or_default()
                     .events
                     .push((prepared.identity, flags));
@@ -215,62 +165,77 @@ impl RequestHandler {
             let mut state = self.state.lock().await;
             let mut plans = Vec::new();
             let mut automatic_name_refreshes = HashSet::new();
-            for (window_identity, pending) in window_alerts {
+            for (window_id, pending) in window_alerts {
                 let mut flags = AlertFlags::empty();
-                let mut resolved_target = None;
                 let mut representative_identity = None;
                 for (pane_identity, event_flags) in pending.events {
-                    let Some(pane_target) = pane_identity.resolve(&state) else {
-                        continue;
-                    };
-                    let target = WindowTarget::with_window(
-                        pane_target.session_name().clone(),
-                        pane_target.window_index(),
-                    );
-                    if StableWindowAlertIdentity::capture(&state, &target) != Some(window_identity)
-                    {
+                    if pane_identity.resolve(&state).is_none() {
                         continue;
                     }
                     flags = flags.union(event_flags);
-                    resolved_target.get_or_insert(target);
                     representative_identity.get_or_insert(pane_identity);
                 }
-                let Some(mut target) = resolved_target else {
+                let Some(representative_identity) = representative_identity else {
                     continue;
                 };
+                let Some(pane_target) = representative_identity.resolve(&state) else {
+                    continue;
+                };
+                let target = WindowTarget::with_window(
+                    pane_target.session_name().clone(),
+                    pane_target.window_index(),
+                );
 
                 automatic_name_refreshes.extend(
                     Self::sync_automatic_window_name_for_window_target_locked(
-                        &mut state,
-                        &target,
-                        window_identity.window.window_id,
+                        &mut state, &target, window_id,
                     ),
                 );
 
                 // Name synchronization may update linked/grouped models. Resolve again before
                 // assigning flags or preparing alert hooks.
-                let Some(pane_target) = representative_identity
-                    .and_then(|identity: StablePaneAlertIdentity| identity.resolve(&state))
-                else {
+                let Some(pane_target) = representative_identity.resolve(&state) else {
                     continue;
                 };
-                target = WindowTarget::with_window(
+                let target = WindowTarget::with_window(
                     pane_target.session_name().clone(),
                     pane_target.window_index(),
                 );
-                if StableWindowAlertIdentity::capture(&state, &target) != Some(window_identity) {
-                    continue;
+                let family_targets = state
+                    .window_linked_window_targets(target.session_name(), target.window_index())
+                    .into_iter()
+                    .filter(|family_target| {
+                        state
+                            .sessions
+                            .session(family_target.session_name())
+                            .and_then(|session| session.window_at(family_target.window_index()))
+                            .is_some_and(|window| window.id() == window_id)
+                    })
+                    .collect::<Vec<_>>();
+                // Each winlink owns alert flags and actions, while activity resets the shared
+                // window family's silence timers only once per coalesced pane-output batch.
+                for (position, family_target) in family_targets.into_iter().enumerate() {
+                    let attached_count = attached_counts
+                        .get(family_target.session_name())
+                        .copied()
+                        .unwrap_or(0);
+                    let family_plans = if position == 0 {
+                        self.alerts_queue_window_locked(
+                            &mut state,
+                            family_target,
+                            flags,
+                            attached_count,
+                        )
+                    } else {
+                        self.alerts_queue_window_locked_without_silence_reset(
+                            &mut state,
+                            family_target,
+                            flags,
+                            attached_count,
+                        )
+                    };
+                    plans.extend(family_plans);
                 }
-                let attached_count = attached_counts
-                    .get(target.session_name())
-                    .copied()
-                    .unwrap_or(0);
-                plans.extend(self.alerts_queue_window_locked(
-                    &mut state,
-                    target,
-                    flags,
-                    attached_count,
-                ));
             }
             let inactive_output_refreshes = inactive_refresh_session_ids
                 .into_iter()

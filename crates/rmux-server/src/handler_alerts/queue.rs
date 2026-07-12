@@ -31,6 +31,27 @@ impl RequestHandler {
         flags: AlertFlags,
         attached_count: usize,
     ) -> Vec<AlertPlan> {
+        self.alerts_queue_window_locked_inner(state, target, flags, attached_count, true)
+    }
+
+    pub(in crate::handler) fn alerts_queue_window_locked_without_silence_reset(
+        &self,
+        state: &mut HandlerState,
+        target: WindowTarget,
+        flags: AlertFlags,
+        attached_count: usize,
+    ) -> Vec<AlertPlan> {
+        self.alerts_queue_window_locked_inner(state, target, flags, attached_count, false)
+    }
+
+    fn alerts_queue_window_locked_inner(
+        &self,
+        state: &mut HandlerState,
+        target: WindowTarget,
+        flags: AlertFlags,
+        attached_count: usize,
+        reset_family_silence: bool,
+    ) -> Vec<AlertPlan> {
         let target_exists = state
             .sessions
             .session(target.session_name())
@@ -41,7 +62,7 @@ impl RequestHandler {
         }
 
         // Only reset the silence timer on activity/bell, not when silence itself fires.
-        if flags.intersects(WINDOW_ACTIVITY.union(WINDOW_BELL)) {
+        if reset_family_silence && flags.intersects(WINDOW_ACTIVITY.union(WINDOW_BELL)) {
             let family_targets =
                 state.window_linked_window_targets(target.session_name(), target.window_index());
             let timer_resets = family_targets

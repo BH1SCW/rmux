@@ -41,11 +41,11 @@ enum StableLifecycleTargetIdentity {
     },
     Window {
         session_id: SessionId,
-        window: StableWindowOccurrence,
+        window: StableWindowIdentity,
     },
     Pane {
         session_id: SessionId,
-        window: StableWindowOccurrence,
+        window: StableWindowIdentity,
         pane_id: PaneId,
     },
 }
@@ -57,10 +57,9 @@ enum HookDispatchCurrentTarget {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct StableWindowOccurrence {
+struct StableWindowIdentity {
     window_id: WindowId,
-    ordinal: usize,
-    occurrence_count: usize,
+    preferred_index: u32,
 }
 
 impl StableLifecycleTargetIdentity {
@@ -71,14 +70,14 @@ impl StableLifecycleTargetIdentity {
             Target::Session(_) => Some(Self::Session { session_id }),
             Target::Window(target) => Some(Self::Window {
                 session_id,
-                window: stable_window_occurrence(session, target.window_index())?,
+                window: stable_window_identity(session, target.window_index())?,
             }),
             Target::Pane(target) => {
                 let window = session.window_at(target.window_index())?;
                 let pane_id = window.pane(target.pane_index())?.id();
                 Some(Self::Pane {
                     session_id,
-                    window: stable_window_occurrence(session, target.window_index())?,
+                    window: stable_window_identity(session, target.window_index())?,
                     pane_id,
                 })
             }
@@ -98,7 +97,7 @@ impl StableLifecycleTargetIdentity {
         match self {
             Self::Session { .. } => Some(Target::Session(session_name.clone())),
             Self::Window { window, .. } => {
-                let (window_index, _) = resolve_stable_window_occurrence(session, *window)?;
+                let (window_index, _) = resolve_stable_window_identity(session, *window)?;
                 Some(Target::Window(WindowTarget::with_window(
                     session_name.clone(),
                     window_index,
@@ -107,7 +106,7 @@ impl StableLifecycleTargetIdentity {
             Self::Pane {
                 window, pane_id, ..
             } => {
-                let (window_index, window) = resolve_stable_window_occurrence(session, *window)?;
+                let (window_index, window) = resolve_stable_window_identity(session, *window)?;
                 let pane_index = window
                     .panes()
                     .iter()
@@ -123,44 +122,31 @@ impl StableLifecycleTargetIdentity {
     }
 }
 
-fn stable_window_occurrence(
+fn stable_window_identity(
     session: &rmux_core::Session,
     window_index: u32,
-) -> Option<StableWindowOccurrence> {
+) -> Option<StableWindowIdentity> {
     let window_id = session.window_at(window_index)?.id();
-    let mut ordinal = None;
-    let mut occurrence_count = 0;
-    for (candidate_index, candidate) in session.windows() {
-        if candidate.id() != window_id {
-            continue;
-        }
-        if *candidate_index == window_index {
-            ordinal = Some(occurrence_count);
-        }
-        occurrence_count += 1;
-    }
-    Some(StableWindowOccurrence {
+    Some(StableWindowIdentity {
         window_id,
-        ordinal: ordinal?,
-        occurrence_count,
+        preferred_index: window_index,
     })
 }
 
-fn resolve_stable_window_occurrence(
+fn resolve_stable_window_identity(
     session: &rmux_core::Session,
-    identity: StableWindowOccurrence,
+    identity: StableWindowIdentity,
 ) -> Option<(u32, &rmux_core::Window)> {
-    let matches = session
-        .windows()
-        .iter()
-        .filter_map(|(window_index, window)| {
-            (window.id() == identity.window_id).then_some((*window_index, window))
-        })
-        .collect::<Vec<_>>();
-    if matches.len() != identity.occurrence_count {
-        return None;
+    if let Some(window) = session
+        .window_at(identity.preferred_index)
+        .filter(|window| window.id() == identity.window_id)
+    {
+        return Some((identity.preferred_index, window));
     }
-    matches.get(identity.ordinal).copied()
+
+    session.windows().iter().find_map(|(window_index, window)| {
+        (window.id() == identity.window_id).then_some((*window_index, window))
+    })
 }
 
 #[derive(Debug)]
@@ -1066,8 +1052,9 @@ fn pane_target_for_existing_target(
 mod tests {
     use super::*;
     use rmux_proto::{
-        HookLifecycle, NewSessionRequest, NewWindowRequest, ScopeSelector, SplitDirection,
-        SplitWindowRequest, SplitWindowTarget, TerminalSize,
+        HookLifecycle, LinkWindowRequest, NewSessionRequest, NewWindowRequest, ScopeSelector,
+        SetHookMutationRequest, SplitDirection, SplitWindowRequest, SplitWindowTarget,
+        TerminalSize,
     };
 
     fn session_name(value: &str) -> rmux_proto::SessionName {
@@ -1104,6 +1091,107 @@ mod tests {
                 .expect("pane output hook captures a stable target identity");
             assert_eq!(identity.resolve(&state), Some(Target::Pane(target.clone())));
         }
+    }
+
+    #[tokio::test]
+    async fn stable_alert_hook_chain_survives_removing_a_duplicate_alias() {
+        let handler = RequestHandler::new();
+        let session = session_name("hook-stable-duplicate-alias");
+        let response = handler
+            .handle(Request::NewSession(NewSessionRequest {
+                session_name: session.clone(),
+                detached: true,
+                size: Some(TerminalSize { cols: 80, rows: 24 }),
+                environment: None,
+            }))
+            .await;
+        assert!(matches!(response, Response::NewSession(_)));
+
+        let original = WindowTarget::with_window(session.clone(), 0);
+        let duplicate = WindowTarget::with_window(session.clone(), 1);
+        let response = handler
+            .handle(Request::LinkWindow(LinkWindowRequest {
+                source: original.clone(),
+                target: duplicate.clone(),
+                after: false,
+                before: false,
+                kill_destination: false,
+                detached: true,
+            }))
+            .await;
+        assert!(matches!(response, Response::LinkWindow(_)), "{response:?}");
+
+        for (command, append) in [
+            (format!("unlink-window -t {duplicate}"), false),
+            (
+                "set-buffer -b stable-duplicate-alias continued".to_owned(),
+                true,
+            ),
+        ] {
+            let response = handler
+                .handle(Request::SetHookMutation(SetHookMutationRequest {
+                    scope: ScopeSelector::Window(original.clone()),
+                    hook: HookName::AlertActivity,
+                    command: Some(command),
+                    lifecycle: HookLifecycle::Persistent,
+                    append,
+                    unset: false,
+                    run_immediately: false,
+                    index: None,
+                }))
+                .await;
+            assert!(matches!(response, Response::SetHook(_)), "{response:?}");
+        }
+
+        let (queued, original_window_id) = {
+            let mut state = handler.state.lock().await;
+            let original_window_id = state
+                .sessions
+                .session(&session)
+                .and_then(|session| session.window_at(original.window_index()))
+                .expect("original alias exists before dispatch")
+                .id();
+            (
+                prepare_lifecycle_event(
+                    &mut state,
+                    &LifecycleEvent::AlertActivity {
+                        target: original.clone(),
+                    },
+                ),
+                original_window_id,
+            )
+        };
+        assert_eq!(
+            queued.hooks.len(),
+            2,
+            "both hooks are frozen before dispatch"
+        );
+
+        handler.dispatch_lifecycle_hook(queued).await;
+
+        let state = handler.state.lock().await;
+        let surviving = state
+            .sessions
+            .session(&session)
+            .and_then(|session| session.window_at(original.window_index()))
+            .expect("original alias survives the first hook");
+        assert_eq!(surviving.id(), original_window_id);
+        assert!(
+            state
+                .sessions
+                .session(&session)
+                .and_then(|session| session.window_at(duplicate.window_index()))
+                .is_none(),
+            "the first hook removes only the duplicate alias"
+        );
+        assert_eq!(
+            state
+                .buffers
+                .show(Some("stable-duplicate-alias"))
+                .expect("second hook stores its sentinel")
+                .1,
+            b"continued"
+        );
     }
 
     #[tokio::test]

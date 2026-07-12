@@ -105,6 +105,9 @@ impl RequestHandler {
         let (response, inline_hooks) = capture_inline_hooks(async {
             let response = {
                 let mut state = self.state.lock().await;
+                let timer_sessions = state.sessions.session_group_members(&target);
+                let timer_mutation =
+                    self.plan_window_mutation_silence_timers_locked(&state, timer_sessions);
                 let start_directory = match render_start_directory_template(
                     &state,
                     &Target::Session(target.clone()),
@@ -132,13 +135,35 @@ impl RequestHandler {
                         },
                     },
                 ) {
-                    Ok(response) => Response::NewWindow(response),
+                    Ok(response) => {
+                        let mut timer_targets = Vec::new();
+                        for timer_session_name in state.sessions.session_group_members(&target) {
+                            let Some(session) = state.sessions.session(&timer_session_name) else {
+                                continue;
+                            };
+                            timer_targets.extend(session.windows().keys().copied().map(
+                                |window_index| {
+                                    WindowTarget::with_window(
+                                        timer_session_name.clone(),
+                                        window_index,
+                                    )
+                                },
+                            ));
+                        }
+                        self.apply_window_mutation_silence_timers_locked(
+                            &state,
+                            timer_mutation,
+                            Vec::new(),
+                            &[],
+                            timer_targets,
+                        );
+                        Response::NewWindow(response)
+                    }
                     Err(error) => Response::Error(ErrorResponse { error }),
                 }
             };
 
             if matches!(response, Response::NewWindow(_)) {
-                self.sync_session_silence_timers(&target).await;
                 if let Response::NewWindow(success) = &response {
                     self.queue_inline_hook(
                         HookName::AfterNewWindow,

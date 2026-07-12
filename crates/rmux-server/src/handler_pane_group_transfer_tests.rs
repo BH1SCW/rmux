@@ -1,9 +1,10 @@
 use super::RequestHandler;
 use rmux_proto::{
-    BreakPaneRequest, JoinPaneRequest, NewSessionExtRequest, NewSessionRequest, NewWindowRequest,
-    PaneOptionGetRequest, PaneOptionSetRequest, PaneTarget, PaneTargetRef, Request, Response,
-    SessionName, SetOptionMode, SplitDirection, SplitWindowRequest, SplitWindowTarget,
-    SwapPaneRequest, TerminalSize, WindowTarget,
+    BreakPaneRequest, JoinPaneRequest, MovePaneRequest, NewSessionExtRequest, NewSessionRequest,
+    NewWindowRequest, OptionName, PaneOptionGetRequest, PaneOptionSetRequest, PaneTarget,
+    PaneTargetRef, Request, Response, ScopeSelector, SessionName, SetOptionMode, SetOptionRequest,
+    SplitDirection, SplitWindowRequest, SplitWindowTarget, SwapPaneRequest, TerminalSize,
+    WindowTarget,
 };
 
 fn session_name(value: &str) -> SessionName {
@@ -95,6 +96,124 @@ async fn create_window(handler: &RequestHandler, session_name: &SessionName, win
         .await;
     assert!(matches!(response, Response::NewWindow(_)), "{response:?}");
     handler.wait_for_initial_panes_for_test().await;
+}
+
+async fn set_monitor_silence(handler: &RequestHandler, scope: ScopeSelector, seconds: &str) {
+    let response = handler
+        .handle(Request::SetOption(SetOptionRequest {
+            scope,
+            option: OptionName::MonitorSilence,
+            value: seconds.to_owned(),
+            mode: SetOptionMode::Replace,
+        }))
+        .await;
+    assert!(matches!(response, Response::SetOption(_)), "{response:?}");
+}
+
+async fn assert_intra_window_transfer_preserves_unrelated_silence_timer(
+    label: &str,
+    move_pane: bool,
+) {
+    let handler = RequestHandler::new();
+    let session = create_session(&handler, label).await;
+    split_session(&handler, &session).await;
+    create_window(&handler, &session, 1).await;
+
+    let unrelated = WindowTarget::with_window(session.clone(), 1);
+    set_monitor_silence(&handler, ScopeSelector::Window(unrelated.clone()), "60").await;
+    let before = handler
+        .silence_timer_snapshot_for_test(&unrelated)
+        .expect("unrelated window timer is armed before the pane transfer");
+
+    let source = PaneTarget::with_window(session.clone(), 0, 1);
+    let target = PaneTarget::with_window(session, 0, 0);
+    let response = if move_pane {
+        handler
+            .handle(Request::MovePane(MovePaneRequest {
+                source,
+                target,
+                direction: SplitDirection::Vertical,
+                detached: true,
+                before: false,
+                full_size: false,
+                size: None,
+            }))
+            .await
+    } else {
+        handler
+            .handle(Request::JoinPane(JoinPaneRequest {
+                source,
+                target,
+                direction: SplitDirection::Vertical,
+                detached: true,
+                before: false,
+                full_size: false,
+                size: None,
+            }))
+            .await
+    };
+    assert!(
+        matches!(response, Response::JoinPane(_) | Response::MovePane(_)),
+        "{response:?}"
+    );
+    assert_eq!(
+        handler.silence_timer_snapshot_for_test(&unrelated),
+        Some(before),
+        "an intra-window pane transfer must not restart an unrelated window timer"
+    );
+}
+
+#[tokio::test]
+async fn intra_window_join_and_move_preserve_unrelated_silence_deadlines() {
+    assert_intra_window_transfer_preserves_unrelated_silence_timer("join-unrelated-silence", false)
+        .await;
+    assert_intra_window_transfer_preserves_unrelated_silence_timer("move-unrelated-silence", true)
+        .await;
+}
+
+#[tokio::test]
+async fn grouped_break_preserves_peer_timer_and_arms_the_new_peer_window() {
+    let handler = RequestHandler::new();
+    let owner = create_session(&handler, "break-silence-owner").await;
+    split_session(&handler, &owner).await;
+    let peer = create_grouped_session(&handler, "break-silence-peer", &owner).await;
+    handler.wait_for_initial_panes_for_test().await;
+
+    set_monitor_silence(&handler, ScopeSelector::Session(peer.clone()), "60").await;
+    let source_peer = WindowTarget::with_window(peer.clone(), 0);
+    let before = handler
+        .silence_timer_snapshot_for_test(&source_peer)
+        .expect("group peer source timer is armed before break-pane");
+
+    let response = handler
+        .handle(Request::BreakPane(Box::new(BreakPaneRequest {
+            source: PaneTarget::with_window(owner.clone(), 0, 1),
+            target: Some(WindowTarget::with_window(peer.clone(), 1)),
+            name: None,
+            detached: true,
+            after: false,
+            before: false,
+            print_target: false,
+            format: None,
+        })))
+        .await;
+    assert!(matches!(response, Response::BreakPane(_)), "{response:?}");
+    assert_eq!(
+        handler.silence_timer_snapshot_for_test(&source_peer),
+        Some(before),
+        "break-pane must preserve the existing group peer deadline"
+    );
+    assert!(
+        handler
+            .silence_timer_snapshot_for_test(&WindowTarget::with_window(peer, 1))
+            .is_some(),
+        "break-pane arms the newly-created peer window from its session option"
+    );
+    assert_eq!(
+        handler.silence_timer_snapshot_for_test(&WindowTarget::with_window(owner, 1)),
+        None,
+        "mixed group options must not arm the owner peer"
+    );
 }
 
 pub(super) fn pane_id(

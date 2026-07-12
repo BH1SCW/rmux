@@ -9,6 +9,7 @@ use super::super::{
     scripting_support::format_context_for_target, DeferredLifecycleEvent, QueuedLifecycleEvent,
     RequestHandler,
 };
+use super::pane_timer_mutations::BreakPaneTimerTargetPlan;
 use crate::format_runtime::render_runtime_template;
 use crate::pane_terminals::HandlerState;
 
@@ -230,12 +231,21 @@ impl RequestHandler {
         };
         let (response, effects, removed_sessions, layout_targets) = {
             let mut state = self.state.lock().await;
+            let timer_mutation = self.plan_all_window_mutation_silence_timers_locked(&state);
             let source_identity = PaneTransferWindowIdentity::capture(&state, &request.source);
             let target_identity = PaneTransferWindowIdentity::capture(&state, &request.target);
             let effects =
                 PaneTransferEffects::capture(&state, &request.source, source_window_effect);
             let response = match state.join_pane(request) {
-                Ok(response) => Response::JoinPane(response),
+                Ok(response) => {
+                    self.apply_window_mutation_silence_timers_and_arm_all_locked(
+                        &state,
+                        timer_mutation,
+                        Vec::new(),
+                        &[],
+                    );
+                    Response::JoinPane(response)
+                }
                 Err(error) => Response::Error(ErrorResponse { error }),
             };
             let removed_sessions = effects.removed_sessions(&state, &response);
@@ -256,8 +266,6 @@ impl RequestHandler {
         };
 
         if let Some(effects) = effects {
-            self.begin_pane_transfer_effects(&effects, &removed_sessions, &target_session_name)
-                .await;
             self.emit_prepared_unlinked_windows(&effects).await;
             for target in layout_targets {
                 self.emit(LifecycleEvent::WindowLayoutChanged { target })
@@ -287,12 +295,21 @@ impl RequestHandler {
         };
         let (response, effects, removed_sessions, layout_targets) = {
             let mut state = self.state.lock().await;
+            let timer_mutation = self.plan_all_window_mutation_silence_timers_locked(&state);
             let source_identity = PaneTransferWindowIdentity::capture(&state, &request.source);
             let target_identity = PaneTransferWindowIdentity::capture(&state, &request.target);
             let effects =
                 PaneTransferEffects::capture(&state, &request.source, source_window_effect);
             let response = match state.move_pane(request) {
-                Ok(response) => Response::MovePane(response),
+                Ok(response) => {
+                    self.apply_window_mutation_silence_timers_and_arm_all_locked(
+                        &state,
+                        timer_mutation,
+                        Vec::new(),
+                        &[],
+                    );
+                    Response::MovePane(response)
+                }
                 Err(error) => Response::Error(ErrorResponse { error }),
             };
             let removed_sessions = effects.removed_sessions(&state, &response);
@@ -313,8 +330,6 @@ impl RequestHandler {
         };
 
         if let Some(effects) = effects {
-            self.begin_pane_transfer_effects(&effects, &removed_sessions, &target_session_name)
-                .await;
             self.emit_prepared_unlinked_windows(&effects).await;
             for target in layout_targets {
                 self.emit(LifecycleEvent::WindowLayoutChanged { target })
@@ -340,6 +355,8 @@ impl RequestHandler {
         let explicit_name = request.name.is_some();
         let (response, effects, removed_sessions, source_layout_target) = {
             let mut state = self.state.lock().await;
+            let mut timer_mutation = self.plan_all_window_mutation_silence_timers_locked(&state);
+            let timer_target_plan = BreakPaneTimerTargetPlan::capture(&state, &request);
             let source_window = BreakSourceWindowIdentity::capture(&state, &request);
             let effects = PaneTransferEffects::capture(
                 &state,
@@ -347,7 +364,27 @@ impl RequestHandler {
                 SourceWindowEffect::MoveGroupedSlots,
             );
             let response = match state.break_pane(request) {
-                Ok(response) => Response::BreakPane(response),
+                Ok(response) => {
+                    let destination = WindowTarget::with_window(
+                        response.target.session_name().clone(),
+                        response.target.window_index(),
+                    );
+                    for (source, destination) in
+                        timer_target_plan.overrides_after(&state, &destination)
+                    {
+                        match destination {
+                            Some(destination) => timer_mutation.map_target(source, destination),
+                            None => timer_mutation.remove_target(source),
+                        }
+                    }
+                    self.apply_window_mutation_silence_timers_and_arm_all_locked(
+                        &state,
+                        timer_mutation,
+                        Vec::new(),
+                        &[],
+                    );
+                    Response::BreakPane(response)
+                }
                 Err(error) => Response::Error(ErrorResponse { error }),
             };
             let removed_sessions = effects.removed_sessions(&state, &response);
@@ -363,8 +400,6 @@ impl RequestHandler {
         };
 
         if let Some(effects) = effects {
-            self.begin_pane_transfer_effects(&effects, &removed_sessions, &target_session_name)
-                .await;
             self.emit_prepared_unlinked_windows(&effects).await;
             if let Some(target) = source_layout_target {
                 self.emit(LifecycleEvent::WindowLayoutChanged { target })
@@ -419,22 +454,6 @@ impl RequestHandler {
         }
 
         response
-    }
-
-    async fn begin_pane_transfer_effects(
-        &self,
-        effects: &PreparedPaneTransferEffects,
-        removed_sessions: &[SessionName],
-        target_session_name: &SessionName,
-    ) {
-        for session_name in &effects.source_family_sessions {
-            if !removed_sessions.contains(session_name) {
-                self.sync_session_silence_timers(session_name).await;
-            }
-        }
-        if !effects.source_family_sessions.contains(target_session_name) {
-            self.sync_session_silence_timers(target_session_name).await;
-        }
     }
 
     async fn emit_prepared_unlinked_windows(&self, effects: &PreparedPaneTransferEffects) {

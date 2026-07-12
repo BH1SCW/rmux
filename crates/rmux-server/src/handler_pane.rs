@@ -39,6 +39,8 @@ mod pane_send_keys;
 mod pane_snapshot;
 #[path = "handler_pane/split_effects.rs"]
 mod pane_split_effects;
+#[path = "handler_pane/timer_mutations.rs"]
+mod pane_timer_mutations;
 #[path = "handler_pane/transfer.rs"]
 mod pane_transfer;
 #[cfg(windows)]

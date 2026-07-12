@@ -212,6 +212,8 @@ impl RequestHandler {
                             let next_runtime_owner = state
                                 .sessions
                                 .runtime_owner_transfer_target(target.session_name());
+                            let timer_mutation =
+                                self.plan_all_window_mutation_silence_timers_locked(&state);
                             let removed_session =
                                 match state.sessions.remove_session(target.session_name()) {
                                     Ok(removed_session) => removed_session,
@@ -257,6 +259,12 @@ impl RequestHandler {
                                 target.session_name().clone(),
                                 removed_session.id(),
                             )));
+                            self.apply_window_mutation_silence_timers_and_arm_all_locked(
+                                &state,
+                                timer_mutation,
+                                Vec::new(),
+                                &[],
+                            );
                             Some(PaneExitPlan::RemoveSession {
                                 runtime_session_name,
                                 session_name: target.session_name().clone(),
@@ -269,8 +277,16 @@ impl RequestHandler {
                                 output,
                             })
                         } else {
+                            let timer_mutation =
+                                self.plan_all_window_mutation_silence_timers_locked(&state);
                             match state.kill_pane(target.clone()) {
                                 Ok(result) => {
+                                    self.apply_window_mutation_silence_timers_and_arm_all_locked(
+                                        &state,
+                                        timer_mutation,
+                                        Vec::new(),
+                                        &[],
+                                    );
                                     if result.response.window_destroyed {
                                         let _ =
                                             state.hooks.remove_window(&WindowTarget::with_window(
@@ -457,7 +473,6 @@ impl RequestHandler {
                         self.cancel_session_silence_timers(&affected_session).await;
                         self.refresh_control_session(&affected_session).await;
                     } else {
-                        self.sync_session_silence_timers(&affected_session).await;
                         self.refresh_attached_session(&affected_session).await;
                         self.refresh_control_session(&affected_session).await;
                     }

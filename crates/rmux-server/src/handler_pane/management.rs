@@ -237,8 +237,15 @@ impl RequestHandler {
             let removed_subscription_keys = state
                 .pane_output_subscription_keys_for_kill(&request.target, request.kill_all_except)
                 .unwrap_or_default();
+            let timer_mutation = self.plan_all_window_mutation_silence_timers_locked(&state);
             match state.kill_pane_with_options(request.target, request.kill_all_except) {
                 Ok(result) => {
+                    self.apply_window_mutation_silence_timers_and_arm_all_locked(
+                        &state,
+                        timer_mutation,
+                        Vec::new(),
+                        &[],
+                    );
                     let affected_sessions = result.affected_sessions.clone();
                     let destroyed_sessions = result.destroyed_sessions.clone();
                     let mut session_events = hook_batch.prepare_destroyed(
@@ -325,7 +332,6 @@ impl RequestHandler {
                     self.cancel_session_silence_timers(&affected_session).await;
                     self.refresh_control_session(&affected_session).await;
                 } else {
-                    self.sync_session_silence_timers(&affected_session).await;
                     self.dismiss_mode_tree_for_session(&affected_session).await;
                     self.refresh_attached_session(&affected_session).await;
                 }

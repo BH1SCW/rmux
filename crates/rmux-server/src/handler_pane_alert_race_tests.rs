@@ -1,6 +1,8 @@
+use std::collections::HashSet;
+
 use super::{QueuedLifecycleEvent, RequestHandler};
 use crate::pane_io::{AttachControl, PaneAlertEvent};
-use rmux_core::{PaneId, WINDOW_BELL, WINLINK_ACTIVITY, WINLINK_BELL};
+use rmux_core::{LifecycleEvent, PaneId, WINDOW_BELL, WINLINK_ACTIVITY, WINLINK_BELL};
 use rmux_proto::{
     HookLifecycle, HookName, KillSessionRequest, LinkWindowRequest, NewSessionExtRequest,
     NewWindowRequest, OptionName, OptionScopeSelector, PaneTarget, Request, Response,
@@ -66,6 +68,51 @@ async fn create_quiet_session(handler: &RequestHandler, name: &str) -> SessionNa
         .wait_for_pane_startup_to_finish_for_test(&PaneTarget::new(session.clone(), 0))
         .await;
     session
+}
+
+async fn create_grouped_quiet_session(
+    handler: &RequestHandler,
+    name: &str,
+    group_target: &SessionName,
+) -> SessionName {
+    let session = session_name(name);
+    let response = handler
+        .handle(Request::NewSessionExt(Box::new(NewSessionExtRequest {
+            session_name: Some(session.clone()),
+            working_directory: None,
+            detached: true,
+            size: Some(TerminalSize { cols: 80, rows: 24 }),
+            environment: None,
+            group_target: Some(group_target.clone()),
+            attach_if_exists: false,
+            detach_other_clients: false,
+            kill_other_clients: false,
+            flags: None,
+            window_name: None,
+            print_session_info: false,
+            print_format: None,
+            command: None,
+            process_command: None,
+            client_environment: None,
+            skip_environment_update: false,
+        })))
+        .await;
+    assert!(matches!(response, Response::NewSession(_)), "{response:?}");
+    session
+}
+
+async fn link_window_alias(handler: &RequestHandler, source: WindowTarget, target: WindowTarget) {
+    let response = handler
+        .handle(Request::LinkWindow(LinkWindowRequest {
+            source,
+            target,
+            after: false,
+            before: false,
+            kill_destination: false,
+            detached: true,
+        }))
+        .await;
+    assert!(matches!(response, Response::LinkWindow(_)), "{response:?}");
 }
 
 async fn create_quiet_window(handler: &RequestHandler, session: &SessionName) -> WindowTarget {
@@ -213,6 +260,33 @@ fn buffer_text(state: &crate::pane_terminals::HandlerState, name: &str) -> Optio
         .map(|(_, bytes)| String::from_utf8_lossy(bytes).into_owned())
 }
 
+fn collect_alert_hook_targets(
+    receiver: &mut broadcast::Receiver<QueuedLifecycleEvent>,
+) -> (HashSet<WindowTarget>, HashSet<WindowTarget>) {
+    let mut activity_targets = HashSet::new();
+    let mut bell_targets = HashSet::new();
+    loop {
+        match receiver.try_recv() {
+            Ok(event) => match event.event {
+                LifecycleEvent::AlertActivity { target } => {
+                    activity_targets.insert(target);
+                }
+                LifecycleEvent::AlertBell { target } => {
+                    bell_targets.insert(target);
+                }
+                _ => {}
+            },
+            Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => {
+                break;
+            }
+            Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                panic!("alert lifecycle receiver lagged by {skipped} events");
+            }
+        }
+    }
+    (activity_targets, bell_targets)
+}
+
 async fn drain_controls(receiver: &mut mpsc::UnboundedReceiver<AttachControl>) {
     loop {
         match timeout(Duration::from_millis(20), receiver.recv()).await {
@@ -220,6 +294,172 @@ async fn drain_controls(receiver: &mut mpsc::UnboundedReceiver<AttachControl>) {
             Ok(None) | Err(_) => return,
         }
     }
+}
+
+#[tokio::test]
+async fn pane_alert_reaches_every_linked_and_grouped_window_alias_once() {
+    let handler = RequestHandler::new();
+    let owner = create_quiet_session(&handler, "m-pane-alert-family-owner").await;
+    let peer = create_grouped_quiet_session(&handler, "z-pane-alert-family-peer", &owner).await;
+    let external = create_quiet_session(&handler, "a-pane-alert-family-external").await;
+    let owner_target = WindowTarget::with_window(owner.clone(), 0);
+    let peer_target = WindowTarget::with_window(peer.clone(), 0);
+    let external_target = WindowTarget::with_window(external.clone(), 1);
+    link_window_alias(&handler, owner_target.clone(), external_target.clone()).await;
+    let family_targets = vec![owner_target.clone(), peer_target, external_target];
+
+    for target in &family_targets {
+        for (option, value) in [
+            (OptionName::MonitorActivity, "on"),
+            (OptionName::MonitorBell, "on"),
+            (OptionName::MonitorSilence, "60"),
+        ] {
+            set_option(
+                &handler,
+                ScopeSelector::Window(target.clone()),
+                option,
+                value,
+            )
+            .await;
+        }
+    }
+    for session in [owner.clone(), peer, external] {
+        for option in [OptionName::ActivityAction, OptionName::BellAction] {
+            set_option(
+                &handler,
+                ScopeSelector::Session(session.clone()),
+                option,
+                "any",
+            )
+            .await;
+        }
+    }
+    let timer_generations = family_targets
+        .iter()
+        .map(|target| {
+            handler
+                .silence_timer_generation_for_test(target)
+                .expect("family silence timer is armed")
+        })
+        .collect::<Vec<_>>();
+    let (pane_id, generation, window_id) = pane_identity(&handler, &owner_target).await;
+    let mut lifecycle = handler.subscribe_lifecycle_events();
+
+    handler
+        .handle_pane_alert_event(pane_event(owner, pane_id, generation))
+        .await;
+
+    {
+        let state = handler.state.lock().await;
+        for target in &family_targets {
+            let session = state
+                .sessions
+                .session(target.session_name())
+                .expect("family session survives");
+            assert_eq!(
+                session
+                    .window_at(target.window_index())
+                    .expect("family window survives")
+                    .id(),
+                window_id
+            );
+            let flags = session.winlink_alert_flags(target.window_index());
+            assert!(
+                flags.contains(WINLINK_ACTIVITY),
+                "activity flag for {target}"
+            );
+            assert!(flags.contains(WINLINK_BELL), "bell flag for {target}");
+        }
+    }
+    for (target, previous_generation) in family_targets.iter().zip(timer_generations) {
+        assert_eq!(
+            handler.silence_timer_generation_for_test(target),
+            Some(previous_generation.saturating_add(1)),
+            "one pane-alert batch resets the family silence timer once for {target}"
+        );
+    }
+    let expected_targets = family_targets.into_iter().collect::<HashSet<_>>();
+    let (activity_targets, bell_targets) = collect_alert_hook_targets(&mut lifecycle);
+    assert_eq!(activity_targets, expected_targets);
+    assert_eq!(bell_targets, expected_targets);
+}
+
+#[tokio::test]
+async fn pane_alert_survives_an_earlier_alias_added_between_prepare_and_apply() {
+    let handler = RequestHandler::new();
+    let owner = create_quiet_session(&handler, "z-pane-alert-added-owner").await;
+    let alias = create_quiet_session(&handler, "a-pane-alert-added-alias").await;
+    let owner_target = WindowTarget::with_window(owner.clone(), 0);
+    let alias_target = WindowTarget::with_window(alias.clone(), 1);
+    for option in [OptionName::MonitorActivity, OptionName::MonitorBell] {
+        set_option(
+            &handler,
+            ScopeSelector::Window(owner_target.clone()),
+            option,
+            "on",
+        )
+        .await;
+    }
+    for session in [owner.clone(), alias] {
+        for option in [OptionName::ActivityAction, OptionName::BellAction] {
+            set_option(
+                &handler,
+                ScopeSelector::Session(session.clone()),
+                option,
+                "any",
+            )
+            .await;
+        }
+    }
+    let (pane_id, generation, window_id) = pane_identity(&handler, &owner_target).await;
+    let prepared = handler
+        .prepare_pane_alert_event(pane_event(owner, pane_id, generation))
+        .await
+        .expect("pane alert prepares before the alias exists");
+
+    link_window_alias(&handler, owner_target.clone(), alias_target.clone()).await;
+    for option in [OptionName::MonitorActivity, OptionName::MonitorBell] {
+        set_option(
+            &handler,
+            ScopeSelector::Window(alias_target.clone()),
+            option,
+            "on",
+        )
+        .await;
+    }
+    let mut lifecycle = handler.subscribe_lifecycle_events();
+    handler
+        .apply_prepared_pane_alert_events(vec![prepared])
+        .await;
+
+    let expected_targets = [owner_target, alias_target]
+        .into_iter()
+        .collect::<HashSet<_>>();
+    {
+        let state = handler.state.lock().await;
+        for target in &expected_targets {
+            let session = state
+                .sessions
+                .session(target.session_name())
+                .expect("alias session survives");
+            assert_eq!(
+                session
+                    .window_at(target.window_index())
+                    .expect("linked alias survives")
+                    .id(),
+                window_id
+            );
+            let flags = session.winlink_alert_flags(target.window_index());
+            assert!(
+                flags.contains(WINLINK_ACTIVITY),
+                "activity flag for {target}"
+            );
+            assert!(flags.contains(WINLINK_BELL), "bell flag for {target}");
+        }
+    }
+    let (activity_targets, bell_targets) = collect_alert_hook_targets(&mut lifecycle);
+    assert_eq!(activity_targets, expected_targets);
+    assert_eq!(bell_targets, expected_targets);
 }
 
 #[tokio::test]

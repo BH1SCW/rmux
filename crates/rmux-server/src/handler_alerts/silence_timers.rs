@@ -10,6 +10,9 @@ use super::super::RequestHandler;
 use super::{monitor_silence_seconds, SilenceTimerState};
 use crate::pane_terminals::HandlerState;
 
+#[path = "silence_timers/window_mutations.rs"]
+mod window_mutations;
+
 #[derive(Clone)]
 struct DesiredSilenceTimer {
     target: WindowTarget,
@@ -190,29 +193,6 @@ impl RequestHandler {
             destination_targets,
             desired_destinations,
         );
-    }
-
-    pub(in crate::handler) fn sync_removed_and_reindexed_silence_timers_locked(
-        &self,
-        state: &HandlerState,
-        removed_targets: Vec<WindowTarget>,
-        reindexed_windows: &[(SessionName, BTreeMap<u32, u32>)],
-    ) {
-        let reindexed_targets = reindexed_windows
-            .iter()
-            .flat_map(|(session_name, index_map)| {
-                index_map
-                    .iter()
-                    .filter(|(source, destination)| source != destination)
-                    .map(|(source, destination)| {
-                        (
-                            WindowTarget::with_window(session_name.clone(), *source),
-                            WindowTarget::with_window(session_name.clone(), *destination),
-                        )
-                    })
-            })
-            .collect();
-        self.apply_silence_timer_reindex(state, reindexed_targets, removed_targets, Vec::new());
     }
 
     pub(in crate::handler) fn rekey_session_silence_timers_locked(

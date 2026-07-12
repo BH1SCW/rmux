@@ -19,7 +19,7 @@ use rmux_proto::{
     PreviousWindowRequest, Request, Response, ScopeSelector, SelectPaneRequest, SessionName,
     SetHookMutationRequest, SetOptionByNameRequest, SetOptionMode, SetOptionRequest,
     ShowMessagesRequest, SplitDirection, SplitWindowExtRequest, SplitWindowTarget,
-    SubscribePaneStateRequest, Target, TerminalSize, WindowTarget,
+    SubscribePaneStateRequest, Target, TerminalSize, UnlinkWindowRequest, WindowTarget,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -1899,6 +1899,259 @@ async fn grouped_window_silence_option_synchronizes_runtime_timers_for_every_ali
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+#[tokio::test]
+async fn new_window_insertion_preserves_group_timer_deadlines_and_arms_new_peers() {
+    let handler = RequestHandler::new();
+    let owner = create_quiet_session(&handler, "silence-new-window-owner").await;
+    let _ = create_quiet_window(&handler, &owner).await;
+    let peer = create_grouped_session(&handler, "silence-new-window-peer", &owner).await;
+
+    set_option(
+        &handler,
+        ScopeSelector::Global,
+        OptionName::MonitorSilence,
+        "60",
+    )
+    .await;
+
+    let before = {
+        let state = handler.state.lock().await;
+        let mut snapshots = Vec::new();
+        for session_name in [&owner, &peer] {
+            let session = state
+                .sessions
+                .session(session_name)
+                .expect("group member exists before insertion");
+            for window_index in 0..=1 {
+                let target = WindowTarget::with_window(session_name.clone(), window_index);
+                let window_id = session
+                    .window_at(window_index)
+                    .expect("pre-insertion window exists")
+                    .id();
+                let timer = handler
+                    .silence_timer_snapshot_for_test(&target)
+                    .expect("pre-insertion timer is armed");
+                snapshots.push((
+                    session_name.clone(),
+                    session.id(),
+                    window_index,
+                    window_id,
+                    timer,
+                ));
+            }
+        }
+        snapshots
+    };
+
+    let response = handler
+        .handle(Request::NewWindow(Box::new(NewWindowRequest {
+            target: owner.clone(),
+            name: None,
+            detached: true,
+            start_directory: None,
+            environment: None,
+            command: Some(quiet_alert_command()),
+            process_command: None,
+            target_window_index: Some(0),
+            insert_at_target: true,
+        })))
+        .await;
+    assert!(matches!(response, Response::NewWindow(_)), "{response:?}");
+
+    for (session_name, session_id, previous_index, window_id, previous_timer) in before {
+        let shifted = WindowTarget::with_window(session_name, previous_index + 1);
+        let timer = handler
+            .silence_timer_snapshot_for_test(&shifted)
+            .expect("existing timer follows the shifted window");
+        assert_eq!(
+            timer.1, previous_timer.1,
+            "new-window must preserve the existing absolute silence deadline"
+        );
+        let identity = handler
+            .silence_timer_identity_for_test(&shifted)
+            .expect("shifted timer identity exists");
+        assert_eq!((identity.0, identity.1), (session_id, window_id));
+    }
+
+    for session_name in [&owner, &peer] {
+        let target = WindowTarget::with_window(session_name.clone(), 0);
+        let identity = handler
+            .silence_timer_identity_for_test(&target)
+            .expect("new grouped winlink is armed");
+        let state = handler.state.lock().await;
+        let session = state
+            .sessions
+            .session(session_name)
+            .expect("group member survives insertion");
+        assert_eq!(identity.0, session.id());
+        assert_eq!(
+            identity.1,
+            session
+                .window_at(0)
+                .expect("new grouped winlink exists")
+                .id()
+        );
+    }
+
+    let shifted_owner = WindowTarget::with_window(owner, 1);
+    let before_set_option = handler
+        .silence_timer_snapshot_for_test(&shifted_owner)
+        .expect("shifted owner timer remains armed");
+    set_option(
+        &handler,
+        ScopeSelector::Window(shifted_owner.clone()),
+        OptionName::MonitorSilence,
+        "60",
+    )
+    .await;
+    let after_set_option = handler
+        .silence_timer_snapshot_for_test(&shifted_owner)
+        .expect("SetOption rearms the shifted owner timer");
+    assert!(after_set_option.0 > before_set_option.0);
+    assert!(after_set_option.1 > before_set_option.1);
+}
+
+async fn assert_grouped_mixed_renumber_preserves_silence_timers(label: &str, unlink: bool) {
+    let handler = RequestHandler::new();
+    let owner = create_quiet_session(&handler, &format!("{label}-owner")).await;
+    let _ = create_quiet_window(&handler, &owner).await;
+    let _ = create_quiet_window(&handler, &owner).await;
+    let peer = create_grouped_session(&handler, &format!("{label}-peer"), &owner).await;
+    let external = create_quiet_session(&handler, &format!("{label}-external")).await;
+    let external_alias = WindowTarget::with_window(external, 1);
+    let response = handler
+        .handle(Request::LinkWindow(LinkWindowRequest {
+            source: WindowTarget::with_window(owner.clone(), 2),
+            target: external_alias.clone(),
+            after: false,
+            before: false,
+            kill_destination: false,
+            detached: true,
+        }))
+        .await;
+    assert!(matches!(response, Response::LinkWindow(_)), "{response:?}");
+
+    set_option(
+        &handler,
+        ScopeSelector::Session(owner.clone()),
+        OptionName::RenumberWindows,
+        "on",
+    )
+    .await;
+
+    set_option(
+        &handler,
+        ScopeSelector::Global,
+        OptionName::MonitorSilence,
+        "60",
+    )
+    .await;
+    let (external_identity_before, external_timer_before) = (
+        handler
+            .silence_timer_identity_for_test(&external_alias)
+            .expect("external alias timer identity is armed"),
+        handler
+            .silence_timer_snapshot_for_test(&external_alias)
+            .expect("external alias timer is armed"),
+    );
+
+    let before = {
+        let state = handler.state.lock().await;
+        [&owner, &peer]
+            .into_iter()
+            .map(|session_name| {
+                let session = state
+                    .sessions
+                    .session(session_name)
+                    .expect("group member exists before removal");
+                let target = WindowTarget::with_window(session_name.clone(), 2);
+                let window_id = session.window_at(2).expect("window two exists").id();
+                let timer = handler
+                    .silence_timer_snapshot_for_test(&target)
+                    .expect("window two timer is armed");
+                (session_name.clone(), session.id(), window_id, timer)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let target = WindowTarget::with_window(owner.clone(), 1);
+    let response = if unlink {
+        handler
+            .handle(Request::UnlinkWindow(UnlinkWindowRequest {
+                target,
+                kill_if_last: true,
+            }))
+            .await
+    } else {
+        handler
+            .handle(Request::KillWindow(KillWindowRequest {
+                target,
+                kill_all_others: false,
+            }))
+            .await
+    };
+    assert!(
+        matches!(
+            response,
+            Response::KillWindow(_) | Response::UnlinkWindow(_)
+        ),
+        "grouped removal succeeds: {response:?}"
+    );
+
+    for (session_name, session_id, window_id, previous_timer) in before {
+        let current_index = {
+            let state = handler.state.lock().await;
+            let session = state
+                .sessions
+                .session(&session_name)
+                .expect("group member survives removal");
+            session
+                .windows()
+                .iter()
+                .find_map(|(window_index, window)| {
+                    (window.id() == window_id).then_some(*window_index)
+                })
+                .expect("surviving window identity remains in every group member")
+        };
+        let shifted = WindowTarget::with_window(session_name.clone(), current_index);
+        let timer = handler
+            .silence_timer_snapshot_for_test(&shifted)
+            .expect("every grouped alias keeps its silence timer at the final index");
+        assert_eq!(timer.1, previous_timer.1);
+        let identity = handler
+            .silence_timer_identity_for_test(&shifted)
+            .expect("surviving timer identity exists");
+        assert_eq!((identity.0, identity.1), (session_id, window_id));
+        if current_index != 2 {
+            assert_eq!(
+                handler
+                    .silence_timer_snapshot_for_test(&WindowTarget::with_window(session_name, 2,)),
+                None,
+                "the stale pre-renumber timer key is removed"
+            );
+        }
+    }
+    assert_eq!(
+        handler
+            .silence_timer_identity_for_test(&external_alias)
+            .expect("unrelated external alias timer survives"),
+        external_identity_before,
+    );
+    assert_eq!(
+        handler
+            .silence_timer_snapshot_for_test(&external_alias)
+            .expect("unrelated external alias deadline survives")
+            .1,
+        external_timer_before.1,
+    );
+}
+
+#[tokio::test]
+async fn grouped_mixed_renumber_kill_and_unlink_preserve_every_silence_timer() {
+    assert_grouped_mixed_renumber_preserves_silence_timers("silence-mixed-kill", false).await;
+    assert_grouped_mixed_renumber_preserves_silence_timers("silence-mixed-unlink", true).await;
 }
 
 #[tokio::test]

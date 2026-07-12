@@ -723,7 +723,7 @@ impl RequestHandler {
                         raw_start = offset;
                     }
                     MouseDecode::Partial => {
-                        pending_input.drain(..raw_start);
+                        pending_input.drain(..offset);
                         retain_partial_attached_control_input("live mouse", pending_input)?;
                         return Ok(AttachedLiveInputStep::Complete(forwarded_to_pane));
                     }
@@ -795,11 +795,13 @@ impl RequestHandler {
                         continue;
                     }
                     ExtendedKeyDecode::Partial => {
-                        pending_input.drain(..raw_start);
+                        pending_input.drain(..offset);
                         retain_partial_attached_control_input("live extended key", pending_input)?;
                         return Ok(AttachedLiveInputStep::Complete(forwarded_to_pane));
                     }
-                    ExtendedKeyDecode::Invalid => {}
+                    ExtendedKeyDecode::Invalid => {
+                        raw_start = offset;
+                    }
                 }
             }
             let key_table_active = self.attached_key_table_active(attach_pid).await;
