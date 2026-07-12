@@ -567,6 +567,145 @@ async fn removed_window_hook_does_not_target_recreated_same_slot() {
 }
 
 #[tokio::test]
+async fn window_unlinked_hook_tracks_the_selected_winlink_occurrence_through_slot_aba() {
+    let handler = RequestHandler::new();
+    let session = session_name("window-unlinked-occurrence-aba");
+    create_session(&handler, session.as_str()).await;
+    let response = handler
+        .handle(Request::LinkWindow(LinkWindowRequest {
+            source: WindowTarget::with_window(session.clone(), 0),
+            target: WindowTarget::with_window(session.clone(), 2),
+            after: false,
+            before: false,
+            kill_destination: false,
+            detached: true,
+        }))
+        .await;
+    assert!(matches!(response, Response::LinkWindow(_)), "{response:?}");
+    handler.wait_for_initial_panes_for_test().await;
+    for (index, command) in [
+        (0, format!("move-window -s {session}:0 -t {session}:5")),
+        (1, format!("link-window -s {session}:2 -t {session}:0")),
+        (
+            2,
+            "set-option -g -F @window-unlinked-occurrence-aba '#{window_index}'".to_owned(),
+        ),
+    ] {
+        set_indexed_global_hook(&handler, HookName::WindowUnlinked, index, &command).await;
+    }
+
+    let queued = {
+        let mut state = handler.state.lock().await;
+        let window_id = state
+            .sessions
+            .session(&session)
+            .and_then(|session| session.window_at(0))
+            .expect("selected winlink occurrence exists")
+            .id()
+            .as_u32();
+        super::prepare_lifecycle_event(
+            &mut state,
+            &LifecycleEvent::WindowUnlinked {
+                session_name: session.clone(),
+                target: Some(WindowTarget::with_window(session.clone(), 0)),
+                window_id: Some(window_id),
+                window_name: Some("occurrence-aba".to_owned()),
+            },
+        )
+    };
+
+    handler.dispatch_lifecycle_hook(queued).await;
+
+    let state = handler.state.lock().await;
+    assert_eq!(
+        state
+            .options
+            .resolve_name(Some(&session), "@window-unlinked-occurrence-aba"),
+        Some("5".to_owned()),
+        "hook follows the original occurrence",
+    );
+}
+
+#[tokio::test]
+async fn window_unlinked_hook_fails_closed_after_the_selected_occurrence_is_relinked() {
+    let handler = RequestHandler::new();
+    let session = session_name("window-unlinked-occurrence-replaced");
+    create_session(&handler, session.as_str()).await;
+    assert!(matches!(
+        handler
+            .handle(Request::LinkWindow(LinkWindowRequest {
+                source: WindowTarget::with_window(session.clone(), 0),
+                target: WindowTarget::with_window(session.clone(), 2),
+                after: false,
+                before: false,
+                kill_destination: false,
+                detached: true,
+            }))
+            .await,
+        Response::LinkWindow(_)
+    ));
+    handler.wait_for_initial_panes_for_test().await;
+    set_indexed_global_hook(
+        &handler,
+        HookName::WindowUnlinked,
+        0,
+        "set-buffer -b window-unlinked-occurrence-replaced unexpected",
+    )
+    .await;
+
+    let queued = {
+        let mut state = handler.state.lock().await;
+        let window_id = state
+            .sessions
+            .session(&session)
+            .and_then(|session| session.window_at(0))
+            .expect("selected occurrence exists")
+            .id()
+            .as_u32();
+        super::prepare_lifecycle_event(
+            &mut state,
+            &LifecycleEvent::WindowUnlinked {
+                session_name: session.clone(),
+                target: Some(WindowTarget::with_window(session.clone(), 0)),
+                window_id: Some(window_id),
+                window_name: Some("occurrence-replaced".to_owned()),
+            },
+        )
+    };
+
+    handler
+        .state
+        .lock()
+        .await
+        .unlink_window(WindowTarget::with_window(session.clone(), 0), false)
+        .expect("selected occurrence unlinks without dispatching its hook");
+    assert!(matches!(
+        handler
+            .handle(Request::LinkWindow(LinkWindowRequest {
+                source: WindowTarget::with_window(session.clone(), 2),
+                target: WindowTarget::with_window(session.clone(), 0),
+                after: false,
+                before: false,
+                kill_destination: false,
+                detached: true,
+            }))
+            .await,
+        Response::LinkWindow(_)
+    ));
+
+    handler.dispatch_lifecycle_hook(queued).await;
+
+    let state = handler.state.lock().await;
+    assert!(
+        state
+            .buffers
+            .show(Some("window-unlinked-occurrence-replaced"))
+            .is_err(),
+        "replacement winlink must not inherit the removed occurrence's hook target"
+    );
+}
+
+#[tokio::test]
 async fn deferred_window_unlinked_hook_does_not_follow_a_replaced_active_survivor_slot() {
     let handler = RequestHandler::new();
     let alpha = session_name("window-unlinked-survivor-aba");

@@ -1438,6 +1438,7 @@ async fn pane_alert_callback_coalesces_inactive_pane_refreshes_by_session() {
         .register_attach_with_access(
             77,
             session.clone(),
+            None,
             AttachRegistration {
                 control_tx,
                 control_backlog: Arc::clone(&control_backlog),
@@ -1452,7 +1453,8 @@ async fn pane_alert_callback_coalesces_inactive_pane_refreshes_by_session() {
                 client_size: Some(TerminalSize { cols: 80, rows: 24 }),
             },
         )
-        .await;
+        .await
+        .expect("attach registration succeeds");
     drain_attach_controls_until_quiet(
         &mut control_rx,
         Duration::from_millis(150),

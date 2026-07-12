@@ -80,6 +80,7 @@ impl HandlerState {
             auto_named_windows: self.auto_named_windows.clone(),
             window_link_slots: self.window_link_slots.clone(),
             window_link_groups: self.window_link_groups.clone(),
+            window_link_occurrences: self.window_link_occurrences.clone(),
         };
 
         ensure_session_panes_exist(self, &source_session_name, &previous_source_session)?;
@@ -151,6 +152,7 @@ impl HandlerState {
             auto_named_windows: self.auto_named_windows.clone(),
             window_link_slots: self.window_link_slots.clone(),
             window_link_groups: self.window_link_groups.clone(),
+            window_link_occurrences: self.window_link_occurrences.clone(),
         };
 
         ensure_session_panes_exist(self, &session_name, &previous_session)?;
@@ -212,6 +214,7 @@ impl HandlerState {
         self.auto_named_windows = rollback_state.auto_named_windows;
         self.window_link_slots = rollback_state.window_link_slots;
         self.window_link_groups = rollback_state.window_link_groups;
+        self.window_link_occurrences = rollback_state.window_link_occurrences;
         Ok(())
     }
 
@@ -226,6 +229,7 @@ impl HandlerState {
         self.auto_named_windows = rollback_state.auto_named_windows;
         self.window_link_slots = rollback_state.window_link_slots;
         self.window_link_groups = rollback_state.window_link_groups;
+        self.window_link_occurrences = rollback_state.window_link_occurrences;
         Ok(())
     }
 }
@@ -261,6 +265,10 @@ struct MoveWindowRelativeRollbackState {
     auto_named_windows: HashSet<(SessionName, u32)>,
     window_link_slots: HashMap<crate::pane_terminals::WindowLinkSlot, u64>,
     window_link_groups: HashMap<u64, crate::pane_terminals::WindowLinkGroup>,
+    window_link_occurrences: HashMap<
+        crate::pane_terminals::WindowLinkSlot,
+        crate::pane_terminals::WindowLinkOccurrenceId,
+    >,
 }
 
 struct MoveWindowRelativeCrossSessionRollbackState {
@@ -271,4 +279,8 @@ struct MoveWindowRelativeCrossSessionRollbackState {
     auto_named_windows: HashSet<(SessionName, u32)>,
     window_link_slots: HashMap<crate::pane_terminals::WindowLinkSlot, u64>,
     window_link_groups: HashMap<u64, crate::pane_terminals::WindowLinkGroup>,
+    window_link_occurrences: HashMap<
+        crate::pane_terminals::WindowLinkSlot,
+        crate::pane_terminals::WindowLinkOccurrenceId,
+    >,
 }

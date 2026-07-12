@@ -3,10 +3,10 @@ use rmux_core::events::SubscriptionLimits;
 use rmux_proto::WebShareCreatedResponse;
 use rmux_proto::{encode_attach_message, AttachMessage};
 use rmux_proto::{
-    CreateWebShareRequest, KillPaneRequest, KillSessionRequest, ListWebSharesRequest,
-    NewSessionRequest, PaneTarget, RenameSessionRequest, Request, Response, SessionName,
-    SplitDirection, SplitWindowRequest, SplitWindowTarget, StopWebShareRequest, TerminalSize,
-    WebShareScope,
+    CreateWebShareRequest, HookLifecycle, HookName, KillPaneRequest, KillSessionRequest,
+    ListWebSharesRequest, NewSessionRequest, PaneTarget, RenameSessionRequest, Request, Response,
+    ScopeSelector, SessionName, SetHookRequest, SplitDirection, SplitWindowRequest,
+    SplitWindowTarget, StopWebShareRequest, TerminalSize, WebShareScope,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::time::{sleep, timeout, Duration, Instant};
@@ -450,6 +450,82 @@ async fn kill_session_prunes_web_session_share_before_name_reuse() {
 }
 
 #[tokio::test]
+async fn kill_session_pane_prune_preserves_recreated_name_share() {
+    let handler = RequestHandler::new();
+    let session_name = new_session(&handler, "web-pane-session-aba").await;
+    let original_pane_id = {
+        let state = handler.state.lock().await;
+        state
+            .sessions
+            .session(&session_name)
+            .expect("original session exists")
+            .active_pane_id()
+            .expect("original pane exists")
+    };
+    let original = create_share(
+        &handler,
+        share_request(WebShareScope::Pane(PaneTargetRef::by_id(
+            session_name.clone(),
+            original_pane_id,
+        ))),
+    )
+    .await;
+    let original_token = token_from_url(original.spectator_url.as_deref().expect("spectator URL"));
+    let pause = handler.install_kill_session_web_prune_pause(session_name.clone());
+    let kill_handler = handler.clone();
+    let kill_session_name = session_name.clone();
+    let kill = tokio::spawn(async move {
+        kill_handler
+            .handle(Request::KillSession(KillSessionRequest {
+                target: kill_session_name,
+                kill_all_except_target: false,
+                clear_alerts: false,
+                kill_group: false,
+            }))
+            .await
+    });
+    pause.reached.notified().await;
+
+    let _ = new_session(&handler, session_name.as_str()).await;
+    let replacement_pane_id = {
+        let state = handler.state.lock().await;
+        state
+            .sessions
+            .session(&session_name)
+            .expect("replacement session exists")
+            .active_pane_id()
+            .expect("replacement pane exists")
+    };
+    assert_ne!(replacement_pane_id, original_pane_id);
+    let replacement = create_share(
+        &handler,
+        share_request(WebShareScope::Pane(PaneTargetRef::by_id(
+            session_name.clone(),
+            replacement_pane_id,
+        ))),
+    )
+    .await;
+    let replacement_token = token_from_url(
+        replacement
+            .spectator_url
+            .as_deref()
+            .expect("replacement spectator URL"),
+    );
+
+    pause.release.notify_one();
+    assert!(matches!(
+        kill.await.expect("kill-session task completes"),
+        Response::KillSession(_)
+    ));
+    assert!(handler.open_web_share(&original_token, None).await.is_err());
+    let replacement_stream = handler
+        .open_web_share(&replacement_token, None)
+        .await
+        .expect("replacement pane share survives stale session cleanup");
+    assert!(matches!(replacement_stream, WebShareStream::Pane(_)));
+}
+
+#[tokio::test]
 async fn killing_last_pane_prunes_web_session_share() {
     let handler = RequestHandler::new();
     let session_name = new_session(&handler, "websession-kill-pane").await;
@@ -526,6 +602,191 @@ async fn killing_one_shared_pane_revokes_only_its_stable_share() {
     assert!(matches!(killed, Response::KillPane(_)));
     assert!(list_shares(&handler).await.is_empty());
     assert!(handler.open_web_share(&token, None).await.is_err());
+}
+
+#[tokio::test]
+async fn web_kill_pane_drains_after_kill_pane_inline_hook() {
+    let handler = RequestHandler::new();
+    let session_name = new_session(&handler, "web-after-kill-hook").await;
+    let hook_target = new_session(&handler, "web-after-kill-hook-target").await;
+    assert!(matches!(
+        handler
+            .handle(Request::SplitWindow(SplitWindowRequest {
+                target: SplitWindowTarget::Session(session_name.clone()),
+                direction: SplitDirection::Horizontal,
+                before: false,
+                environment: None,
+            }))
+            .await,
+        Response::SplitWindow(_)
+    ));
+    assert!(matches!(
+        handler
+            .handle(Request::SetHook(SetHookRequest {
+                scope: ScopeSelector::Session(session_name.clone()),
+                hook: HookName::AfterKillPane,
+                command: format!("new-window -d -t {hook_target}"),
+                lifecycle: HookLifecycle::Persistent,
+            }))
+            .await,
+        Response::SetHook(_)
+    ));
+    let session_target = {
+        let state = handler.state.lock().await;
+        let session = state
+            .sessions
+            .session(&session_name)
+            .expect("session exists");
+        crate::web::WebSessionTarget::new(session_name.clone(), session.id())
+    };
+
+    handler
+        .web_session_kill_active_pane(&session_target, std::process::id())
+        .await
+        .expect("web pane kill succeeds");
+
+    let state = handler.state.lock().await;
+    assert_eq!(
+        state
+            .sessions
+            .session(&hook_target)
+            .expect("hook target survives")
+            .windows()
+            .len(),
+        2,
+        "the after-kill hook must run outside the Web request identity guard"
+    );
+}
+
+#[tokio::test]
+async fn web_session_identity_guard_preserves_recreated_name() {
+    let handler = RequestHandler::new();
+    let session_name = new_session(&handler, "web-session-identity-aba").await;
+    let stale_session_id = {
+        let state = handler.state.lock().await;
+        state
+            .sessions
+            .session(&session_name)
+            .expect("original session exists")
+            .id()
+    };
+    assert!(matches!(
+        handler
+            .handle(Request::KillSession(KillSessionRequest {
+                target: session_name.clone(),
+                kill_all_except_target: false,
+                clear_alerts: false,
+                kill_group: false,
+            }))
+            .await,
+        Response::KillSession(_)
+    ));
+    let _ = new_session(&handler, session_name.as_str()).await;
+
+    let response = super::super::web_request_identity::with_expected_session_identity(
+        session_name.clone(),
+        stale_session_id,
+        handler.handle(Request::NewWindow(Box::new(NewWindowRequest {
+            target: session_name.clone(),
+            name: None,
+            detached: true,
+            environment: None,
+            command: None,
+            process_command: None,
+            start_directory: None,
+            target_window_index: None,
+            insert_at_target: false,
+        }))),
+    )
+    .await;
+
+    assert!(matches!(response, Response::Error(_)));
+    let state = handler.state.lock().await;
+    let replacement = state
+        .sessions
+        .session(&session_name)
+        .expect("replacement session survives stale web request");
+    assert_ne!(replacement.id(), stale_session_id);
+    assert_eq!(replacement.windows().len(), 1);
+}
+
+#[tokio::test]
+async fn web_window_identity_guard_preserves_recreated_slot() {
+    let handler = RequestHandler::new();
+    let session_name = new_session(&handler, "web-window-identity-aba").await;
+    assert!(matches!(
+        handler
+            .handle(Request::NewWindow(Box::new(NewWindowRequest {
+                target: session_name.clone(),
+                name: None,
+                detached: true,
+                environment: None,
+                command: None,
+                process_command: None,
+                start_directory: None,
+                target_window_index: Some(1),
+                insert_at_target: false,
+            })))
+            .await,
+        Response::NewWindow(_)
+    ));
+    let (session_id, stale_window_id) = {
+        let state = handler.state.lock().await;
+        let session = state
+            .sessions
+            .session(&session_name)
+            .expect("session exists");
+        (
+            session.id(),
+            session.window_at(1).expect("original window exists").id(),
+        )
+    };
+    assert!(matches!(
+        handler
+            .handle(Request::KillWindow(KillWindowRequest {
+                target: WindowTarget::with_window(session_name.clone(), 1),
+                kill_all_others: false,
+            }))
+            .await,
+        Response::KillWindow(_)
+    ));
+    assert!(matches!(
+        handler
+            .handle(Request::NewWindow(Box::new(NewWindowRequest {
+                target: session_name.clone(),
+                name: None,
+                detached: true,
+                environment: None,
+                command: None,
+                process_command: None,
+                start_directory: None,
+                target_window_index: Some(1),
+                insert_at_target: false,
+            })))
+            .await,
+        Response::NewWindow(_)
+    ));
+
+    let response = super::super::web_request_identity::with_expected_window_identity(
+        session_name.clone(),
+        session_id,
+        1,
+        stale_window_id,
+        handler.handle(Request::KillWindow(KillWindowRequest {
+            target: WindowTarget::with_window(session_name.clone(), 1),
+            kill_all_others: false,
+        })),
+    )
+    .await;
+
+    assert!(matches!(response, Response::Error(_)));
+    let state = handler.state.lock().await;
+    let replacement = state
+        .sessions
+        .session(&session_name)
+        .and_then(|session| session.window_at(1))
+        .expect("replacement window survives stale web request");
+    assert_ne!(replacement.id(), stale_window_id);
 }
 
 #[tokio::test]
@@ -649,7 +910,11 @@ async fn web_session_select_pane_uses_explicit_pane_id() {
     };
 
     handler
-        .web_session_select_pane(session_stream.target(), right_pane_id)
+        .web_session_select_pane(
+            session_stream.target(),
+            session_stream.attach_pid(),
+            right_pane_id,
+        )
         .await
         .expect("pane selection succeeds");
 

@@ -139,7 +139,7 @@ impl HandlerState {
         targets
     }
 
-    pub(in crate::pane_terminals) fn runtime_session_name_for_window(
+    pub(crate) fn runtime_session_name_for_window(
         &self,
         session_name: &SessionName,
         window_index: u32,

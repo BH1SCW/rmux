@@ -42,6 +42,30 @@ const DEFERRED_INITIAL_PANE_READY_SETTLE: Duration = Duration::from_millis(100);
 // autostarted ConPTY console is safely isolated from the launching client.
 const DEFERRED_INITIAL_PANE_INPUT_GRACE: Duration = Duration::from_secs(2);
 
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(in crate::handler) struct RenameSessionIdentityPause {
+    pub(in crate::handler) reached: tokio::sync::Notify,
+    pub(in crate::handler) release: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+static RENAME_SESSION_IDENTITY_PAUSE: std::sync::Mutex<
+    Option<(SessionName, std::sync::Arc<RenameSessionIdentityPause>)>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(in crate::handler) struct KillSessionWebPrunePause {
+    pub(in crate::handler) reached: tokio::sync::Notify,
+    pub(in crate::handler) release: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+static KILL_SESSION_WEB_PRUNE_PAUSE: std::sync::Mutex<
+    Option<(SessionName, std::sync::Arc<KillSessionWebPrunePause>)>,
+> = std::sync::Mutex::new(None);
+
 use client_environment::{
     new_session_client_environment, new_session_raw_client_environment,
     raw_environment_from_assignments,
@@ -49,6 +73,7 @@ use client_environment::{
 use list::{sort_list_sessions, ListSessionSnapshot};
 use options::resolve_session_creation_options;
 
+use super::attach_support::surviving_attached_resize_targets;
 #[cfg(windows)]
 use super::pane_support::format_references_pane_pid;
 use super::scripting_support::format_context_for_target;
@@ -60,6 +85,84 @@ use super::{
 };
 
 impl RequestHandler {
+    #[cfg(test)]
+    pub(in crate::handler) fn install_kill_session_web_prune_pause(
+        &self,
+        session_name: SessionName,
+    ) -> std::sync::Arc<KillSessionWebPrunePause> {
+        let pause = std::sync::Arc::new(KillSessionWebPrunePause::default());
+        *KILL_SESSION_WEB_PRUNE_PAUSE
+            .lock()
+            .expect("kill-session Web prune pause lock") = Some((session_name, pause.clone()));
+        pause
+    }
+
+    #[cfg(test)]
+    async fn pause_before_kill_session_web_prune(
+        &self,
+        removed_sessions: &[(SessionName, SessionId)],
+    ) {
+        let pause = KILL_SESSION_WEB_PRUNE_PAUSE
+            .lock()
+            .expect("kill-session Web prune pause lock")
+            .as_ref()
+            .filter(|(paused_session, _)| {
+                removed_sessions
+                    .iter()
+                    .any(|(session_name, _)| session_name == paused_session)
+            })
+            .map(|(_, pause)| pause.clone());
+        let Some(pause) = pause else {
+            return;
+        };
+        pause.reached.notify_one();
+        pause.release.notified().await;
+        let mut installed = KILL_SESSION_WEB_PRUNE_PAUSE
+            .lock()
+            .expect("kill-session Web prune pause lock");
+        if installed
+            .as_ref()
+            .is_some_and(|(_, current)| std::sync::Arc::ptr_eq(current, &pause))
+        {
+            *installed = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::handler) fn install_rename_session_identity_pause(
+        &self,
+        session_name: SessionName,
+    ) -> std::sync::Arc<RenameSessionIdentityPause> {
+        let pause = std::sync::Arc::new(RenameSessionIdentityPause::default());
+        *RENAME_SESSION_IDENTITY_PAUSE
+            .lock()
+            .expect("rename-session identity pause lock") = Some((session_name, pause.clone()));
+        pause
+    }
+
+    #[cfg(test)]
+    async fn pause_after_rename_session_identity_capture(&self, session_name: &SessionName) {
+        let pause = RENAME_SESSION_IDENTITY_PAUSE
+            .lock()
+            .expect("rename-session identity pause lock")
+            .as_ref()
+            .filter(|(paused_session, _)| paused_session == session_name)
+            .map(|(_, pause)| pause.clone());
+        let Some(pause) = pause else {
+            return;
+        };
+        pause.reached.notify_one();
+        pause.release.notified().await;
+        let mut installed = RENAME_SESSION_IDENTITY_PAUSE
+            .lock()
+            .expect("rename-session identity pause lock");
+        if installed.as_ref().is_some_and(|(paused_session, current)| {
+            paused_session == session_name && std::sync::Arc::ptr_eq(current, &pause)
+        }) {
+            *installed = None;
+        }
+    }
+
     pub(in crate::handler) async fn destroy_unattached_sessions_for_option_scope(
         &self,
         scope: &OptionScopeSelector,
@@ -74,14 +177,14 @@ impl RequestHandler {
 
     pub(in crate::handler) async fn destroy_unattached_sessions(
         &self,
-        mut candidates: Vec<SessionName>,
+        mut candidates: Vec<(SessionName, SessionId)>,
     ) {
-        candidates.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        candidates.sort_by(|(left, _), (right, _)| left.as_str().cmp(right.as_str()));
         candidates.dedup();
 
-        for session_name in candidates {
+        for (session_name, session_id) in candidates {
             if !self
-                .session_should_destroy_when_unattached(&session_name)
+                .session_should_destroy_when_unattached(&session_name, session_id)
                 .await
             {
                 continue;
@@ -90,20 +193,30 @@ impl RequestHandler {
                 continue;
             }
             let _ = self
-                .handle_kill_session(KillSessionRequest {
-                    target: session_name,
-                    kill_all_except_target: false,
-                    clear_alerts: false,
-                    kill_group: false,
-                })
+                .handle_kill_session_identity(
+                    KillSessionRequest {
+                        target: session_name,
+                        kill_all_except_target: false,
+                        clear_alerts: false,
+                        kill_group: false,
+                    },
+                    session_id,
+                )
                 .await;
         }
         self.refresh_hook_identity_aliases().await;
     }
 
-    async fn session_should_destroy_when_unattached(&self, session_name: &SessionName) -> bool {
+    async fn session_should_destroy_when_unattached(
+        &self,
+        session_name: &SessionName,
+        session_id: SessionId,
+    ) -> bool {
         let state = self.state.lock().await;
-        state.sessions.contains_session(session_name)
+        state
+            .sessions
+            .session(session_name)
+            .is_some_and(|session| session.id() == session_id)
             && state
                 .options
                 .resolve(Some(session_name), OptionName::DestroyUnattached)
@@ -732,11 +845,45 @@ impl RequestHandler {
         &self,
         request: rmux_proto::KillSessionRequest,
     ) -> Response {
-        let session_name = {
+        self.handle_kill_session_with_identity(request, None).await
+    }
+
+    pub(in crate::handler) async fn handle_kill_session_identity(
+        &self,
+        request: rmux_proto::KillSessionRequest,
+        session_id: SessionId,
+    ) -> Response {
+        self.handle_kill_session_with_identity(request, Some(session_id))
+            .await
+    }
+
+    async fn handle_kill_session_with_identity(
+        &self,
+        request: rmux_proto::KillSessionRequest,
+        expected_session_id: Option<SessionId>,
+    ) -> Response {
+        let (session_name, selected_session_id) = {
             let state = self.state.lock().await;
             match resolve_existing_session_target(&state.sessions, "kill-session", &request.target)
             {
-                Ok(session_name) => session_name,
+                Ok(session_name) => {
+                    if let Err(error) =
+                        super::require_expected_session_identity(&state, &session_name)
+                    {
+                        return Response::Error(ErrorResponse { error });
+                    }
+                    let session_id = state
+                        .sessions
+                        .session(&session_name)
+                        .expect("resolved session must exist")
+                        .id();
+                    if expected_session_id.is_some_and(|expected| expected != session_id) {
+                        return Response::Error(ErrorResponse {
+                            error: RmuxError::SessionNotFound(session_name.to_string()),
+                        });
+                    }
+                    (session_name, session_id)
+                }
                 Err(error) => return Response::Error(ErrorResponse { error }),
             }
         };
@@ -749,6 +896,11 @@ impl RequestHandler {
                         error: RmuxError::SessionNotFound(session_name.to_string()),
                     });
                 };
+                if session.id() != selected_session_id {
+                    return Response::Error(ErrorResponse {
+                        error: RmuxError::SessionNotFound(session_name.to_string()),
+                    });
+                }
                 let window_indexes = session.windows().keys().copied().collect::<Vec<_>>();
                 for window_index in window_indexes {
                     if let Some(window) = session.window_at_mut(window_index) {
@@ -775,10 +927,10 @@ impl RequestHandler {
                 let mut sessions = state
                     .sessions
                     .iter()
-                    .map(|(name, _)| name.clone())
-                    .filter(|name| name != &session_name)
+                    .map(|(name, session)| (name.clone(), session.id()))
+                    .filter(|(name, _)| name != &session_name)
                     .collect::<Vec<_>>();
-                sessions.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+                sessions.sort_by(|(left, _), (right, _)| left.as_str().cmp(right.as_str()));
                 sessions
             } else if request.kill_group {
                 let mut sessions = state.sessions.session_group_members(&session_name);
@@ -786,24 +938,42 @@ impl RequestHandler {
                     sessions.push(session_name.clone());
                 }
                 sessions
+                    .into_iter()
+                    .filter_map(|name| {
+                        let id = state.sessions.session(&name)?.id();
+                        Some((name, id))
+                    })
+                    .collect()
             } else {
-                vec![session_name.clone()]
+                vec![(session_name.clone(), selected_session_id)]
             }
         };
 
-        for session_name in &sessions_to_remove {
-            self.exit_attached_session(session_name).await;
+        for (session_name, session_id) in &sessions_to_remove {
+            self.exit_attached_session_identity(session_name, *session_id)
+                .await;
         }
 
-        let (response, queued_lifecycle_events, removed_pane_ids, removed_sessions) = {
+        let (
+            response,
+            queued_lifecycle_events,
+            removed_pane_ids,
+            removed_sessions,
+            resize_window_ids,
+        ) = {
             let mut state = self.state.lock().await;
             let mut queued_events = Vec::new();
             let mut removed_pane_ids = Vec::new();
             let mut removed_sessions: Vec<(SessionName, SessionId)> = Vec::new();
+            let mut removed_window_ids = Vec::new();
             let mut response_error = None;
 
-            for session_name in &sessions_to_remove {
-                if !state.sessions.contains_session(session_name) {
+            for (session_name, session_id) in &sessions_to_remove {
+                if state
+                    .sessions
+                    .session(session_name)
+                    .is_none_or(|session| session.id() != *session_id)
+                {
                     continue;
                 }
                 let current_runtime_owner = state.sessions.runtime_owner(session_name);
@@ -819,12 +989,25 @@ impl RequestHandler {
                 }
             }
 
-            for session_name in &sessions_to_remove {
+            for (session_name, session_id) in &sessions_to_remove {
+                if state
+                    .sessions
+                    .session(session_name)
+                    .is_none_or(|session| session.id() != *session_id)
+                {
+                    continue;
+                }
                 let current_runtime_owner = state.sessions.runtime_owner(session_name);
                 let next_runtime_owner = state.sessions.runtime_owner_transfer_target(session_name);
 
                 match state.sessions.remove_session(session_name) {
                     Ok(removed_session) => {
+                        removed_window_ids.extend(
+                            removed_session
+                                .windows()
+                                .values()
+                                .map(rmux_core::Window::id),
+                        );
                         removed_pane_ids.extend(session_pane_ids(&removed_session));
                         removed_sessions.push((session_name.clone(), removed_session.id()));
                         queued_events.push(prepare_lifecycle_event(
@@ -874,12 +1057,24 @@ impl RequestHandler {
             );
             let removed_pane_ids = state.pane_ids_no_longer_referenced(removed_pane_ids);
             self.record_panes_closed_as_killed(&removed_pane_ids);
-            (response, queued_events, removed_pane_ids, removed_sessions)
+            (
+                response,
+                queued_events,
+                removed_pane_ids,
+                removed_sessions,
+                removed_window_ids,
+            )
         };
 
+        #[cfg(test)]
+        self.pause_before_kill_session_web_prune(&removed_sessions)
+            .await;
         #[cfg(all(any(unix, windows), feature = "web"))]
-        self.web_shares
-            .remove_targets_for_sessions(&removed_sessions);
+        {
+            self.web_shares.remove_targets_for_panes(&removed_pane_ids);
+            self.web_shares
+                .remove_targets_for_sessions(&removed_sessions);
+        }
         #[cfg(not(all(any(unix, windows), feature = "web")))]
         let _ = &removed_sessions;
         if !removed_pane_ids.is_empty() {
@@ -888,14 +1083,38 @@ impl RequestHandler {
         for event in queued_lifecycle_events {
             self.emit_prepared(event).await;
         }
+        self.remove_session_leases(&removed_sessions);
         let removed_session_names = removed_sessions
             .iter()
             .map(|(session_name, _)| session_name.clone())
             .collect::<Vec<_>>();
-        self.remove_session_leases(&removed_session_names);
         for removed_session_name in &removed_session_names {
             self.cancel_session_silence_timers(removed_session_name)
                 .await;
+        }
+        let (resize_targets, refresh_sessions) = {
+            let state = self.state.lock().await;
+            let resize_targets = surviving_attached_resize_targets(&state, resize_window_ids);
+            let mut refresh_sessions = resize_targets
+                .iter()
+                .flat_map(|target| {
+                    state.window_linked_session_family_list(
+                        target.session_name(),
+                        target.window_index(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            refresh_sessions.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+            refresh_sessions.dedup();
+            (resize_targets, refresh_sessions)
+        };
+        for resize_target in resize_targets {
+            let _ = self
+                .reconcile_attached_window_size_and_emit(&resize_target)
+                .await;
+        }
+        for refresh_session in refresh_sessions {
+            self.refresh_attached_session(&refresh_session).await;
         }
 
         let _ = self.queue_shutdown_if_server_empty().await;
@@ -924,6 +1143,9 @@ impl RequestHandler {
                 .id();
             (session_name, session_id)
         };
+        #[cfg(test)]
+        self.pause_after_rename_session_identity_capture(&session_name)
+            .await;
         let new_name = request.new_name;
         if session_name == new_name {
             return Response::RenameSession(rmux_proto::RenameSessionResponse { session_name });
@@ -931,6 +1153,15 @@ impl RequestHandler {
         let mut renamed = false;
         let response = {
             let mut state = self.state.lock().await;
+            if state
+                .sessions
+                .session(&session_name)
+                .is_none_or(|session| session.id() != session_id)
+            {
+                return Response::Error(ErrorResponse {
+                    error: RmuxError::SessionNotFound(session_name.to_string()),
+                });
+            }
             if state.sessions.contains_session(&new_name) {
                 return Response::Error(ErrorResponse {
                     error: RmuxError::DuplicateSession(new_name.to_string()),
@@ -947,7 +1178,7 @@ impl RequestHandler {
                     );
                     self.rekey_web_session(&session_name, &new_name, session_id);
                     let mut active_attach = self.active_attach.lock().await;
-                    active_attach.rename_session(&session_name, &new_name);
+                    active_attach.rename_session(&session_name, session_id, &new_name);
                     drop(active_attach);
                     renamed = true;
                     Response::RenameSession(rmux_proto::RenameSessionResponse {
@@ -959,7 +1190,8 @@ impl RequestHandler {
         };
 
         if renamed {
-            self.rename_control_session(&session_name, &new_name).await;
+            self.rename_control_session(&session_name, session_id, &new_name)
+                .await;
         }
         if matches!(response, Response::RenameSession(_)) {
             self.emit(LifecycleEvent::SessionRenamed {
@@ -1087,18 +1319,30 @@ fn deferred_initial_pane_ready_item(item: &rmux_core::events::OutputCursorItem) 
 fn destroy_unattached_candidate_sessions(
     state: &crate::pane_terminals::HandlerState,
     scope: &OptionScopeSelector,
-) -> Vec<SessionName> {
+) -> Vec<(SessionName, SessionId)> {
     match scope {
         OptionScopeSelector::ServerGlobal
         | OptionScopeSelector::SessionGlobal
         | OptionScopeSelector::WindowGlobal => state
             .sessions
             .iter()
-            .map(|(session_name, _)| session_name.clone())
+            .map(|(session_name, session)| (session_name.clone(), session.id()))
             .collect(),
-        OptionScopeSelector::Session(session_name) => vec![session_name.clone()],
-        OptionScopeSelector::Window(target) => vec![target.session_name().clone()],
-        OptionScopeSelector::Pane(target) => vec![target.session_name().clone()],
+        OptionScopeSelector::Session(session_name) => state
+            .sessions
+            .session(session_name)
+            .map(|session| vec![(session_name.clone(), session.id())])
+            .unwrap_or_default(),
+        OptionScopeSelector::Window(target) => state
+            .sessions
+            .session(target.session_name())
+            .map(|session| vec![(target.session_name().clone(), session.id())])
+            .unwrap_or_default(),
+        OptionScopeSelector::Pane(target) => state
+            .sessions
+            .session(target.session_name())
+            .map(|session| vec![(target.session_name().clone(), session.id())])
+            .unwrap_or_default(),
     }
 }
 

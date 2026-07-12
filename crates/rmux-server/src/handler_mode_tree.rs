@@ -33,6 +33,8 @@ mod mode_tree_selection;
 mod mode_tree_sort;
 #[path = "handler_mode_tree/tree_build.rs"]
 mod mode_tree_tree_build;
+#[path = "handler_mode_tree/tree_kill.rs"]
+mod mode_tree_tree_kill;
 
 use self::mode_tree_model::ModeTreeKind;
 pub(super) use self::mode_tree_model::{ModeTreeClientState, ParsedModeTreeCommand};

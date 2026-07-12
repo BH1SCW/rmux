@@ -43,6 +43,7 @@ enum PaneExitPlan {
     RemoveSession {
         runtime_session_name: rmux_proto::SessionName,
         session_name: rmux_proto::SessionName,
+        session_id: rmux_proto::SessionId,
         target: PaneTarget,
         removed_pane_ids: Vec<rmux_core::PaneId>,
         pane_event: super::super::QueuedLifecycleEvent,
@@ -252,6 +253,7 @@ impl RequestHandler {
                             Some(PaneExitPlan::RemoveSession {
                                 runtime_session_name,
                                 session_name: target.session_name().clone(),
+                                session_id: removed_session.id(),
                                 target,
                                 removed_pane_ids: vec![event.pane_id],
                                 pane_event,
@@ -436,10 +438,23 @@ impl RequestHandler {
                     .iter()
                     .map(|(destroyed_session, _)| destroyed_session.clone())
                     .collect::<Vec<_>>();
-                self.remove_session_leases(&destroyed_names);
+                let destroyed_identities = destroyed_sessions
+                    .iter()
+                    .map(|(session_name, session_id)| {
+                        (
+                            session_name.clone(),
+                            rmux_proto::SessionId::new(*session_id),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                self.remove_session_leases(&destroyed_identities);
                 for affected_session in &affected_sessions {
-                    if destroyed_names.contains(affected_session) {
-                        self.exit_attached_session(affected_session).await;
+                    if let Some((_, session_id)) = destroyed_identities
+                        .iter()
+                        .find(|(session_name, _)| session_name == affected_session)
+                    {
+                        self.exit_attached_session_identity(affected_session, *session_id)
+                            .await;
                         self.cancel_session_silence_timers(affected_session).await;
                         self.refresh_control_session(affected_session).await;
                     }
@@ -461,6 +476,7 @@ impl RequestHandler {
             PaneExitPlan::RemoveSession {
                 runtime_session_name,
                 session_name,
+                session_id,
                 target,
                 removed_pane_ids,
                 pane_event,
@@ -473,14 +489,18 @@ impl RequestHandler {
                     &target,
                     &output,
                 );
-                self.remove_session_leases(std::slice::from_ref(&session_name));
+                self.remove_session_leases(std::slice::from_ref(&(
+                    session_name.clone(),
+                    session_id,
+                )));
                 output
                     .ensure_eof(event.generation, event.output_eof_published())
                     .await;
                 self.forget_pane_snapshot_coalescers(&removed_pane_ids);
                 self.cleanup_exited_pane_output_subscription(&runtime_session_name, event.pane_id)
                     .await;
-                self.exit_attached_session(&session_name).await;
+                self.exit_attached_session_identity(&session_name, session_id)
+                    .await;
                 self.cancel_session_silence_timers(&session_name).await;
                 self.emit_prepared(pane_event).await;
                 for lifecycle_event in lifecycle_events {

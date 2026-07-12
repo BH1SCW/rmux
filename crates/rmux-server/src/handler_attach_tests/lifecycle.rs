@@ -161,10 +161,8 @@ async fn prepare_exit_prompt(handler: &RequestHandler, target: &PaneTarget) {
 async fn attached_keystroke_stub_returns_key_dispatched_ack() {
     let handler = RequestHandler::new();
     let requester_pid = std::process::id();
-    let (control_tx, _control_rx) = mpsc::unbounded_channel();
-    handler
-        .register_attach(requester_pid, session_name("alpha"), control_tx)
-        .await;
+    let alpha = session_name("alpha");
+    let _control_rx = create_attached_session(&handler, requester_pid, &alpha).await;
 
     let response = handler
         .handle_attached_keystroke(
@@ -182,10 +180,8 @@ async fn attached_keystroke_stub_returns_key_dispatched_ack() {
 async fn attached_keystroke_forwarded_ack_reports_not_consumed() {
     let handler = RequestHandler::new();
     let requester_pid = std::process::id();
-    let (control_tx, _control_rx) = mpsc::unbounded_channel();
-    handler
-        .register_attach(requester_pid, session_name("alpha"), control_tx)
-        .await;
+    let alpha = session_name("alpha");
+    let _control_rx = create_attached_session(&handler, requester_pid, &alpha).await;
 
     let response = handler
         .handle_attached_keystroke(requester_pid, &AttachedKeystroke::new(b"a".to_vec()), false)

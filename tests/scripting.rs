@@ -114,10 +114,24 @@ fn targeted_run_shell_falls_back_to_the_caller_if_the_target_disappears(
         assert_success(&harness.run(&["split-window", "-d", "-t", session])?);
         let target = format!("{session}:0.1");
         let config = harness.tmpdir().join(format!("{session}-target-dies.conf"));
+        let started = harness
+            .tmpdir()
+            .join(format!("{session}-target-dies-started"));
+        let release = harness
+            .tmpdir()
+            .join(format!("{session}-target-dies-release"));
+        let shell_command = format!(
+            "touch {}; while [ ! -f {} ]; do sleep 0.02; done; printf hello",
+            shell_quote(&started),
+            shell_quote(&release)
+        );
         if source_file {
             fs::write(
                 &config,
-                format!("run-shell -t {target} 'sleep 1; printf hello'\n"),
+                format!(
+                    "run-shell -t {target} {}\n",
+                    shell_quote_str(&shell_command)
+                ),
             )?;
         }
 
@@ -125,11 +139,16 @@ fn targeted_run_shell_falls_back_to_the_caller_if_the_target_disappears(
         if source_file {
             command.args(["source-file", config.to_str().expect("utf-8 config path")]);
         } else {
-            command.args(["run-shell", "-t", target.as_str(), "sleep 1; printf hello"]);
+            command.args(["run-shell", "-t", target.as_str(), shell_command.as_str()]);
         }
         let caller = std::thread::spawn(move || command.output());
-        std::thread::sleep(Duration::from_millis(200));
-        assert_success(&harness.run(&["kill-pane", "-t", target.as_str()])?);
+        if let Err(error) = wait_for_file(&started) {
+            let _ = fs::write(&release, b"");
+            return Err(error);
+        }
+        let killed = harness.run(&["kill-pane", "-t", target.as_str()]);
+        fs::write(&release, b"")?;
+        assert_success(&killed?);
         let output = caller
             .join()
             .map_err(|_| "run-shell caller thread panicked")??;
@@ -159,9 +178,11 @@ fn targeted_run_shell_does_not_deliver_to_a_replacement_in_the_same_pane_slot(
             "#{pane_id}",
         ])?);
         let marker = harness.tmpdir().join(format!("{session}-started"));
+        let release = harness.tmpdir().join(format!("{session}-release"));
         let shell_command = format!(
-            "printf '%s' \"$RMUX_PANE\" > {}; sleep 1; printf replacement-safe",
-            shell_quote(&marker)
+            "printf '%s' \"$RMUX_PANE\" > {}; while [ ! -f {} ]; do sleep 0.02; done; printf replacement-safe",
+            shell_quote(&marker),
+            shell_quote(&release)
         );
         let config = harness
             .tmpdir()
@@ -183,21 +204,25 @@ fn targeted_run_shell_does_not_deliver_to_a_replacement_in_the_same_pane_slot(
             command.args(["run-shell", "-t", target.as_str(), shell_command.as_str()]);
         }
         let caller = std::thread::spawn(move || command.output());
-        wait_for_file(&marker)?;
+        if let Err(error) = wait_for_file(&marker) {
+            let _ = fs::write(&release, b"");
+            return Err(error);
+        }
+        let started_pane_id = fs::read_to_string(&marker);
+        let killed = harness.run(&["kill-pane", "-t", target.as_str()]);
+        let replacement = harness.run(&["split-window", "-d", "-t", session]);
+        let replacement_pane =
+            harness.run(&["display-message", "-p", "-t", target.as_str(), "#{pane_id}"]);
+        fs::write(&release, b"")?;
+
         assert_eq!(
-            fs::read_to_string(&marker)?,
+            started_pane_id?,
             original_pane_id.trim(),
             "run-shell must start with the original pane identity"
         );
-        assert_success(&harness.run(&["kill-pane", "-t", target.as_str()])?);
-        assert_success(&harness.run(&["split-window", "-d", "-t", session])?);
-        let replacement_pane_id = stdout(&harness.run(&[
-            "display-message",
-            "-p",
-            "-t",
-            target.as_str(),
-            "#{pane_id}",
-        ])?);
+        assert_success(&killed?);
+        assert_success(&replacement?);
+        let replacement_pane_id = stdout(&replacement_pane?);
         assert_ne!(
             replacement_pane_id, original_pane_id,
             "replacement must have a distinct stable pane identity"

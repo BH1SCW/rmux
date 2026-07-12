@@ -147,18 +147,18 @@ impl RequestHandler {
         let state = self.state.lock().await;
         let mut sessions = state.sessions.iter().collect::<Vec<_>>();
         sessions.sort_by(|(left, _), (right, _)| left.as_str().cmp(right.as_str()));
-        for (session_name, session) in sessions {
-            let session_id = session_item_id(session_name);
+        for (_, session) in sessions {
+            let session_item_key = session_item_id(session.id());
             match mode.tree_depth {
                 TreeDepth::Session => {}
                 TreeDepth::Window | TreeDepth::Pane => {
-                    mode.expanded.insert(session_id);
+                    mode.expanded.insert(session_item_key);
                 }
             }
             if matches!(mode.tree_depth, TreeDepth::Pane) {
-                for window_index in session.windows().keys() {
+                for (window_index, window) in session.windows() {
                     mode.expanded
-                        .insert(window_item_id(session_name, *window_index));
+                        .insert(window_item_id(session.id(), *window_index, window.id()));
                 }
             }
         }
@@ -417,13 +417,18 @@ fn mode_tree_default_selection(
     match mode.kind {
         super::mode_tree_model::ModeTreeKind::Tree => {
             let session = state.sessions.session(&mode.session_name)?;
+            let active_window_index = session.active_window_index();
+            let active_window = session.window_at(active_window_index)?;
             let selected_id = match mode.tree_depth {
-                TreeDepth::Session => session_item_id(session.name()),
-                TreeDepth::Window => window_item_id(session.name(), session.active_window_index()),
+                TreeDepth::Session => session_item_id(session.id()),
+                TreeDepth::Window => {
+                    window_item_id(session.id(), active_window_index, active_window.id())
+                }
                 TreeDepth::Pane => pane_item_id(
-                    session.name(),
-                    session.active_window_index(),
-                    session.active_pane_index(),
+                    session.id(),
+                    active_window_index,
+                    active_window.id(),
+                    active_window.active_pane()?.id(),
                 ),
             };
             build

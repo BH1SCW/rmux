@@ -9,7 +9,7 @@ use rmux_proto::{
 use rmux_pty::PtyMaster;
 
 use crate::pane_io::{PaneAlertCallback, PaneExitCallback};
-use crate::pane_terminal_lookup::initial_pane;
+use crate::pane_terminal_lookup::{initial_pane, SessionPane};
 use crate::pane_terminal_process::{open_pane_terminal, PaneTerminal};
 use crate::terminal::{validate_process_command, SessionBaseEnvironment, TerminalProfile};
 
@@ -259,6 +259,52 @@ impl HandlerState {
         let output_sequence = self.pane_output_generation(&runtime_session_name, pane.id);
         self.update_pane_lifecycle_output_sequence(pane.id, output_sequence);
 
+        Ok(())
+    }
+
+    pub(crate) fn resize_window_terminal_runtime(
+        &mut self,
+        session_name: &SessionName,
+        window_index: u32,
+    ) -> Result<(), RmuxError> {
+        let (runtime_session_name, window_size, pane_geometries) = {
+            let session = self
+                .sessions
+                .session(session_name)
+                .ok_or_else(|| session_not_found(session_name))?;
+            let window = session.window_at(window_index).ok_or_else(|| {
+                RmuxError::invalid_target(
+                    format!("{session_name}:{window_index}"),
+                    "window index does not exist in session",
+                )
+            })?;
+            let runtime_session_name =
+                self.runtime_session_name_for_window(session_name, window_index);
+            let pane_geometries = window
+                .panes()
+                .iter()
+                .map(|pane| SessionPane {
+                    id: pane.id(),
+                    window_index,
+                    index: pane.index(),
+                    geometry: pane_terminal_geometry_for_session(
+                        session,
+                        &self.options,
+                        window_index,
+                        pane.geometry(),
+                    ),
+                })
+                .collect::<Vec<_>>();
+            (runtime_session_name, window.size(), pane_geometries)
+        };
+        let terminal_pixels = self.attached_terminal_pixels.get(session_name).copied();
+        self.terminals.resize_session(
+            &runtime_session_name,
+            &pane_geometries,
+            window_size,
+            terminal_pixels,
+        )?;
+        self.resize_transcripts(&runtime_session_name, &pane_geometries);
         Ok(())
     }
 
@@ -664,6 +710,7 @@ impl HandlerState {
         }
 
         if committed_outcome.window_destroyed() {
+            let _ = self.detach_window_link_slot(&session_name, target.window_index());
             let _ = self
                 .options
                 .remove_window(&rmux_proto::WindowTarget::with_window(

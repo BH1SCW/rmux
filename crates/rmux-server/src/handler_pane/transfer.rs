@@ -508,13 +508,19 @@ impl RequestHandler {
         removed_sessions: &[SessionName],
         target_session_name: &SessionName,
     ) {
+        let removed_identities = effects
+            .closed_sessions
+            .iter()
+            .map(|(session_name, session_id, _)| (session_name.clone(), *session_id))
+            .collect::<Vec<_>>();
         for (session_name, session_id, event) in effects.closed_sessions {
             self.prune_web_session(Some((session_name, session_id)));
             self.emit_prepared(event).await;
         }
-        self.remove_session_leases(removed_sessions);
-        for session_name in removed_sessions {
-            self.exit_attached_session(session_name).await;
+        self.remove_session_leases(&removed_identities);
+        for (session_name, session_id) in &removed_identities {
+            self.exit_attached_session_identity(session_name, *session_id)
+                .await;
             self.cancel_session_silence_timers(session_name).await;
             self.refresh_control_session(session_name).await;
         }

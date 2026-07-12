@@ -180,6 +180,7 @@ impl HandlerState {
             let previous_auto_named_windows = self.auto_named_windows.clone();
             let previous_window_link_slots = self.window_link_slots.clone();
             let previous_window_link_groups = self.window_link_groups.clone();
+            let previous_window_link_occurrences = self.window_link_occurrences.clone();
             ensure_session_panes_exist(self, &session_name, &previous_session)?;
 
             {
@@ -219,6 +220,7 @@ impl HandlerState {
                 self.auto_named_windows = previous_auto_named_windows;
                 self.window_link_slots = previous_window_link_slots;
                 self.window_link_groups = previous_window_link_groups;
+                self.window_link_occurrences = previous_window_link_occurrences;
                 self.restore_session_after_resize_error(&session_name, previous_session, &error)?;
                 return Err(error);
             }
@@ -291,6 +293,7 @@ impl HandlerState {
         let previous_auto_named_windows = self.auto_named_windows.clone();
         let previous_window_link_slots = self.window_link_slots.clone();
         let previous_window_link_groups = self.window_link_groups.clone();
+        let previous_window_link_occurrences = self.window_link_occurrences.clone();
 
         let winlink_alert_map = self.reindex_windows_from_base(&session_name)?;
         if let Err(error) = self.resize_terminals(&session_name) {
@@ -300,6 +303,7 @@ impl HandlerState {
             self.auto_named_windows = previous_auto_named_windows;
             self.window_link_slots = previous_window_link_slots;
             self.window_link_groups = previous_window_link_groups;
+            self.window_link_occurrences = previous_window_link_occurrences;
             return Err(error);
         }
 
@@ -334,6 +338,7 @@ impl HandlerState {
         let previous_auto_named_windows = self.auto_named_windows.clone();
         let previous_window_link_slots = self.window_link_slots.clone();
         let previous_window_link_groups = self.window_link_groups.clone();
+        let previous_window_link_occurrences = self.window_link_occurrences.clone();
         ensure_session_panes_exist(self, &session_name, &previous_session)?;
         let target_link_runtime_transfer_slot = if kill_destination
             && source.window_index() != destination_index
@@ -415,6 +420,7 @@ impl HandlerState {
                     self.auto_named_windows = previous_auto_named_windows;
                     self.window_link_slots = previous_window_link_slots;
                     self.window_link_groups = previous_window_link_groups;
+                    self.window_link_occurrences = previous_window_link_occurrences;
                     self.replace_session(&session_name, previous_session)?;
                     return Err(error);
                 }
@@ -437,6 +443,7 @@ impl HandlerState {
                     self.auto_named_windows = previous_auto_named_windows;
                     self.window_link_slots = previous_window_link_slots;
                     self.window_link_groups = previous_window_link_groups;
+                    self.window_link_occurrences = previous_window_link_occurrences;
                     self.restore_session_after_resize_error(
                         &session_name,
                         previous_session.clone(),
@@ -455,6 +462,7 @@ impl HandlerState {
             self.auto_named_windows = previous_auto_named_windows;
             self.window_link_slots = previous_window_link_slots;
             self.window_link_groups = previous_window_link_groups;
+            self.window_link_occurrences = previous_window_link_occurrences;
             self.replace_session(&session_name, previous_session)?;
             if !removed_terminals.is_empty() {
                 self.terminals

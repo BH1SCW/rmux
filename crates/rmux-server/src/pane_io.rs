@@ -53,7 +53,7 @@ use attach_transport::{AttachTransport, TryAttachRead};
 use control::{
     apply_pending_attach_controls, coalesce_render_switches, recv_attach_control,
     redraw_after_persistent_overlay_state_advance, should_emit_overlay, switch_attach_target,
-    take_pending_live_passthroughs, PendingAttachAction,
+    take_pending_live_passthroughs, PendingAttachAction, PendingAttachInputState,
 };
 #[cfg(any(unix, windows))]
 use deferred_passthrough::{
@@ -90,9 +90,9 @@ pub(crate) use types::pane_output_channel_with_limits;
 pub(crate) use types::LiveAttachInputContext;
 #[cfg_attr(windows, allow(unused_imports))]
 pub(crate) use types::{
-    pane_output_channel, AttachControl, AttachTarget, HandleOutcome, OverlayFrame,
-    PaneAlertCallback, PaneAlertEvent, PaneExitCallback, PaneExitEvent, PaneOutputReceiver,
-    PaneOutputSender,
+    pane_output_channel, AttachControl, AttachSessionUpgrade, AttachTarget, HandleOutcome,
+    OverlayFrame, PaneAlertCallback, PaneAlertEvent, PaneExitCallback, PaneExitEvent,
+    PaneOutputReceiver, PaneOutputSender,
 };
 #[cfg(any(unix, windows))]
 use wire::{
@@ -197,6 +197,10 @@ pub(crate) async fn forward_attach(
                 &mut persistent_overlay_visible,
                 &mut persistent_overlay_state_id,
                 &mut locked,
+                Some(PendingAttachInputState::new(
+                    &mut pending_input,
+                    &mut pending_escape_flush,
+                )),
             )
             .await?
             {
@@ -317,6 +321,10 @@ pub(crate) async fn forward_attach(
                 &mut persistent_overlay_visible,
                 &mut persistent_overlay_state_id,
                 &mut locked,
+                Some(PendingAttachInputState::new(
+                    &mut pending_input,
+                    &mut pending_escape_flush,
+                )),
             )
             .await?
             {
@@ -408,6 +416,10 @@ pub(crate) async fn forward_attach(
                                 &mut persistent_overlay_visible,
                                 &mut persistent_overlay_state_id,
                                 &mut locked,
+                                Some(PendingAttachInputState::new(
+                                    &mut pending_input,
+                                    &mut pending_escape_flush,
+                                )),
                             )
                             .await?
                             {
@@ -480,6 +492,10 @@ pub(crate) async fn forward_attach(
                         &mut persistent_overlay_visible,
                         &mut persistent_overlay_state_id,
                         &mut locked,
+                        Some(PendingAttachInputState::new(
+                            &mut pending_input,
+                            &mut pending_escape_flush,
+                        )),
                     )
                     .await?
                     {
@@ -652,6 +668,10 @@ pub(crate) async fn forward_attach(
                         &mut persistent_overlay_visible,
                         &mut persistent_overlay_state_id,
                         &mut locked,
+                        Some(PendingAttachInputState::new(
+                            &mut pending_input,
+                            &mut pending_escape_flush,
+                        )),
                     )
                     .await?
                     {
@@ -859,8 +879,14 @@ pub(crate) async fn forward_attach(
                             }
                             close_pane_output_after_refresh = false;
                             render_generation = render_generation.saturating_add(switch_count);
-                            pending_input.clear();
-                            pending_escape_flush.clear();
+                            PendingAttachInputState::new(
+                                &mut pending_input,
+                                &mut pending_escape_flush,
+                            )
+                            .clear_if_pane_source_changed(
+                                &current_target,
+                                next_target.as_ref(),
+                            );
                             clear_deferred_passthroughs_if_target_changed(
                                 drop_live_output,
                                 &mut deferred_passthroughs,
@@ -1008,12 +1034,22 @@ pub(crate) async fn forward_attach(
                             emit_attach_bytes(&stream, &bytes).await?;
                         }
                         Some(AttachControl::LockShellCommand(command)) => {
+                            PendingAttachInputState::new(
+                                &mut pending_input,
+                                &mut pending_escape_flush,
+                            )
+                            .clear();
                             locked = true;
                             emit_attach_stop(&stream, &current_target).await?;
                             emit_attach_message(&stream, &AttachMessage::LockShellCommand(command))
                                 .await?;
                         }
                         Some(AttachControl::Suspend) => {
+                            PendingAttachInputState::new(
+                                &mut pending_input,
+                                &mut pending_escape_flush,
+                            )
+                            .clear();
                             locked = true;
                             emit_attach_stop(&stream, &current_target).await?;
                             emit_attach_message(&stream, &AttachMessage::Suspend).await?;
@@ -1109,6 +1145,10 @@ pub(crate) async fn forward_attach(
                         &mut persistent_overlay_visible,
                         &mut persistent_overlay_state_id,
                         &mut locked,
+                        Some(PendingAttachInputState::new(
+                            &mut pending_input,
+                            &mut pending_escape_flush,
+                        )),
                     )
                     .await?
                     {

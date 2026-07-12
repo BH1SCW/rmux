@@ -5,7 +5,7 @@ use rmux_proto::{
     LinkWindowRequest, MoveWindowResponse, RmuxError, SessionName, SwapWindowResponse, WindowTarget,
 };
 
-use crate::pane_terminals::{WindowLinkGroup, WindowLinkSlot};
+use crate::pane_terminals::{WindowLinkGroup, WindowLinkOccurrenceId, WindowLinkSlot};
 
 use super::super::{session_not_found, window_pane_ids, HandlerState};
 
@@ -33,6 +33,7 @@ impl HandlerState {
         let previous_auto_named_windows = self.auto_named_windows.clone();
         let previous_window_link_slots = self.window_link_slots.clone();
         let previous_window_link_groups = self.window_link_groups.clone();
+        let previous_window_link_occurrences = self.window_link_occurrences.clone();
         let source_window = previous_source_session
             .window_at(source.window_index())
             .cloned()
@@ -139,6 +140,7 @@ impl HandlerState {
             self.auto_named_windows = previous_auto_named_windows;
             self.window_link_slots = previous_window_link_slots;
             self.window_link_groups = previous_window_link_groups;
+            self.window_link_occurrences = previous_window_link_occurrences;
             self.restore_cross_session_window_change(
                 &source_session_name,
                 previous_source_session,
@@ -168,6 +170,7 @@ impl HandlerState {
             self.auto_named_windows = previous_auto_named_windows;
             self.window_link_slots = previous_window_link_slots;
             self.window_link_groups = previous_window_link_groups;
+            self.window_link_occurrences = previous_window_link_occurrences;
             self.restore_cross_session_window_change(
                 &source_session_name,
                 previous_source_session,
@@ -199,6 +202,7 @@ impl HandlerState {
             self.auto_named_windows = previous_auto_named_windows;
             self.window_link_slots = previous_window_link_slots;
             self.window_link_groups = previous_window_link_groups;
+            self.window_link_occurrences = previous_window_link_occurrences;
             self.restore_cross_session_window_change(
                 &source_session_name,
                 previous_source_session,
@@ -348,6 +352,7 @@ impl HandlerState {
         let previous_auto_named_windows = self.auto_named_windows.clone();
         let previous_window_link_slots = self.window_link_slots.clone();
         let previous_window_link_groups = self.window_link_groups.clone();
+        let previous_window_link_occurrences = self.window_link_occurrences.clone();
         let source_was_last_window = previous_source_session.windows().len() == 1;
         let source_group_members_before = if source_was_last_window {
             self.sessions.session_group_members(&source_session_name)
@@ -496,6 +501,7 @@ impl HandlerState {
                         self.auto_named_windows = previous_auto_named_windows;
                         self.window_link_slots = previous_window_link_slots;
                         self.window_link_groups = previous_window_link_groups;
+                        self.window_link_occurrences = previous_window_link_occurrences;
                         self.restore_cross_session_window_change(
                             &source_session_name,
                             previous_source_session,
@@ -530,6 +536,7 @@ impl HandlerState {
                     self.auto_named_windows = previous_auto_named_windows;
                     self.window_link_slots = previous_window_link_slots;
                     self.window_link_groups = previous_window_link_groups;
+                    self.window_link_occurrences = previous_window_link_occurrences;
                     self.restore_cross_session_window_change(
                         &source_session_name,
                         previous_source_session.clone(),
@@ -553,6 +560,7 @@ impl HandlerState {
             self.auto_named_windows = previous_auto_named_windows;
             self.window_link_slots = previous_window_link_slots;
             self.window_link_groups = previous_window_link_groups;
+            self.window_link_occurrences = previous_window_link_occurrences;
             self.replace_two_sessions(
                 &source_session_name,
                 previous_source_session,
@@ -587,6 +595,7 @@ impl HandlerState {
             self.auto_named_windows = previous_auto_named_windows;
             self.window_link_slots = previous_window_link_slots;
             self.window_link_groups = previous_window_link_groups;
+            self.window_link_occurrences = previous_window_link_occurrences;
             self.replace_two_sessions(
                 &source_session_name,
                 previous_source_session,
@@ -632,6 +641,7 @@ impl HandlerState {
             self.auto_named_windows = previous_auto_named_windows;
             self.window_link_slots = previous_window_link_slots;
             self.window_link_groups = previous_window_link_groups;
+            self.window_link_occurrences = previous_window_link_occurrences;
             self.restore_cross_session_window_change(
                 &source_session_name,
                 previous_source_session,
@@ -706,7 +716,10 @@ impl HandlerState {
         let previous_auto_named_windows = self.auto_named_windows.clone();
         let previous_window_link_slots = self.window_link_slots.clone();
         let previous_window_link_groups = self.window_link_groups.clone();
+        let previous_window_link_occurrences = self.window_link_occurrences.clone();
         let previous_environment = self.environment.clone();
+        let source_occurrence_id =
+            self.window_link_occurrence_id(&source_session_name, source.window_index());
         let source_was_last_window = previous_source_session.windows().len() == 1;
         let source_alert_flags = previous_source_session.winlink_alert_flags(source.window_index());
         let source_group_members_before = if source_was_last_window {
@@ -739,6 +752,7 @@ impl HandlerState {
                 previous_auto_named_windows,
                 previous_window_link_slots,
                 previous_window_link_groups,
+                previous_window_link_occurrences,
             )?;
             return Err(error);
         }
@@ -791,8 +805,17 @@ impl HandlerState {
                 previous_auto_named_windows,
                 previous_window_link_slots,
                 previous_window_link_groups,
+                previous_window_link_occurrences,
             )?;
             return Err(error);
+        }
+
+        if let Some(occurrence_id) = source_occurrence_id {
+            self.set_window_link_occurrence_id(
+                &target_session_name,
+                target.window_index(),
+                occurrence_id,
+            );
         }
 
         if !detached {
@@ -830,6 +853,7 @@ impl HandlerState {
         previous_auto_named_windows: HashSet<(SessionName, u32)>,
         previous_window_link_slots: HashMap<WindowLinkSlot, u64>,
         previous_window_link_groups: HashMap<u64, WindowLinkGroup>,
+        previous_window_link_occurrences: HashMap<WindowLinkSlot, WindowLinkOccurrenceId>,
     ) -> Result<(), RmuxError> {
         self.replace_two_sessions(
             source_session_name,
@@ -843,6 +867,7 @@ impl HandlerState {
         self.auto_named_windows = previous_auto_named_windows;
         self.window_link_slots = previous_window_link_slots;
         self.window_link_groups = previous_window_link_groups;
+        self.window_link_occurrences = previous_window_link_occurrences;
         Ok(())
     }
 

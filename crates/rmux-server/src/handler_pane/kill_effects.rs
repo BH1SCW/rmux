@@ -19,6 +19,7 @@ pub(super) struct AfterKillPaneHookTarget {
 pub(super) fn after_kill_pane_target(
     state: &HandlerState,
     context: &KilledPaneHookContext,
+    affected_sessions: &[SessionName],
 ) -> Option<AfterKillPaneHookTarget> {
     let target = pane_id_target_after_kill(
         &state.sessions,
@@ -35,8 +36,14 @@ pub(super) fn after_kill_pane_target(
             context.target.window_index(),
         )
     })
+    .or_else(|| super::super::active_session_target(&state.sessions, context.target.session_name()))
     .or_else(|| {
-        super::super::active_session_target(&state.sessions, context.target.session_name())
+        affected_sessions
+            .iter()
+            .filter(|session_name| *session_name != context.target.session_name())
+            .find_map(|session_name| {
+                super::super::active_session_target(&state.sessions, session_name)
+            })
     })?;
     let Target::Pane(target) = target else {
         return None;
@@ -45,6 +52,8 @@ pub(super) fn after_kill_pane_target(
     let window = session.window_at(target.window_index())?;
     let pane = window.pane(target.pane_index())?;
     let preferred_window_index = target.window_index();
+    let window_occurrence_id =
+        state.window_link_occurrence_id(target.session_name(), preferred_window_index);
     Some(AfterKillPaneHookTarget {
         target,
         identity: ExactPaneHookTarget {
@@ -52,6 +61,7 @@ pub(super) fn after_kill_pane_target(
             window_id: window.id(),
             pane_id: pane.id(),
             preferred_window_index,
+            window_occurrence_id,
         },
     })
 }

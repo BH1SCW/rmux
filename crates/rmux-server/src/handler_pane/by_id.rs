@@ -166,6 +166,11 @@ impl RequestHandler {
                 Ok(target) => target,
                 Err(error) => return Response::Error(ErrorResponse { error }),
             };
+            if let Err(error) =
+                super::super::require_expected_session_identity(&state, target.session_name())
+            {
+                return Response::Error(ErrorResponse { error });
+            }
             let window_index = target.window_index();
             let pane_index = target.pane_index();
             let response_target = target.clone();
@@ -219,6 +224,7 @@ impl RequestHandler {
             removed_subscription_keys,
             subscription_rekeys,
             removed_pane_ids,
+            resize_targets,
             layout_window,
             after_hook_target,
         ) = {
@@ -229,9 +235,21 @@ impl RequestHandler {
                     return Response::Error(ErrorResponse { error });
                 }
             };
+            if let Err(error) =
+                super::super::require_expected_session_identity(&state, target.session_name())
+            {
+                return Response::Error(ErrorResponse { error });
+            }
             let hook_batch =
                 KillPaneLifecycleBatch::capture(&state, &target, request.kill_all_except);
             let layout_window = target.window_index();
+            let linked_targets =
+                state.window_linked_window_targets(target.session_name(), target.window_index());
+            let target_window_id = state
+                .sessions
+                .session(target.session_name())
+                .and_then(|session| session.window_at(target.window_index()))
+                .map(rmux_core::Window::id);
             let previous_subscription_keys = state
                 .pane_output_subscription_keys_for_kill(&target, request.kill_all_except)
                 .unwrap_or_default();
@@ -249,7 +267,8 @@ impl RequestHandler {
                     let destroyed_sessions = result.destroyed_sessions.clone();
                     let lifecycle_events =
                         hook_batch.prepare_committed(&mut state, &destroyed_sessions);
-                    let after_hook_target = after_kill_pane_target(&state, &result.hook_context);
+                    let after_hook_target =
+                        after_kill_pane_target(&state, &result.hook_context, &affected_sessions);
                     if !result.session_destroyed && result.response.window_destroyed {
                         let _ = state.hooks.remove_window(&WindowTarget::with_window(
                             session_name.clone(),
@@ -273,6 +292,25 @@ impl RequestHandler {
                             subscription_rekeys.push((previous_key, current_key));
                         }
                     }
+                    let resize_targets = result
+                        .response
+                        .window_destroyed
+                        .then(|| {
+                            target_window_id.and_then(|window_id| {
+                                linked_targets.into_iter().find(|target| {
+                                    state
+                                        .sessions
+                                        .session(target.session_name())
+                                        .and_then(|session| {
+                                            session.window_at(target.window_index())
+                                        })
+                                        .is_some_and(|window| window.id() == window_id)
+                                })
+                            })
+                        })
+                        .flatten()
+                        .into_iter()
+                        .collect();
                     (
                         Response::KillPane(result.response),
                         lifecycle_events,
@@ -281,12 +319,14 @@ impl RequestHandler {
                         removed_subscription_keys,
                         subscription_rekeys,
                         result.removed_pane_ids,
+                        resize_targets,
                         layout_window,
                         after_hook_target,
                     )
                 }
                 Err(error) => (
                     Response::Error(ErrorResponse { error }),
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
@@ -335,13 +375,28 @@ impl RequestHandler {
                 .iter()
                 .map(|(destroyed_session, _)| destroyed_session.clone())
                 .collect::<Vec<_>>();
-            self.remove_session_leases(&destroyed_names);
+            let destroyed_identities = destroyed_sessions
+                .iter()
+                .map(|(session_name, session_id)| {
+                    (session_name.clone(), SessionId::new(*session_id))
+                })
+                .collect::<Vec<_>>();
+            self.remove_session_leases(&destroyed_identities);
             for affected_session in &affected_sessions {
-                if destroyed_names.contains(affected_session) {
-                    self.exit_attached_session(affected_session).await;
+                if let Some((_, session_id)) = destroyed_identities
+                    .iter()
+                    .find(|(session_name, _)| session_name == affected_session)
+                {
+                    self.exit_attached_session_identity(affected_session, *session_id)
+                        .await;
                     self.cancel_session_silence_timers(affected_session).await;
                     self.refresh_control_session(affected_session).await;
                 }
+            }
+            for resize_target in resize_targets {
+                let _ = self
+                    .reconcile_attached_window_size_and_emit(&resize_target)
+                    .await;
             }
             for affected_session in affected_sessions {
                 if destroyed_names.contains(&affected_session) {
@@ -484,6 +539,11 @@ impl RequestHandler {
                 Ok(target) => target,
                 Err(error) => return Response::Error(ErrorResponse { error }),
             };
+            if let Err(error) =
+                super::super::require_expected_session_identity(&state, target.session_name())
+            {
+                return Response::Error(ErrorResponse { error });
+            }
             let window_index = target.window_index();
             let pane_index = target.pane_index();
             let pane_changed = title.is_none()

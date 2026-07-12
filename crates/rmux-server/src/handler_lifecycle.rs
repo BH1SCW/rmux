@@ -78,6 +78,7 @@ enum HookDispatchCurrentTarget {
 struct StableWindowIdentity {
     window_id: WindowId,
     preferred_index: u32,
+    occurrence_id: Option<crate::pane_terminals::WindowLinkOccurrenceId>,
 }
 
 impl StableLifecycleTargetIdentity {
@@ -105,7 +106,13 @@ impl StableLifecycleTargetIdentity {
             Target::Session(_) => Some(Self::Session { session_id }),
             Target::Window(target) => Some(Self::Window {
                 session_id,
-                window: stable_window_identity(session, target.window_index())?,
+                window: stable_window_identity(
+                    state,
+                    target.session_name(),
+                    session,
+                    target.window_index(),
+                    window_loss,
+                )?,
                 window_loss,
             }),
             Target::Pane(target) => {
@@ -113,7 +120,13 @@ impl StableLifecycleTargetIdentity {
                 let pane_id = window.pane(target.pane_index())?.id();
                 Some(Self::Pane {
                     session_id,
-                    window: stable_window_identity(session, target.window_index())?,
+                    window: stable_window_identity(
+                        state,
+                        target.session_name(),
+                        session,
+                        target.window_index(),
+                        window_loss,
+                    )?,
                     pane_id,
                     window_loss,
                 })
@@ -194,33 +207,41 @@ fn exact_pane_hook_target(
     state: &crate::pane_terminals::HandlerState,
     identity: ExactPaneHookTarget,
 ) -> Option<Target> {
-    let (session_name, session) = state
-        .sessions
+    let target = if let Some(occurrence_id) = identity.window_occurrence_id {
+        state.window_link_occurrence_target(
+            occurrence_id,
+            identity.session_id,
+            identity.window_id,
+        )?
+    } else {
+        let (session_name, session) = state
+            .sessions
+            .iter()
+            .find(|(_, session)| session.id() == identity.session_id)?;
+        let (window_index, _) = session
+            .windows()
+            .iter()
+            .filter(|(_, window)| window.id() == identity.window_id)
+            .min_by_key(|(window_index, _)| {
+                (
+                    **window_index != identity.preferred_window_index,
+                    **window_index,
+                )
+            })?;
+        WindowTarget::with_window(session_name.clone(), *window_index)
+    };
+    let session = state.sessions.session(target.session_name())?;
+    let window = session.window_at(target.window_index())?;
+    window
+        .panes()
         .iter()
-        .find(|(_, session)| session.id() == identity.session_id)?;
-    session
-        .windows()
-        .iter()
-        .filter(|(_, window)| window.id() == identity.window_id)
-        .flat_map(|(window_index, window)| {
-            window
-                .panes()
-                .iter()
-                .filter(|pane| pane.id() == identity.pane_id)
-                .map(move |pane| (*window_index, pane.index()))
-        })
-        .min_by_key(|(window_index, pane_index)| {
-            (
-                *window_index != identity.preferred_window_index,
-                *window_index,
-                *pane_index,
-            )
-        })
-        .map(|(window_index, pane_index)| {
+        .filter(|pane| pane.id() == identity.pane_id)
+        .min_by_key(|pane| pane.index())
+        .map(|pane| {
             Target::Pane(PaneTarget::with_window(
-                session_name.clone(),
-                window_index,
-                pane_index,
+                target.session_name().clone(),
+                target.window_index(),
+                pane.index(),
             ))
         })
 }
@@ -255,12 +276,22 @@ fn stable_window_slot_was_replaced(
     session_id: SessionId,
     identity: StableWindowIdentity,
 ) -> bool {
-    state
+    let Some((session_name, session)) = state
         .sessions
         .iter()
         .find(|(_, session)| session.id() == session_id)
-        .and_then(|(_, session)| session.window_at(identity.preferred_index))
-        .is_some_and(|window| window.id() != identity.window_id)
+    else {
+        return false;
+    };
+    session
+        .window_at(identity.preferred_index)
+        .is_some_and(|window| {
+            window.id() != identity.window_id
+                || identity.occurrence_id.is_some_and(|occurrence_id| {
+                    state.window_link_occurrence_id(session_name, identity.preferred_index)
+                        != Some(occurrence_id)
+                })
+        })
 }
 
 fn resolve_stable_session_target(
@@ -341,6 +372,9 @@ fn resolve_stable_window_target(
     session_id: SessionId,
     identity: StableWindowIdentity,
 ) -> Option<WindowTarget> {
+    if let Some(occurrence_id) = identity.occurrence_id {
+        return state.window_link_occurrence_target(occurrence_id, session_id, identity.window_id);
+    }
     let original_session = state
         .sessions
         .iter()
@@ -363,6 +397,23 @@ fn resolve_stable_pane_target(
     window_identity: StableWindowIdentity,
     pane_id: PaneId,
 ) -> Option<PaneTarget> {
+    if window_identity.occurrence_id.is_some() {
+        let window_target = resolve_stable_window_target(state, session_id, window_identity)?;
+        let pane_index = state
+            .sessions
+            .session(window_target.session_name())?
+            .window_at(window_target.window_index())?
+            .panes()
+            .iter()
+            .find(|pane| pane.id() == pane_id)?
+            .index();
+        return Some(PaneTarget::with_window(
+            window_target.session_name().clone(),
+            window_target.window_index(),
+            pane_index,
+        ));
+    }
+
     let pane_in_session = |session_name: &rmux_proto::SessionName,
                            session: &rmux_core::Session|
      -> Option<PaneTarget> {
@@ -392,13 +443,21 @@ fn resolve_stable_pane_target(
 }
 
 fn stable_window_identity(
+    state: &crate::pane_terminals::HandlerState,
+    session_name: &rmux_proto::SessionName,
     session: &rmux_core::Session,
     window_index: u32,
+    window_loss: StableWindowLoss,
 ) -> Option<StableWindowIdentity> {
     let window_id = session.window_at(window_index)?.id();
     Some(StableWindowIdentity {
         window_id,
         preferred_index: window_index,
+        occurrence_id: if matches!(window_loss, StableWindowLoss::RequireWindowIdentity) {
+            state.window_link_occurrence_id(session_name, window_index)
+        } else {
+            None
+        },
     })
 }
 

@@ -125,6 +125,11 @@ impl RequestHandler {
         let spawn_environment = client_spawn_environment(client_environment.as_ref());
         let response = {
             let mut state = self.state.lock().await;
+            if let Err(error) =
+                super::super::require_expected_session_identity(&state, &session_name)
+            {
+                return Response::Error(ErrorResponse { error });
+            }
             let start_directory = match render_start_directory_template(
                 &state,
                 &format_target,
@@ -251,7 +256,8 @@ impl RequestHandler {
                     let destroyed_sessions = result.destroyed_sessions.clone();
                     let lifecycle_events =
                         hook_batch.prepare_committed(&mut state, &destroyed_sessions);
-                    let after_hook_target = after_kill_pane_target(&state, &result.hook_context);
+                    let after_hook_target =
+                        after_kill_pane_target(&state, &result.hook_context, &affected_sessions);
                     if !result.session_destroyed && result.response.window_destroyed {
                         let _ = state.hooks.remove_window(&WindowTarget::with_window(
                             session_name.clone(),
@@ -318,10 +324,20 @@ impl RequestHandler {
                 .iter()
                 .map(|(destroyed_session, _)| destroyed_session.clone())
                 .collect::<Vec<_>>();
-            self.remove_session_leases(&destroyed_names);
+            let destroyed_identities = destroyed_sessions
+                .iter()
+                .map(|(session_name, session_id)| {
+                    (session_name.clone(), SessionId::new(*session_id))
+                })
+                .collect::<Vec<_>>();
+            self.remove_session_leases(&destroyed_identities);
             for affected_session in &affected_sessions {
-                if destroyed_names.contains(affected_session) {
-                    self.exit_attached_session(affected_session).await;
+                if let Some((_, session_id)) = destroyed_identities
+                    .iter()
+                    .find(|(session_name, _)| session_name == affected_session)
+                {
+                    self.exit_attached_session_identity(affected_session, *session_id)
+                        .await;
                     self.cancel_session_silence_timers(affected_session).await;
                     self.refresh_control_session(affected_session).await;
                 }

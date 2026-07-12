@@ -4,6 +4,8 @@ use std::future::Future;
 use rmux_core::{PaneId, WindowId};
 use rmux_proto::{HookName, ScopeSelector, SessionId, Target};
 
+use crate::pane_terminals::WindowLinkOccurrenceId;
+
 tokio::task_local! {
     static HOOKS_DISABLED: bool;
 }
@@ -38,6 +40,7 @@ pub(crate) struct ExactPaneHookTarget {
     pub(crate) window_id: WindowId,
     pub(crate) pane_id: PaneId,
     pub(crate) preferred_window_index: u32,
+    pub(crate) window_occurrence_id: Option<WindowLinkOccurrenceId>,
 }
 
 pub(crate) fn hooks_disabled() -> bool {

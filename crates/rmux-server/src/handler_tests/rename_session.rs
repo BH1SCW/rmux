@@ -231,6 +231,89 @@ async fn rename_session_resolves_unique_prefix_targets() {
 }
 
 #[tokio::test]
+async fn rename_session_fails_closed_when_source_name_is_recreated_after_resolution() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("rename-identity-alpha");
+    let beta = session_name("rename-identity-beta");
+    let created = handler
+        .handle(Request::NewSession(NewSessionRequest {
+            session_name: alpha.clone(),
+            detached: true,
+            size: None,
+            environment: None,
+        }))
+        .await;
+    assert!(matches!(created, Response::NewSession(_)), "{created:?}");
+    let old_session_id = handler
+        .state
+        .lock()
+        .await
+        .sessions
+        .session(&alpha)
+        .expect("old alpha exists")
+        .id();
+
+    let pause = handler.install_rename_session_identity_pause(alpha.clone());
+    let rename_handler = handler.clone();
+    let rename_alpha = alpha.clone();
+    let rename_beta = beta.clone();
+    let rename = tokio::spawn(async move {
+        rename_handler
+            .handle(Request::RenameSession(RenameSessionRequest {
+                target: rename_alpha,
+                new_name: rename_beta,
+            }))
+            .await
+    });
+
+    pause.reached.notified().await;
+    let killed = handler
+        .handle(Request::KillSession(KillSessionRequest {
+            target: alpha.clone(),
+            kill_all_except_target: false,
+            clear_alerts: false,
+            kill_group: false,
+        }))
+        .await;
+    assert!(matches!(killed, Response::KillSession(_)), "{killed:?}");
+    let recreated = handler
+        .handle(Request::NewSession(NewSessionRequest {
+            session_name: alpha.clone(),
+            detached: true,
+            size: None,
+            environment: None,
+        }))
+        .await;
+    assert!(
+        matches!(recreated, Response::NewSession(_)),
+        "{recreated:?}"
+    );
+    let new_session_id = handler
+        .state
+        .lock()
+        .await
+        .sessions
+        .session(&alpha)
+        .expect("recreated alpha exists")
+        .id();
+    assert_ne!(new_session_id, old_session_id);
+    pause.release.notify_one();
+
+    assert_eq!(
+        rename.await.expect("rename task joins"),
+        Response::Error(ErrorResponse {
+            error: RmuxError::SessionNotFound(alpha.to_string()),
+        })
+    );
+    let state = handler.state.lock().await;
+    assert_eq!(
+        state.sessions.session(&alpha).map(rmux_core::Session::id),
+        Some(new_session_id)
+    );
+    assert!(!state.sessions.contains_session(&beta));
+}
+
+#[tokio::test]
 async fn rename_session_rekeys_timers_before_reused_source_name_can_arm_new_ones() {
     let handler = RequestHandler::new();
     let alpha = session_name("rename-timer-alpha");

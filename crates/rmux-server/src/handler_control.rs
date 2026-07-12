@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use rmux_core::LifecycleEvent;
 use rmux_os::identity::UserIdentity;
+use rmux_proto::SessionId;
 use tokio::sync::mpsc;
 
 use super::RequestHandler;
@@ -30,7 +31,9 @@ pub(super) struct ActiveControlState {
 pub(super) struct ActiveControl {
     pub(super) id: u64,
     pub(super) session_name: Option<rmux_proto::SessionName>,
+    pub(super) session_id: Option<SessionId>,
     pub(super) last_session: Option<rmux_proto::SessionName>,
+    pub(super) last_session_id: Option<SessionId>,
     pub(super) flags: ControlClientFlags,
     pub(super) uid: u32,
     pub(super) user: UserIdentity,
@@ -91,7 +94,9 @@ impl RequestHandler {
             ActiveControl {
                 id: control_id,
                 session_name: None,
+                session_id: None,
                 last_session: None,
+                last_session_id: None,
                 flags: ControlClientFlags::default(),
                 uid: registration.uid,
                 user: registration.user,
@@ -124,13 +129,14 @@ impl RequestHandler {
                 active_control
                     .by_pid
                     .remove(&requester_pid)
-                    .and_then(|active| active.session_name)
+                    .and_then(|active| active.session_name.zip(active.session_id))
             } else {
                 None
             }
         };
-        if let Some(session_name) = removed_session {
-            self.destroy_unattached_sessions(vec![session_name]).await;
+        if let Some(session_identity) = removed_session {
+            self.destroy_unattached_sessions(vec![session_identity])
+                .await;
         }
     }
 
@@ -186,11 +192,14 @@ impl RequestHandler {
     pub(super) async fn rename_control_session(
         &self,
         session_name: &rmux_proto::SessionName,
+        session_id: SessionId,
         new_name: &rmux_proto::SessionName,
     ) {
         let mut active_control = self.active_control.lock().await;
         active_control.by_pid.retain(|_, active| {
-            if active.session_name.as_ref() == Some(session_name) {
+            if active.session_name.as_ref() == Some(session_name)
+                && active.session_id == Some(session_id)
+            {
                 active.session_name = Some(new_name.clone());
                 if !try_send_control_event(
                     active,
@@ -199,7 +208,9 @@ impl RequestHandler {
                     return false;
                 }
             }
-            if active.last_session.as_ref() == Some(session_name) {
+            if active.last_session.as_ref() == Some(session_name)
+                && active.last_session_id == Some(session_id)
+            {
                 active.last_session = Some(new_name.clone());
             }
             true
@@ -285,24 +296,78 @@ impl RequestHandler {
         active_control.by_pid.contains_key(&requester_pid)
     }
 
+    #[cfg(test)]
     pub(super) async fn set_control_session(
         &self,
         requester_pid: u32,
         next_session_name: Option<rmux_proto::SessionName>,
     ) -> Result<Option<rmux_proto::SessionName>, rmux_proto::RmuxError> {
+        self.set_control_session_with_expected_identity(requester_pid, next_session_name, None)
+            .await
+    }
+
+    pub(super) async fn set_control_session_identity(
+        &self,
+        requester_pid: u32,
+        next_session_name: rmux_proto::SessionName,
+        expected_session_id: SessionId,
+    ) -> Result<Option<rmux_proto::SessionName>, rmux_proto::RmuxError> {
+        self.set_control_session_with_expected_identity(
+            requester_pid,
+            Some(next_session_name),
+            Some(expected_session_id),
+        )
+        .await
+    }
+
+    async fn set_control_session_with_expected_identity(
+        &self,
+        requester_pid: u32,
+        next_session_name: Option<rmux_proto::SessionName>,
+        expected_session_id: Option<SessionId>,
+    ) -> Result<Option<rmux_proto::SessionName>, rmux_proto::RmuxError> {
+        let state = self.state.lock().await;
+        let next_session_id = match next_session_name.as_ref() {
+            Some(session_name) => {
+                let session_id = state
+                    .sessions
+                    .session(session_name)
+                    .ok_or_else(|| {
+                        rmux_proto::RmuxError::SessionNotFound(session_name.to_string())
+                    })?
+                    .id();
+                if expected_session_id.is_some_and(|expected| expected != session_id) {
+                    return Err(rmux_proto::RmuxError::SessionNotFound(
+                        session_name.to_string(),
+                    ));
+                }
+                Some(session_id)
+            }
+            None => None,
+        };
         let mut active_control = self.active_control.lock().await;
         let Some(active) = active_control.by_pid.get_mut(&requester_pid) else {
             return Err(attached_client_required("control session"));
         };
         let previous = active.session_name.clone();
-        if let (Some(previous_session), Some(next_session)) =
-            (previous.as_ref(), next_session_name.as_ref())
-        {
-            if previous_session != next_session {
+        if let (
+            Some(previous_session),
+            Some(previous_session_id),
+            Some(next_session),
+            Some(next_id),
+        ) = (
+            previous.as_ref(),
+            active.session_id,
+            next_session_name.as_ref(),
+            next_session_id,
+        ) {
+            if previous_session != next_session || previous_session_id != next_id {
                 active.last_session = Some(previous_session.clone());
+                active.last_session_id = Some(previous_session_id);
             }
         }
         active.session_name = next_session_name.clone();
+        active.session_id = next_session_id;
         if !try_send_control_event(
             active,
             ControlServerEvent::SessionChanged(next_session_name),
@@ -323,14 +388,23 @@ impl RequestHandler {
         });
     }
 
-    pub(super) async fn exit_control_session(
+    pub(super) async fn exit_control_session_identity(
         &self,
         session_name: &rmux_proto::SessionName,
+        session_id: SessionId,
         reason: Option<String>,
     ) {
         let mut active_control = self.active_control.lock().await;
         active_control.by_pid.retain(|_, active| {
-            if active.session_name.as_ref() != Some(session_name) {
+            if active.last_session.as_ref() == Some(session_name)
+                && active.last_session_id == Some(session_id)
+            {
+                active.last_session = None;
+                active.last_session_id = None;
+            }
+            if active.session_name.as_ref() != Some(session_name)
+                || active.session_id != Some(session_id)
+            {
                 return true;
             }
             active.closing.store(true, Ordering::SeqCst);
@@ -343,12 +417,21 @@ impl RequestHandler {
         session_name: &rmux_proto::SessionName,
         reason: Option<String>,
     ) -> Vec<u32> {
+        let session_id = {
+            let state = self.state.lock().await;
+            let Some(session) = state.sessions.session(session_name) else {
+                return Vec::new();
+            };
+            session.id()
+        };
         let mut active_control = self.active_control.lock().await;
         let control_pids = active_control
             .by_pid
             .iter()
             .filter_map(|(&pid, active)| {
-                (active.session_name.as_ref() == Some(session_name)).then_some(pid)
+                (active.session_name.as_ref() == Some(session_name)
+                    && active.session_id == Some(session_id))
+                .then_some(pid)
             })
             .collect::<Vec<_>>();
 
@@ -449,8 +532,18 @@ impl RequestHandler {
             | LifecycleEvent::PasteBufferDeleted { .. } => {
                 self.refresh_all_control_sessions().await;
             }
-            LifecycleEvent::SessionClosed { session_name, .. } => {
-                self.exit_control_session(session_name, None).await;
+            LifecycleEvent::SessionClosed {
+                session_name,
+                session_id,
+            } => {
+                if let Some(session_id) = session_id {
+                    self.exit_control_session_identity(
+                        session_name,
+                        SessionId::new(*session_id),
+                        None,
+                    )
+                    .await;
+                }
                 self.refresh_all_control_sessions().await;
             }
             LifecycleEvent::ClientActive { .. }
@@ -508,11 +601,16 @@ impl RequestHandler {
         &self,
         requester_pid: u32,
     ) -> Option<rmux_proto::SessionName> {
+        let state = self.state.lock().await;
         let active_control = self.active_control.lock().await;
-        active_control
-            .by_pid
-            .get(&requester_pid)
-            .and_then(|active| active.last_session.clone())
+        let active = active_control.by_pid.get(&requester_pid)?;
+        let session_name = active.last_session.as_ref()?;
+        let session_id = active.last_session_id?;
+        state
+            .sessions
+            .session(session_name)
+            .is_some_and(|session| session.id() == session_id)
+            .then(|| session_name.clone())
     }
 
     pub(crate) async fn control_session_panes(

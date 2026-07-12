@@ -567,6 +567,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn kill_pane_after_target_falls_back_to_a_surviving_affected_session() {
+        let handler = RequestHandler::new();
+        let source = session_name("after-kill-fallback-source");
+        let survivor = session_name("after-kill-fallback-survivor");
+        for session in [&source, &survivor] {
+            assert!(matches!(
+                handler
+                    .handle(Request::NewSession(NewSessionRequest {
+                        session_name: session.clone(),
+                        detached: true,
+                        size: Some(TerminalSize { cols: 80, rows: 24 }),
+                        environment: None,
+                    }))
+                    .await,
+                Response::NewSession(_)
+            ));
+        }
+        assert!(matches!(
+            handler
+                .handle(Request::LinkWindow(LinkWindowRequest {
+                    source: WindowTarget::with_window(source.clone(), 0),
+                    target: WindowTarget::with_window(survivor.clone(), 1),
+                    after: false,
+                    before: false,
+                    kill_destination: false,
+                    detached: true,
+                }))
+                .await,
+            Response::LinkWindow(_)
+        ));
+        handler.wait_for_initial_panes_for_test().await;
+        assert!(matches!(
+            handler
+                .handle(Request::SetHook(SetHookRequest {
+                    scope: ScopeSelector::Session(survivor.clone()),
+                    hook: HookName::AfterKillPane,
+                    command: "set-buffer -b kill-pane-affected-fallback survivor".to_owned(),
+                    lifecycle: HookLifecycle::Persistent,
+                }))
+                .await,
+            Response::SetHook(_)
+        ));
+
+        let response = handler
+            .handle(Request::KillPane(KillPaneRequest {
+                target: PaneTarget::with_window(source.clone(), 0, 0),
+                kill_all_except: false,
+            }))
+            .await;
+        assert!(matches!(response, Response::KillPane(_)), "{response:?}");
+
+        let state = handler.state.lock().await;
+        assert!(state.sessions.session(&source).is_none());
+        assert!(state.sessions.session(&survivor).is_some());
+        assert_eq!(
+            state
+                .buffers
+                .show(Some("kill-pane-affected-fallback"))
+                .expect("surviving affected session hook runs")
+                .1,
+            b"survivor"
+        );
+    }
+
+    #[tokio::test]
     async fn kill_pane_after_target_uses_the_surviving_pane_in_the_same_window() {
         let handler = RequestHandler::new();
         let decoy = session_name("after-kill-pane-decoy");
@@ -1108,6 +1173,129 @@ mod tests {
                 .1,
             Some("2".to_owned())
         );
+    }
+
+    #[tokio::test]
+    async fn after_kill_pane_exact_target_survives_duplicate_winlink_slot_aba() {
+        for (label, use_sdk) in [("cli", false), ("sdk", true)] {
+            let handler = RequestHandler::new();
+            let session = session_name(&format!("after-kill-occurrence-aba-{label}"));
+            assert!(matches!(
+                handler
+                    .handle(Request::NewSession(NewSessionRequest {
+                        session_name: session.clone(),
+                        detached: true,
+                        size: Some(TerminalSize { cols: 80, rows: 24 }),
+                        environment: None,
+                    }))
+                    .await,
+                Response::NewSession(_)
+            ));
+            assert!(matches!(
+                handler
+                    .handle(Request::SplitWindow(SplitWindowRequest {
+                        target: SplitWindowTarget::Session(session.clone()),
+                        direction: SplitDirection::Vertical,
+                        before: false,
+                        environment: None,
+                    }))
+                    .await,
+                Response::SplitWindow(_)
+            ));
+            assert!(matches!(
+                handler
+                    .handle(Request::LinkWindow(LinkWindowRequest {
+                        source: WindowTarget::with_window(session.clone(), 0),
+                        target: WindowTarget::with_window(session.clone(), 2),
+                        after: false,
+                        before: false,
+                        kill_destination: false,
+                        detached: true,
+                    }))
+                    .await,
+                Response::LinkWindow(_)
+            ));
+            handler.wait_for_initial_panes_for_test().await;
+            let option = format!("@after-kill-occurrence-aba-{label}");
+            assert!(matches!(
+                handler
+                    .handle(Request::SetHook(SetHookRequest {
+                        scope: ScopeSelector::Session(session.clone()),
+                        hook: HookName::AfterKillPane,
+                        command: format!("set-option -g -F {option} '#{{window_index}}'"),
+                        lifecycle: HookLifecycle::Persistent,
+                    }))
+                    .await,
+                Response::SetHook(_)
+            ));
+
+            let target = PaneTarget::with_window(session.clone(), 2, 1);
+            let request = if use_sdk {
+                Request::PaneKill(PaneKillRequest {
+                    target: PaneTargetRef::slot(target),
+                    kill_all_except: false,
+                })
+            } else {
+                Request::KillPane(KillPaneRequest {
+                    target,
+                    kill_all_except: false,
+                })
+            };
+            let (outcome, hooks) = handler
+                .dispatch_captured(std::process::id(), u64::from(std::process::id()), request)
+                .await;
+            assert!(
+                matches!(outcome.response, Response::KillPane(_)),
+                "{:?}",
+                outcome.response
+            );
+            assert_eq!(hooks.len(), 1);
+            assert!(hooks[0]
+                .exact_pane_target
+                .is_some_and(|identity| identity.window_occurrence_id.is_some()));
+
+            assert!(matches!(
+                handler
+                    .handle(Request::MoveWindow(MoveWindowRequest {
+                        source: Some(WindowTarget::with_window(session.clone(), 2)),
+                        target: MoveWindowTarget::Window(WindowTarget::with_window(
+                            session.clone(),
+                            5,
+                        )),
+                        renumber: false,
+                        kill_destination: false,
+                        detached: true,
+                        after: false,
+                        before: false,
+                    }))
+                    .await,
+                Response::MoveWindow(_)
+            ));
+            assert!(matches!(
+                handler
+                    .handle(Request::LinkWindow(LinkWindowRequest {
+                        source: WindowTarget::with_window(session.clone(), 0),
+                        target: WindowTarget::with_window(session.clone(), 2),
+                        after: false,
+                        before: false,
+                        kill_destination: false,
+                        detached: true,
+                    }))
+                    .await,
+                Response::LinkWindow(_)
+            ));
+
+            handler
+                .run_inline_hooks(std::process::id(), hooks, None)
+                .await;
+
+            let state = handler.state.lock().await;
+            assert_eq!(
+                state.options.resolve_name(Some(&session), &option),
+                Some("5".to_owned()),
+                "exact hook follows the original winlink occurrence",
+            );
+        }
     }
 
     #[tokio::test]

@@ -7,6 +7,7 @@ use rmux_proto::{
     MoveWindowRequest, MoveWindowResponse, MoveWindowTarget, SessionId, SessionName, WindowTarget,
 };
 
+use super::super::attach_support::surviving_attached_resize_targets;
 use super::super::{
     defer_lifecycle_event, prepare_deferred_lifecycle_event, prepare_lifecycle_event,
     prepare_lifecycle_event_if_enabled, DeferredLifecycleEvent, QueuedLifecycleEvent,
@@ -18,6 +19,7 @@ pub(super) struct MoveWindowEffects {
     source_session_name: Option<SessionName>,
     source_family_sessions: Vec<SessionName>,
     destination_window_id_before: Option<WindowId>,
+    resize_window_ids: Vec<WindowId>,
     hook_snapshot: HookStore,
     unlinked_candidates: Vec<WindowUnlinkedCandidate>,
     deferred_closed_sessions: Vec<(SessionName, SessionId, DeferredLifecycleEvent)>,
@@ -28,6 +30,7 @@ pub(super) struct PreparedMoveWindowEffects {
     lifecycle_events: Vec<PreparedLifecycleEffect>,
     removed_sessions: Vec<SessionName>,
     refresh_sessions: Vec<SessionName>,
+    resize_window_ids: Vec<WindowId>,
 }
 
 enum PreparedLifecycleEffect {
@@ -78,6 +81,17 @@ impl MoveWindowEffects {
                 .and_then(|session| session.window_at(target.window_index()))
                 .map(rmux_core::Window::id),
         };
+        let mut resize_window_ids = source
+            .and_then(|source| {
+                state
+                    .sessions
+                    .session(source.session_name())
+                    .and_then(|session| session.window_at(source.window_index()))
+                    .map(rmux_core::Window::id)
+            })
+            .into_iter()
+            .collect::<Vec<_>>();
+        resize_window_ids.extend(destination_window_id_before);
 
         let deferred_closed_sessions = source_family_sessions
             .iter()
@@ -99,6 +113,7 @@ impl MoveWindowEffects {
             source_session_name: source.map(|source| source.session_name().clone()),
             source_family_sessions,
             destination_window_id_before,
+            resize_window_ids,
             hook_snapshot: state.hooks.clone(),
             unlinked_candidates,
             deferred_closed_sessions,
@@ -114,6 +129,7 @@ impl MoveWindowEffects {
             source_session_name,
             source_family_sessions,
             destination_window_id_before,
+            resize_window_ids,
             mut hook_snapshot,
             unlinked_candidates,
             deferred_closed_sessions,
@@ -208,18 +224,32 @@ impl MoveWindowEffects {
         for session_name in destination_family {
             push_unique_session(&mut refresh_sessions, &mut seen, session_name);
         }
-
         PreparedMoveWindowEffects {
             linked_event,
             lifecycle_events,
             removed_sessions,
             refresh_sessions,
+            resize_window_ids,
         }
     }
 }
 
 impl RequestHandler {
     pub(super) async fn finish_move_window_effects(&self, effects: PreparedMoveWindowEffects) {
+        let removed_identities = effects
+            .lifecycle_events
+            .iter()
+            .filter_map(|effect| match effect {
+                PreparedLifecycleEffect::Closed {
+                    session_name,
+                    session_id,
+                    ..
+                } => Some((session_name.clone(), *session_id)),
+                PreparedLifecycleEffect::Unlinked(_) => None,
+            })
+            .collect::<Vec<_>>();
+        let resize_window_ids = effects.resize_window_ids;
+        let mut refresh_sessions = effects.refresh_sessions;
         if let Some(event) = effects.linked_event {
             self.pause_before_window_lifecycle_emit().await;
             self.emit_prepared(event).await;
@@ -240,13 +270,32 @@ impl RequestHandler {
             }
         }
 
-        self.remove_session_leases(&effects.removed_sessions);
-        for session_name in &effects.removed_sessions {
-            self.exit_attached_session(session_name).await;
+        self.remove_session_leases(&removed_identities);
+        for (session_name, session_id) in &removed_identities {
+            self.exit_attached_session_identity(session_name, *session_id)
+                .await;
             self.cancel_session_silence_timers(session_name).await;
             self.refresh_control_session(session_name).await;
         }
-        for session_name in effects.refresh_sessions {
+        let resize_targets = {
+            let state = self.state.lock().await;
+            let resize_targets = surviving_attached_resize_targets(&state, resize_window_ids);
+            for resize_target in &resize_targets {
+                refresh_sessions.extend(state.window_linked_session_family_list(
+                    resize_target.session_name(),
+                    resize_target.window_index(),
+                ));
+            }
+            resize_targets
+        };
+        for resize_target in resize_targets {
+            let _ = self
+                .reconcile_attached_window_size_and_emit(&resize_target)
+                .await;
+        }
+        refresh_sessions.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        refresh_sessions.dedup();
+        for session_name in refresh_sessions {
             self.refresh_attached_session(&session_name).await;
         }
         if !effects.removed_sessions.is_empty() {

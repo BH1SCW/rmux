@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rmux_core::KeyCode;
 use rmux_proto::types::OptionScopeSelector;
-use rmux_proto::{PaneTarget, SessionName, Target, WindowTarget};
+use rmux_proto::{PaneId, PaneTarget, SessionId, SessionName, Target, WindowId, WindowTarget};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ModeTreeKind {
@@ -128,9 +128,11 @@ pub(super) enum ModeTreeAction {
     None,
     TreeTarget {
         session_name: SessionName,
+        session_id: SessionId,
         window_index: Option<u32>,
+        window_id: Option<WindowId>,
         pane_index: Option<u32>,
-        pane_id: Option<u32>,
+        pane_id: Option<PaneId>,
     },
     Buffer {
         name: String,
@@ -171,6 +173,51 @@ impl ModeTreeKind {
 }
 
 impl ModeTreeAction {
+    pub(super) fn session_tree_target(session_name: SessionName, session_id: SessionId) -> Self {
+        Self::TreeTarget {
+            session_name,
+            session_id,
+            window_index: None,
+            window_id: None,
+            pane_index: None,
+            pane_id: None,
+        }
+    }
+
+    pub(super) fn window_tree_target(
+        session_name: SessionName,
+        session_id: SessionId,
+        window_index: u32,
+        window_id: WindowId,
+    ) -> Self {
+        Self::TreeTarget {
+            session_name,
+            session_id,
+            window_index: Some(window_index),
+            window_id: Some(window_id),
+            pane_index: None,
+            pane_id: None,
+        }
+    }
+
+    pub(super) fn pane_tree_target(
+        session_name: SessionName,
+        session_id: SessionId,
+        window_index: u32,
+        window_id: WindowId,
+        pane_index: u32,
+        pane_id: PaneId,
+    ) -> Self {
+        Self::TreeTarget {
+            session_name,
+            session_id,
+            window_index: Some(window_index),
+            window_id: Some(window_id),
+            pane_index: Some(pane_index),
+            pane_id: Some(pane_id),
+        }
+    }
+
     pub(super) fn target_string(&self) -> Option<String> {
         match self {
             Self::None => None,
@@ -179,14 +226,14 @@ impl ModeTreeAction {
                 window_index,
                 pane_index,
                 pane_id,
-            } => Some(match (window_index, pane_index) {
-                (None, _) => format!("={session_name}:"),
-                (Some(window_index), None) => format!("={session_name}:{window_index}."),
-                (Some(window_index), Some(_)) => {
-                    let pane_id = pane_id.unwrap_or_default();
-                    format!("={session_name}:{window_index}.%{pane_id}")
-                }
-            }),
+                ..
+            } => match (window_index, pane_index) {
+                (None, _) => Some(format!("={session_name}:")),
+                (Some(window_index), None) => Some(format!("={session_name}:{window_index}.")),
+                (Some(window_index), Some(_)) => pane_id
+                    .map(PaneId::as_u32)
+                    .map(|pane_id| format!("={session_name}:{window_index}.%{pane_id}")),
+            },
             Self::Buffer { name } => Some(name.clone()),
             Self::Client { pid, .. } => Some(pid.to_string()),
             Self::CustomizeOption { name, .. } => Some(name.clone()),

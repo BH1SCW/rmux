@@ -250,9 +250,7 @@ fn target_matches_removed_session(
     sessions: &[(SessionName, SessionId)],
 ) -> bool {
     match target {
-        WebShareTarget::Pane(target) => sessions
-            .iter()
-            .any(|(session_name, _)| target.session_name() == session_name),
+        WebShareTarget::Pane(_) => false,
         WebShareTarget::Session(target) => sessions
             .iter()
             .any(|(_, session_id)| target.id() == *session_id),
