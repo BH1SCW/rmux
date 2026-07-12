@@ -11,6 +11,22 @@ use super::RequestHandler;
 
 const LEASE_REAPER_INTERVAL: Duration = Duration::from_millis(100);
 
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(in crate::handler) struct ExpiredSessionLeaseReapPause {
+    pub(in crate::handler) reached: tokio::sync::Notify,
+    pub(in crate::handler) release: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+static EXPIRED_SESSION_LEASE_REAP_PAUSE: std::sync::Mutex<
+    Option<(
+        SessionName,
+        SessionId,
+        std::sync::Arc<ExpiredSessionLeaseReapPause>,
+    )>,
+> = std::sync::Mutex::new(None);
+
 #[derive(Debug)]
 struct SessionLease {
     token: u64,
@@ -118,6 +134,50 @@ impl SessionLeaseStore {
 }
 
 impl RequestHandler {
+    #[cfg(test)]
+    pub(in crate::handler) fn install_expired_session_lease_reap_pause(
+        &self,
+        session_name: SessionName,
+        session_id: SessionId,
+    ) -> std::sync::Arc<ExpiredSessionLeaseReapPause> {
+        let pause = std::sync::Arc::new(ExpiredSessionLeaseReapPause::default());
+        *EXPIRED_SESSION_LEASE_REAP_PAUSE
+            .lock()
+            .expect("expired session lease reap pause lock") =
+            Some((session_name, session_id, pause.clone()));
+        pause
+    }
+
+    #[cfg(test)]
+    async fn pause_after_expired_session_lease_extraction(
+        &self,
+        expired: &[(SessionName, SessionId)],
+    ) {
+        let pause = {
+            let mut installed = EXPIRED_SESSION_LEASE_REAP_PAUSE
+                .lock()
+                .expect("expired session lease reap pause lock");
+            let matches_expired = installed
+                .as_ref()
+                .is_some_and(|(paused_name, paused_id, _)| {
+                    expired.iter().any(|(session_name, session_id)| {
+                        session_name == paused_name && session_id == paused_id
+                    })
+                });
+            matches_expired.then(|| {
+                installed
+                    .take()
+                    .expect("matching lease reap pause remains installed")
+                    .2
+            })
+        };
+        let Some(pause) = pause else {
+            return;
+        };
+        pause.reached.notify_one();
+        pause.release.notified().await;
+    }
+
     pub(in crate::handler) async fn handle_create_session_lease(
         &self,
         request: rmux_proto::CreateSessionLeaseRequest,
@@ -228,6 +288,10 @@ impl RequestHandler {
             .lock()
             .expect("session lease mutex must not be poisoned")
             .expired(Instant::now());
+
+        #[cfg(test)]
+        self.pause_after_expired_session_lease_extraction(&expired)
+            .await;
 
         for (session_name, session_id) in expired {
             let response = self

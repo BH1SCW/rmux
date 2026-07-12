@@ -2,6 +2,7 @@ use rmux_core::command_parser::{CommandArgument, ParsedCommand, ParsedCommands};
 use rmux_proto::{DisplayPanesRequest, ErrorResponse, Response, RmuxError, SessionName, Target};
 use tokio::task::AbortHandle;
 
+use crate::hook_runtime::{current_hook_formats, hooks_disabled, with_hook_execution};
 use crate::mouse::AttachedMouseEvent;
 
 use super::super::super::{
@@ -118,10 +119,13 @@ pub(super) async fn execute_attached_binding_commands(
     // attach request is cancelled instead of detaching work from its client.
     let task_handler = handler.clone();
     let task_commands = commands.clone();
+    let inherited_hook_formats = hooks_disabled().then(current_hook_formats);
     let task = tokio::spawn(async move {
-        task_handler
-            .execute_parsed_commands(requester_pid, task_commands, context)
-            .await
+        let execution = task_handler.execute_parsed_commands(requester_pid, task_commands, context);
+        match inherited_hook_formats {
+            Some(formats) => with_hook_execution(formats, execution).await,
+            None => execution.await,
+        }
     });
     let mut abort_on_drop = AbortAttachedBindingOnDrop::new(task.abort_handle());
     let joined = task.await;

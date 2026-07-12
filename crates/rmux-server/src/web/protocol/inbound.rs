@@ -291,8 +291,12 @@ async fn send_pane_text(
         let _ = socket.write_close_code(4006, "invalid_utf8").await;
         return Ok(());
     };
+    let target = handler
+        .current_web_pane_target(pane.session_id(), pane.target())
+        .await
+        .map_err(|error| io::Error::other(error.to_string()))?;
     handler
-        .web_send_text(pane.target(), text.to_owned())
+        .web_send_text(&target, text.to_owned())
         .await
         .map_err(|error| io::Error::other(error.to_string()))
 }
@@ -320,8 +324,12 @@ async fn send_pane_key(
     let Some(key) = validate_key_token(socket, body).await? else {
         return Ok(());
     };
+    let target = handler
+        .current_web_pane_target(pane.session_id(), pane.target())
+        .await
+        .map_err(|error| io::Error::other(error.to_string()))?;
     handler
-        .web_send_key(pane.target(), key.to_owned())
+        .web_send_key(&target, key.to_owned())
         .await
         .map_err(|error| io::Error::other(error.to_string()))
 }

@@ -260,6 +260,59 @@ async fn renamed_session_lease_expiration_kills_the_renamed_session() {
 }
 
 #[tokio::test]
+async fn expired_session_lease_reaper_follows_rename_after_expiration_extraction() {
+    let handler = RequestHandler::new();
+    let old_name = session_name("lease-reap-race-before-rename");
+    let new_name = session_name("lease-reap-race-after-rename");
+
+    let created = handler
+        .handle(Request::NewSession(NewSessionRequest {
+            session_name: old_name.clone(),
+            detached: true,
+            size: None,
+            environment: None,
+        }))
+        .await;
+    assert!(matches!(created, Response::NewSession(_)), "{created:?}");
+    let session_id = handler
+        .state
+        .lock()
+        .await
+        .sessions
+        .session(&old_name)
+        .expect("leased session exists")
+        .id();
+    let pause = handler.install_expired_session_lease_reap_pause(old_name.clone(), session_id);
+
+    let created_lease = handler
+        .handle(Request::CreateSessionLease(
+            rmux_proto::CreateSessionLeaseRequest {
+                session_name: old_name.clone(),
+                ttl_millis: 600,
+            },
+        ))
+        .await;
+    assert!(
+        matches!(created_lease, Response::CreateSessionLease(_)),
+        "{created_lease:?}"
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), pause.reached.notified())
+        .await
+        .expect("lease reaper extracts the expired stable session identity");
+    let renamed = handler
+        .handle(Request::RenameSession(RenameSessionRequest {
+            target: old_name,
+            new_name: new_name.clone(),
+        }))
+        .await;
+    assert!(matches!(renamed, Response::RenameSession(_)), "{renamed:?}");
+    pause.release.notify_one();
+
+    wait_for_session_state(&handler, new_name, false).await;
+}
+
+#[tokio::test]
 async fn session_destroyed_by_last_pane_kill_clears_stale_lease() {
     let handler = RequestHandler::new();
     let alpha = session_name("lease-pane-kill");

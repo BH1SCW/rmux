@@ -279,9 +279,9 @@ impl RequestHandler {
                 attach_pid,
                 expected_attach_id,
                 AttachControl::switch(target),
-                "switch-client",
                 session_name.clone(),
                 target_session_id,
+                None,
             )
             .await?;
         self.emit_client_session_changed(attach_pid, session_name.clone(), target_session_id)

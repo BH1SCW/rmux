@@ -587,10 +587,18 @@ impl RequestHandler {
             let mut state = self.state.lock().await;
             prepare_lifecycle_event(&mut state, &event)
         };
-        let _ = self.hook_events.send(queued.clone());
+        self.emit_prepared_and_wait(queued).await;
+    }
+
+    pub(in crate::handler) async fn emit_prepared_and_wait(&self, event: QueuedLifecycleEvent) {
+        if hooks_disabled() {
+            self.refresh_control_sessions_for_event(&event.event).await;
+            return;
+        }
+        let _ = self.hook_events.send(event.clone());
         let (completion_tx, completion_rx) = oneshot::channel();
         let item = LifecycleDispatchItem {
-            event: queued.clone(),
+            event,
             completion: Some(completion_tx),
         };
         match self.lifecycle_dispatch.send_if_active(item).await {
@@ -775,6 +783,14 @@ impl RequestHandler {
     }
 
     pub(in crate::handler) fn queue_missing_target_inline_hook(
+        &self,
+        hook: HookName,
+        format_mode: PendingInlineHookFormat,
+    ) {
+        self.queue_suppressed_inline_hook(hook, format_mode);
+    }
+
+    pub(in crate::handler) fn queue_suppressed_inline_hook(
         &self,
         hook: HookName,
         format_mode: PendingInlineHookFormat,

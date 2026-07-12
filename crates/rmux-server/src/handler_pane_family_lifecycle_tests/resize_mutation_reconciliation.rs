@@ -5,9 +5,9 @@ use super::inactive_winlink_resize::{
 use super::RequestHandler;
 use rmux_core::LifecycleEvent;
 use rmux_proto::{
-    HookLifecycle, HookName, KillWindowRequest, NewWindowRequest, OptionScopeSelector,
-    RenameSessionRequest, Request, Response, ScopeSelector, SetHookRequest, SetOptionByNameRequest,
-    SetOptionMode, SwapWindowRequest, WindowTarget,
+    HookLifecycle, HookName, KillWindowRequest, LinkWindowRequest, NewWindowRequest,
+    OptionScopeSelector, RenameSessionRequest, Request, Response, ScopeSelector, SetHookRequest,
+    SetOptionByNameRequest, SetOptionMode, SwapWindowRequest, WindowTarget,
 };
 
 fn window_size_option_request(scope: OptionScopeSelector, value: &str) -> Request {
@@ -173,6 +173,76 @@ async fn resize_mutation_kill_window_reconciles_each_linked_session_new_active_r
     }
     assert_window_and_pty_size(&handler, &source, 1, SMALL_SIZE).await;
     assert_window_and_pty_size(&handler, &alias, 0, LARGE_SIZE).await;
+}
+
+#[tokio::test]
+async fn resize_mutation_link_window_reconciles_previous_active_aggressive_window() {
+    let handler = RequestHandler::new();
+    let owner = create_sized_session(&handler, "resize-link-old-owner", LARGE_SIZE).await;
+    let target = create_sized_session(&handler, "resize-link-target", SMALL_SIZE).await;
+    let incoming = create_sized_session(&handler, "resize-link-incoming", LARGE_SIZE).await;
+
+    link_window(
+        &handler,
+        WindowTarget::with_window(owner.clone(), 0),
+        WindowTarget::with_window(target.clone(), 1),
+    )
+    .await;
+    select_window(&handler, WindowTarget::with_window(target.clone(), 1)).await;
+    handler.wait_for_initial_panes_for_test().await;
+
+    let _owner_rx = register_sized_attach(&handler, 8_171, &owner, LARGE_SIZE).await;
+    let _target_rx = register_sized_attach(&handler, 8_172, &target, SMALL_SIZE).await;
+    set_window_size_policy(&handler, &owner, 0, "smallest").await;
+    let response = handler
+        .handle(Request::SetOptionByName(Box::new(SetOptionByNameRequest {
+            scope: OptionScopeSelector::Window(WindowTarget::with_window(owner.clone(), 0)),
+            name: "aggressive-resize".to_owned(),
+            value: Some("on".to_owned()),
+            mode: SetOptionMode::Replace,
+            only_if_unset: false,
+            unset: false,
+            unset_pane_overrides: false,
+            format: false,
+            format_target: None,
+        })))
+        .await;
+    assert!(
+        matches!(response, Response::SetOptionByName(_)),
+        "{response:?}"
+    );
+    handler
+        .reconcile_attached_session_size_and_emit(&owner)
+        .await
+        .expect("initial aggressive window size reconciles");
+    assert_window_and_pty_size(&handler, &owner, 0, SMALL_SIZE).await;
+    assert_window_and_pty_size(&handler, &target, 1, SMALL_SIZE).await;
+
+    let response = handler
+        .handle(Request::LinkWindow(LinkWindowRequest {
+            source: WindowTarget::with_window(incoming, 0),
+            target: WindowTarget::with_window(target.clone(), 2),
+            after: false,
+            before: false,
+            kill_destination: false,
+            detached: false,
+        }))
+        .await;
+    assert!(matches!(response, Response::LinkWindow(_)), "{response:?}");
+
+    {
+        let state = handler.state.lock().await;
+        assert_eq!(
+            state
+                .sessions
+                .session(&target)
+                .expect("target survives")
+                .active_window_index(),
+            2
+        );
+    }
+    assert_window_and_pty_size(&handler, &owner, 0, LARGE_SIZE).await;
+    assert_window_and_pty_size(&handler, &target, 1, LARGE_SIZE).await;
 }
 
 #[tokio::test]

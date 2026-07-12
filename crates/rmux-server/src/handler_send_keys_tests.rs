@@ -8,8 +8,8 @@ use rmux_proto::{
     ListPanesRequest, NewSessionExtRequest, NewSessionRequest, OptionName,
     PaneBroadcastInputRequest, PaneId, PaneTarget, PaneTargetRef, Request, Response, RmuxError,
     ScopeSelector, SelectPaneRequest, SendKeysExtRequest, SendKeysRequest, SendKeysResponse,
-    SendPrefixRequest, SendPrefixResponse, SetHookMutationRequest, SetOptionMode, SetOptionRequest,
-    ShowBufferRequest, SplitDirection, SplitWindowRequest, SplitWindowTarget,
+    SendPrefixRequest, SendPrefixResponse, SetHookMutationRequest, SetHookRequest, SetOptionMode,
+    SetOptionRequest, ShowBufferRequest, SplitDirection, SplitWindowRequest, SplitWindowTarget,
     SwitchClientExtRequest, TerminalSize, UnbindKeyRequest, WindowTarget, DEFAULT_MAX_FRAME_LENGTH,
 };
 use std::time::Duration;

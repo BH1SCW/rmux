@@ -31,6 +31,8 @@ mod refresh;
 #[path = "handler_client/switching.rs"]
 mod switching;
 
+pub(in crate::handler) use switching::SwitchTargetSelection;
+
 impl RequestHandler {
     async fn managed_client_for_pid(
         &self,

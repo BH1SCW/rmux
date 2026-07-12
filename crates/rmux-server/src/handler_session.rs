@@ -9,12 +9,13 @@ use rmux_core::{
 use rmux_proto::request::NewSessionExtRequest;
 use rmux_proto::types::OptionScopeSelector;
 use rmux_proto::{
-    ErrorResponse, KillSessionRequest, KillSessionResponse, ListSessionsResponse,
+    ErrorResponse, HookName, KillSessionRequest, KillSessionResponse, ListSessionsResponse,
     NewSessionResponse, OptionName, Response, RmuxError, ScopeSelector, SessionId, SessionName,
     WindowTarget,
 };
 
 use crate::format_runtime::{render_runtime_template, RuntimeFormatContext};
+use crate::hook_runtime::PendingInlineHookFormat;
 use crate::pane_terminals::InitialPaneSpawnOptions;
 #[cfg(windows)]
 use crate::pane_terminals::{CompletedDeferredInitialPane, DeferredInitialPaneSpawn, HandlerState};
@@ -390,13 +391,6 @@ impl RequestHandler {
                 };
                 if let Some(session_id) = existing_session_id {
                     let mut session_name = existing.clone();
-                    self.queue_exact_session_inline_hook(
-                        rmux_proto::HookName::AfterNewSession,
-                        session_name.clone(),
-                        session_id,
-                        None,
-                        crate::hook_runtime::PendingInlineHookFormat::AfterCommand,
-                    );
                     self.pause_before_created_session_control_attach(&session_name)
                         .await;
                     if !request.skip_environment_update {
@@ -452,6 +446,10 @@ impl RequestHandler {
                         )
                         .await;
                     }
+                    self.queue_suppressed_inline_hook(
+                        HookName::AfterNewSession,
+                        PendingInlineHookFormat::AfterCommand,
+                    );
                     return Response::NewSession(NewSessionResponse {
                         session_name,
                         detached: false,
@@ -1023,41 +1021,63 @@ impl RequestHandler {
     ) -> Response {
         let (session_name, selected_session_id) = {
             let state = self.state.lock().await;
-            match resolve_existing_session_target(&state.sessions, "kill-session", &request.target)
-            {
-                Ok(session_name) => {
-                    if let Err(error) =
-                        super::require_expected_session_identity(&state, &session_name)
-                    {
-                        return Response::Error(ErrorResponse { error });
-                    }
-                    let session_id = state
-                        .sessions
-                        .session(&session_name)
-                        .expect("resolved session must exist")
-                        .id();
-                    if expected_session_id.is_some_and(|expected| expected != session_id) {
-                        return Response::Error(ErrorResponse {
-                            error: RmuxError::SessionNotFound(session_name.to_string()),
-                        });
-                    }
-                    (session_name, session_id)
+            if let Some(session_id) = expected_session_id {
+                let Some(session) = state.sessions.session_by_id(session_id) else {
+                    return Response::Error(ErrorResponse {
+                        error: RmuxError::SessionNotFound(request.target.to_string()),
+                    });
+                };
+                let session_name = session.name().clone();
+                if let Err(error) = super::require_expected_session_identity(&state, &session_name)
+                {
+                    return Response::Error(ErrorResponse { error });
                 }
-                Err(error) => return Response::Error(ErrorResponse { error }),
+                (session_name, session_id)
+            } else {
+                match resolve_existing_session_target(
+                    &state.sessions,
+                    "kill-session",
+                    &request.target,
+                ) {
+                    Ok(session_name) => {
+                        if let Err(error) =
+                            super::require_expected_session_identity(&state, &session_name)
+                        {
+                            return Response::Error(ErrorResponse { error });
+                        }
+                        let session_id = state
+                            .sessions
+                            .session(&session_name)
+                            .expect("resolved session must exist")
+                            .id();
+                        (session_name, session_id)
+                    }
+                    Err(error) => return Response::Error(ErrorResponse { error }),
+                }
             }
         };
 
         if request.clear_alerts {
-            let response = {
+            let (response, refresh_session_name) = {
                 let mut state = self.state.lock().await;
-                let Some(session) = state.sessions.session_mut(&session_name) else {
+                let current_session_name = if expected_session_id.is_some() {
+                    let Some(session) = state.sessions.session_by_id(selected_session_id) else {
+                        return Response::Error(ErrorResponse {
+                            error: RmuxError::SessionNotFound(session_name.to_string()),
+                        });
+                    };
+                    session.name().clone()
+                } else {
+                    session_name.clone()
+                };
+                let Some(session) = state.sessions.session_mut(&current_session_name) else {
                     return Response::Error(ErrorResponse {
-                        error: RmuxError::SessionNotFound(session_name.to_string()),
+                        error: RmuxError::SessionNotFound(current_session_name.to_string()),
                     });
                 };
                 if session.id() != selected_session_id {
                     return Response::Error(ErrorResponse {
-                        error: RmuxError::SessionNotFound(session_name.to_string()),
+                        error: RmuxError::SessionNotFound(current_session_name.to_string()),
                     });
                 }
                 let window_indexes = session.windows().keys().copied().collect::<Vec<_>>();
@@ -1067,10 +1087,13 @@ impl RequestHandler {
                     }
                     let _ = session.clear_all_winlink_alert_flags(window_index);
                 }
-                Response::KillSession(KillSessionResponse { existed: true })
+                (
+                    Response::KillSession(KillSessionResponse { existed: true }),
+                    current_session_name,
+                )
             };
-            self.refresh_attached_session(&session_name).await;
-            self.refresh_control_session(&session_name).await;
+            self.refresh_attached_session(&refresh_session_name).await;
+            self.refresh_control_session(&refresh_session_name).await;
             return response;
         }
 
@@ -1088,6 +1111,16 @@ impl RequestHandler {
             resize_window_ids,
         ) = {
             let mut state = self.state.lock().await;
+            let session_name = if expected_session_id.is_some() {
+                let Some(session) = state.sessions.session_by_id(selected_session_id) else {
+                    return Response::Error(ErrorResponse {
+                        error: RmuxError::SessionNotFound(session_name.to_string()),
+                    });
+                };
+                session.name().clone()
+            } else {
+                session_name.clone()
+            };
             if state
                 .sessions
                 .session(&session_name)

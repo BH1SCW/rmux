@@ -58,6 +58,17 @@ impl PaneAlertCoalescer {
         self.flush_scheduled = false;
         self.pending.drain().map(|(_, event)| event).collect()
     }
+
+    pub(super) fn take_for_pane_generation(
+        &mut self,
+        pane_id: PaneId,
+        generation: Option<u64>,
+    ) -> Option<PaneAlertEvent> {
+        self.pending.remove(&PaneAlertKey {
+            pane_id,
+            generation,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -149,5 +160,27 @@ mod tests {
             .expect("first pane event");
         assert!(first.clipboard_set);
         assert!(first.queue_activity_alert);
+    }
+
+    #[test]
+    fn taking_exiting_pane_alert_preserves_other_pending_alerts_and_flush() {
+        let mut state = PaneAlertCoalescer::default();
+
+        assert!(state.push(alert_event(1, Some(7), 1)));
+        assert!(!state.push(alert_event(2, Some(7), 2)));
+        let exiting = state
+            .take_for_pane_generation(PaneId::new(1), Some(7))
+            .expect("exiting pane alert remains pending");
+
+        assert_eq!(exiting.pane_id, PaneId::new(1));
+        assert!(!state.push(alert_event(3, Some(7), 3)));
+        let remaining = state.take_pending();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining
+            .iter()
+            .any(|event| event.pane_id == PaneId::new(2)));
+        assert!(remaining
+            .iter()
+            .any(|event| event.pane_id == PaneId::new(3)));
     }
 }

@@ -509,6 +509,18 @@ async fn control_queue_new_session_attach_existing_binds_captured_identity() {
     let session_name =
         SessionName::new("control-queue-new-session-attach").expect("valid session name");
     create_session(&handler, session_name.clone()).await;
+    let hook_response = handler
+        .handle(Request::SetHook(SetHookRequest {
+            scope: ScopeSelector::Global,
+            hook: HookName::AfterNewSession,
+            command: "set-environment -g CONTROL_ATTACH_EXISTING_HOOK ran".to_owned(),
+            lifecycle: HookLifecycle::Persistent,
+        }))
+        .await;
+    assert!(
+        matches!(hook_response, Response::SetHook(_)),
+        "{hook_response:?}"
+    );
     let expected_session_id = session_id(&handler, &session_name).await;
     let expected_window_id = active_window_id(&handler, &session_name).await;
     let (control_id, mut control_events) = register_control(&handler, requester_pid).await;
@@ -531,6 +543,13 @@ async fn control_queue_new_session_attach_existing_binds_captured_identity() {
                 .last_attached_at()
                 .is_some(),
             "the selected session is touched exactly during the stable bind"
+        );
+        assert_eq!(
+            state
+                .environment
+                .global_value("CONTROL_ATTACH_EXISTING_HOOK"),
+            None,
+            "new-session -A must not run after-new-session for an existing session"
         );
     }
     {

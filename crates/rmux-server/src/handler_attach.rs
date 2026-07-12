@@ -9,7 +9,7 @@ use rmux_proto::{
 };
 use tokio::time::sleep;
 
-use super::RequestHandler;
+use super::{client_support::SwitchTargetSelection, RequestHandler};
 use crate::handler_support::attached_client_required;
 use crate::outer_terminal::{CursorScope, OuterTerminal, OuterTerminalContext};
 use crate::pane_io::{AttachControl, AttachTarget, LivePaneRender, OverlayFrame};
@@ -24,6 +24,7 @@ struct AttachControlIdentityExpectation {
     attach_id: Option<u64>,
     current_session_id: Option<SessionId>,
     next_session: Option<(SessionName, SessionId)>,
+    target_selection: Option<SwitchTargetSelection>,
 }
 
 #[cfg(test)]
@@ -257,17 +258,18 @@ impl RequestHandler {
         attach_pid: u32,
         expected_attach_id: u64,
         command: AttachControl,
-        command_name: &str,
         next_session_name: rmux_proto::SessionName,
         expected_session_id: rmux_proto::SessionId,
+        target_selection: Option<SwitchTargetSelection>,
     ) -> Result<rmux_proto::SessionName, rmux_proto::RmuxError> {
         self.send_attach_control_with_expected_identity(
             attach_pid,
             command,
-            command_name,
+            "switch-client",
             AttachControlIdentityExpectation {
                 attach_id: Some(expected_attach_id),
                 next_session: Some((next_session_name, expected_session_id)),
+                target_selection,
                 ..AttachControlIdentityExpectation::default()
             },
         )
@@ -333,6 +335,7 @@ impl RequestHandler {
     ) -> Result<rmux_proto::SessionName, rmux_proto::RmuxError> {
         let expected_attach_id = identity.attach_id;
         let expected_current_session_id = identity.current_session_id;
+        let target_selection = identity.target_selection;
         let (next_session_name, expected_next_session_id) = identity
             .next_session
             .map_or((None, None), |(name, session_id)| {
@@ -416,6 +419,19 @@ impl RequestHandler {
         if expected_current_session_id.is_some_and(|expected| active.session_id != expected) {
             return Err(attached_client_required(command_name));
         }
+        if let Some(selection) = target_selection.as_ref() {
+            if !is_switch {
+                return Err(rmux_proto::RmuxError::Server(
+                    "target selection requires a session switch".to_owned(),
+                ));
+            }
+            let session_name = next_session_name
+                .as_ref()
+                .expect("a switch target selection carries a session");
+            let session_id = next_session_id
+                .expect("a switch target selection carries a stable session identity");
+            selection.validate_for_session_identity(&state, session_name, session_id)?;
+        }
         let previous_session_name = active.session_name.clone();
         let mut overlay_to_terminate = None;
 
@@ -455,6 +471,11 @@ impl RequestHandler {
                     self.bump_active_attach_epoch();
                     return Err(attached_client_required(command_name));
                 }
+            }
+            if let Some(selection) = target_selection.as_ref() {
+                selection
+                    .apply_to_state(&mut state)
+                    .expect("prevalidated switch selection remains applicable while locked");
             }
             if expected_attach_id.is_some() {
                 state
@@ -509,6 +530,11 @@ impl RequestHandler {
             active_attach.remove_attached_client(attach_pid);
             self.bump_active_attach_epoch();
             return Err(attached_client_required(command_name));
+        }
+        if let Some(selection) = target_selection.as_ref() {
+            selection
+                .apply_to_state(&mut state)
+                .expect("prevalidated switch selection remains applicable while locked");
         }
         if closing_control {
             active.closing.store(true, Ordering::SeqCst);
@@ -777,20 +803,33 @@ pub(super) fn attach_target_for_session(
             terminal_context,
             render_size: None,
             window_index: None,
+            selection: None,
             master: AttachTargetMaster::Clone,
             socket_path,
         },
     )
 }
 
-#[cfg(feature = "web")]
-pub(super) fn attach_render_target_for_session(
+pub(super) fn attach_target_for_session_switch(
     state: &HandlerState,
     session_name: &rmux_proto::SessionName,
     attached_count: usize,
     terminal_context: &OuterTerminalContext,
     socket_path: &Path,
+    render_stream: bool,
+    selection: Option<&SwitchTargetSelection>,
 ) -> Result<AttachTarget, rmux_proto::RmuxError> {
+    #[cfg(feature = "web")]
+    let master = if render_stream {
+        AttachTargetMaster::Omit
+    } else {
+        AttachTargetMaster::Clone
+    };
+    #[cfg(not(feature = "web"))]
+    let master = {
+        let _ = render_stream;
+        AttachTargetMaster::Clone
+    };
     attach_target_for_session_with_prompt(
         state,
         session_name,
@@ -801,7 +840,8 @@ pub(super) fn attach_render_target_for_session(
             terminal_context,
             render_size: None,
             window_index: None,
-            master: AttachTargetMaster::Omit,
+            selection,
+            master,
             socket_path,
         },
     )
@@ -826,6 +866,7 @@ pub(super) fn attach_render_target_for_session_window(
             terminal_context,
             render_size: None,
             window_index,
+            selection: None,
             master: AttachTargetMaster::Omit,
             socket_path,
         },
@@ -848,6 +889,7 @@ pub(super) fn attach_render_target_for_session_with_prompt(
             terminal_context: request.terminal_context,
             render_size: request.render_size,
             window_index: None,
+            selection: None,
             master: AttachTargetMaster::Omit,
             socket_path: request.socket_path,
         },
@@ -874,6 +916,7 @@ struct AttachTargetRenderOptions<'a> {
     terminal_context: &'a OuterTerminalContext,
     render_size: Option<TerminalSize>,
     window_index: Option<u32>,
+    selection: Option<&'a SwitchTargetSelection>,
     master: AttachTargetMaster,
     socket_path: &'a Path,
 }
@@ -888,8 +931,12 @@ fn attach_target_for_session_with_prompt(
         .sessions
         .session(session_name)
         .ok_or_else(|| session_not_found(session_name))?;
-    let session =
-        attach_render_session(canonical_session, options.render_size, options.window_index);
+    let session = attach_render_session(
+        canonical_session,
+        options.render_size,
+        options.window_index,
+        options.selection,
+    )?;
     let session = session.as_ref();
     let pane_output_sender = state.pane_output_for_target(
         session_name,
@@ -904,15 +951,12 @@ fn attach_target_for_session_with_prompt(
     let pane_state = session
         .active_pane_id()
         .and_then(|pane_id| state.pane_screen_state(session_name, pane_id));
-    let outer_terminal =
-        OuterTerminal::resolve_for_session(
-            &state.options,
-            Some(session_name),
-            options.terminal_context.clone(),
-        )
-        .with_active_pane_mouse_tracking(pane_state.as_ref().is_some_and(|pane_state| {
-            pane_state.mode & rmux_core::input::mode::ALL_MOUSE_MODES != 0
-        }));
+    let outer_terminal = OuterTerminal::resolve_for_session(
+        &state.options,
+        Some(session_name),
+        options.terminal_context.clone(),
+    )
+    .with_active_pane_mouse_mode(pane_state.as_ref().map_or(0, |pane_state| pane_state.mode));
     let cursor_scope = match options.prompt {
         Some(prompt) if prompt.command_prompt => CursorScope::CommandPrompt,
         Some(_) => CursorScope::Prompt,
@@ -1075,24 +1119,35 @@ pub(super) fn sized_session(
     Cow::Owned(resized)
 }
 
-fn attach_render_session(
-    session: &rmux_core::Session,
+fn attach_render_session<'a>(
+    session: &'a rmux_core::Session,
     size: Option<TerminalSize>,
     window_index: Option<u32>,
-) -> Cow<'_, rmux_core::Session> {
+    selection: Option<&SwitchTargetSelection>,
+) -> Result<Cow<'a, rmux_core::Session>, rmux_proto::RmuxError> {
     let sized = sized_session(session, size);
+    if let Some(selection) = selection {
+        if selection.session_name() != session.name() {
+            return Err(rmux_proto::RmuxError::Server(
+                "switch render selection changed sessions before commit".to_owned(),
+            ));
+        }
+        let mut selected = sized.into_owned();
+        selection.apply_to_session(&mut selected)?;
+        return Ok(Cow::Owned(selected));
+    }
     let Some(window_index) = window_index else {
-        return sized;
+        return Ok(sized);
     };
     if sized.active_window_index() == window_index || !sized.windows().contains_key(&window_index) {
-        return sized;
+        return Ok(sized);
     }
 
     let mut selected = sized.into_owned();
     selected
         .select_window(window_index)
         .expect("selected web render window was validated above");
-    Cow::Owned(selected)
+    Ok(Cow::Owned(selected))
 }
 
 fn pane_passthrough_enabled(
@@ -1529,9 +1584,9 @@ mod tests {
                     attach_pid,
                     attach_id,
                     AttachControl::switch(beta_target),
-                    "switch-client",
                     beta.clone(),
                     beta_id,
+                    None,
                 )
                 .await
                 .expect("concurrent switch succeeds"),

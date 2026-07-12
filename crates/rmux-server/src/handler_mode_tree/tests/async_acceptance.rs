@@ -149,6 +149,100 @@ async fn choose_tree_tagged_pane_kills_follow_stable_ids_after_renumbering() {
 }
 
 #[tokio::test]
+async fn choose_tree_tagged_link_aliases_do_not_abort_later_distinct_kills() {
+    let handler = RequestHandler::new();
+    let alpha = SessionName::new("choose-tree-link-alpha").expect("valid session");
+    let beta = SessionName::new("choose-tree-link-beta").expect("valid session");
+    let gamma = SessionName::new("choose-tree-link-gamma").expect("valid session");
+    for session in [&alpha, &beta, &gamma] {
+        create_mode_tree_test_session(&handler, session).await;
+    }
+    for session in [&alpha, &gamma] {
+        assert!(matches!(
+            handler
+                .handle(Request::NewWindow(Box::new(rmux_proto::NewWindowRequest {
+                    target: session.clone(),
+                    name: None,
+                    detached: true,
+                    environment: None,
+                    command: None,
+                    process_command: None,
+                    start_directory: None,
+                    target_window_index: Some(1),
+                    insert_at_target: false,
+                })))
+                .await,
+            Response::NewWindow(_)
+        ));
+    }
+    assert!(matches!(
+        handler
+            .handle(Request::LinkWindow(rmux_proto::LinkWindowRequest {
+                source: rmux_proto::WindowTarget::with_window(alpha.clone(), 0),
+                target: rmux_proto::WindowTarget::with_window(beta.clone(), 1),
+                after: false,
+                before: false,
+                kill_destination: false,
+                detached: true,
+            }))
+            .await,
+        Response::LinkWindow(_)
+    ));
+
+    let actions = {
+        let mut state = handler.state.lock().await;
+        state.ensure_live_window_link_occurrences();
+        [&alpha, &beta, &gamma]
+            .into_iter()
+            .zip([0_u32, 1, 0])
+            .map(|(session_name, window_index)| {
+                let session = state
+                    .sessions
+                    .session(session_name)
+                    .expect("tagged session exists");
+                let window = session
+                    .window_at(window_index)
+                    .expect("tagged window exists");
+                ModeTreeAction::window_tree_target(
+                    session_name.clone(),
+                    session.id(),
+                    window_index,
+                    window.id(),
+                    state
+                        .window_link_occurrence_id(session_name, window_index)
+                        .expect("tagged window occurrence exists"),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    handler
+        .perform_tree_kill_actions(std::process::id(), actions)
+        .await
+        .expect("duplicate linked aliases are one stable kill target");
+
+    let state = handler.state.lock().await;
+    let alpha_session = state
+        .sessions
+        .session(&alpha)
+        .expect("alpha keeps window one");
+    assert!(alpha_session.window_at(0).is_none());
+    assert!(alpha_session.window_at(1).is_some());
+    let gamma_session = state
+        .sessions
+        .session(&gamma)
+        .expect("gamma keeps window one");
+    assert!(gamma_session.window_at(0).is_none());
+    assert!(gamma_session.window_at(1).is_some());
+    let beta_session = state
+        .sessions
+        .session(&beta)
+        .expect("beta keeps window zero");
+    assert!(beta_session.window_at(0).is_some());
+    assert!(beta_session.window_at(1).is_none());
+}
+
+#[tokio::test]
 async fn choose_tree_stale_session_action_fails_closed_after_name_reuse() {
     let handler = RequestHandler::new();
     let alpha = SessionName::new("choose-tree-session-aba").expect("valid session");

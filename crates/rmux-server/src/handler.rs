@@ -202,6 +202,7 @@ pub(crate) struct RequestHandler {
     active_control: Arc<Mutex<ActiveControlState>>,
     silence_timers: Arc<StdMutex<HashMap<WindowTarget, alert_support::SilenceTimerState>>>,
     pane_alert_coalescer: Arc<StdMutex<alert_support::PaneAlertCoalescer>>,
+    pane_alert_dispatch: Arc<Mutex<()>>,
     prompt_history: Arc<Mutex<prompt_support::PromptHistoryStore>>,
     wait_for: Arc<StdMutex<WaitForStore>>,
     hook_events: broadcast::Sender<QueuedLifecycleEvent>,
@@ -283,6 +284,7 @@ impl Clone for RequestHandler {
             active_control: self.active_control.clone(),
             silence_timers: self.silence_timers.clone(),
             pane_alert_coalescer: self.pane_alert_coalescer.clone(),
+            pane_alert_dispatch: self.pane_alert_dispatch.clone(),
             prompt_history: self.prompt_history.clone(),
             wait_for: self.wait_for.clone(),
             hook_events: self.hook_events.clone(),
@@ -353,6 +355,7 @@ pub(crate) struct WeakRequestHandler {
     active_control: Weak<Mutex<ActiveControlState>>,
     silence_timers: Weak<StdMutex<HashMap<WindowTarget, alert_support::SilenceTimerState>>>,
     pane_alert_coalescer: Weak<StdMutex<alert_support::PaneAlertCoalescer>>,
+    pane_alert_dispatch: Weak<Mutex<()>>,
     prompt_history: Weak<Mutex<prompt_support::PromptHistoryStore>>,
     wait_for: Weak<StdMutex<WaitForStore>>,
     hook_events: broadcast::Sender<QueuedLifecycleEvent>,
@@ -399,6 +402,7 @@ impl WeakRequestHandler {
             active_control: self.active_control.upgrade()?,
             silence_timers: self.silence_timers.upgrade()?,
             pane_alert_coalescer: self.pane_alert_coalescer.upgrade()?,
+            pane_alert_dispatch: self.pane_alert_dispatch.upgrade()?,
             prompt_history: self.prompt_history.upgrade()?,
             wait_for: self.wait_for.upgrade()?,
             hook_events: self.hook_events.clone(),
@@ -523,6 +527,7 @@ struct PaneOptionJournalPause {
 #[cfg(test)]
 #[derive(Debug, Default)]
 struct PaneExitCommitPause {
+    output_drain_started: tokio::sync::Notify,
     reached: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
@@ -664,6 +669,7 @@ impl RequestHandler {
             pane_alert_coalescer: Arc::new(StdMutex::new(
                 alert_support::PaneAlertCoalescer::default(),
             )),
+            pane_alert_dispatch: Arc::new(Mutex::new(())),
             prompt_history: Arc::new(Mutex::new(prompt_support::PromptHistoryStore::default())),
             wait_for: Arc::new(StdMutex::new(WaitForStore::default())),
             hook_events,
@@ -742,6 +748,7 @@ impl RequestHandler {
             active_control: Arc::downgrade(&self.active_control),
             silence_timers: Arc::downgrade(&self.silence_timers),
             pane_alert_coalescer: Arc::downgrade(&self.pane_alert_coalescer),
+            pane_alert_dispatch: Arc::downgrade(&self.pane_alert_dispatch),
             prompt_history: Arc::downgrade(&self.prompt_history),
             wait_for: Arc::downgrade(&self.wait_for),
             hook_events: self.hook_events.clone(),
@@ -1126,6 +1133,21 @@ impl RequestHandler {
             .expect("pane exit commit pause") = Some(pause.clone());
         pause
     }
+
+    #[cfg(test)]
+    fn notify_pane_exit_output_drain_started(&self) {
+        let pause = self
+            .pane_exit_commit_pause
+            .lock()
+            .expect("pane exit commit pause")
+            .clone();
+        if let Some(pause) = pause {
+            pause.output_drain_started.notify_one();
+        }
+    }
+
+    #[cfg(not(test))]
+    fn notify_pane_exit_output_drain_started(&self) {}
 
     #[cfg(test)]
     async fn pause_after_pane_exit_commit(&self) {

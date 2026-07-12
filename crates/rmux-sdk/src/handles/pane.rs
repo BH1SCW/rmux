@@ -207,6 +207,17 @@ impl Pane {
         }
     }
 
+    pub(crate) async fn resolved_proto_target_ref(
+        &self,
+    ) -> Result<Option<rmux_proto::PaneTargetRef>> {
+        if self.stable_id.is_some() {
+            return Ok(Some(self.proto_target_ref()));
+        }
+        Ok(self.id().await?.map(|pane_id| {
+            rmux_proto::PaneTargetRef::by_id(self.target.session_name.clone(), pane_id)
+        }))
+    }
+
     pub(crate) const fn is_stable_id(&self) -> bool {
         self.stable_id.is_some()
     }

@@ -16,7 +16,7 @@ use rmux_proto::{
 };
 use rmux_sdk::{
     EnsureSession, PaneProcessState, PaneRef, PaneSnapshot, PaneStateEvent, PaneStateEventsOptions,
-    RmuxBuilder, SessionName,
+    RmuxBuilder, RmuxError, SessionName,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -80,6 +80,24 @@ async fn pane_id_info_and_snapshot_resolve_through_daemon_for_live_and_stale_slo
     let stale_snapshot = stale.snapshot().await?;
     assert_eq!(stale_snapshot, PaneSnapshot::default());
     assert_eq!(stale_snapshot.revision, 0);
+    assert!(
+        stale.foreground_state_with_revision().await?.is_none(),
+        "a stale slot must not fall back to a raw protocol slot for foreground state"
+    );
+    let stale_events_error = match stale.state_events(PaneStateEventsOptions::default()).await {
+        Ok(_) => return Err("a stale slot unexpectedly opened a pane-state stream".into()),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(
+            &stale_events_error,
+            RmuxError::Protocol {
+                source: rmux_proto::RmuxError::InvalidTarget { .. },
+                ..
+            }
+        ),
+        "a stale slot must fail closed before subscribing: {stale_events_error}"
+    );
 
     let stale_pane_in_window = session.pane(0, 99);
     assert_eq!(stale_pane_in_window.id().await?, None);
@@ -878,11 +896,46 @@ async fn issue_94_slot_handles_resolve_visible_indexes_under_base_index_one() ->
         "visible slot snapshot must be live, got revision {}",
         snap.revision
     );
+    let foreground = visible.foreground_state_with_revision().await?;
+    assert!(
+        foreground.is_some(),
+        "visible slot foreground query must resolve through its stable pane id"
+    );
+    let mut events = visible
+        .state_events(PaneStateEventsOptions::default())
+        .await?;
+    let initial = tokio::time::timeout(Duration::from_secs(5), events.next()).await??;
+    assert!(
+        matches!(initial, Some(PaneStateEvent::Snapshot { .. })),
+        "visible slot state-events stream must open with a snapshot: {initial:?}"
+    );
 
     let raw = session.pane(0, 0);
     assert!(
         !raw.exists().await?,
         "raw slot (0, 0) must not exist under base-index 1"
+    );
+    assert!(
+        raw.foreground_state_with_revision().await?.is_none(),
+        "an invisible raw slot must not address the live base-index-adjusted pane"
+    );
+    let raw_events_error =
+        match raw.state_events(PaneStateEventsOptions::default()).await {
+            Ok(_) => return Err(
+                "an invisible raw slot unexpectedly opened a pane-state stream under base-index 1"
+                    .into(),
+            ),
+            Err(error) => error,
+        };
+    assert!(
+        matches!(
+            &raw_events_error,
+            RmuxError::Protocol {
+                source: rmux_proto::RmuxError::InvalidTarget { .. },
+                ..
+            }
+        ),
+        "an invisible raw slot must fail closed before subscribing: {raw_events_error}"
     );
 
     harness.finish().await

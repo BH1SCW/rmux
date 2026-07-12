@@ -59,14 +59,17 @@ fn changed_active_window_ids(
     previous: &HashMap<SessionName, rmux_proto::WindowId>,
     state: &HandlerState,
 ) -> Vec<rmux_proto::WindowId> {
-    let mut changed = state
-        .sessions
-        .iter()
-        .filter_map(|(session_name, session)| {
-            let active_window_id = session.window().id();
-            (previous.get(session_name) != Some(&active_window_id)).then_some(active_window_id)
-        })
-        .collect::<Vec<_>>();
+    let mut changed = Vec::new();
+    for (session_name, session) in state.sessions.iter() {
+        let active_window_id = session.window().id();
+        let previous_window_id = previous.get(session_name).copied();
+        if previous_window_id != Some(active_window_id) {
+            changed.push(active_window_id);
+            if let Some(previous_window_id) = previous_window_id {
+                changed.push(previous_window_id);
+            }
+        }
+    }
     changed.sort_by_key(|window_id| window_id.as_u32());
     changed.dedup();
     changed
@@ -666,7 +669,8 @@ impl RequestHandler {
             linked_event,
         ) = {
             let mut state = self.state.lock().await;
-            let resize_window_ids = [
+            let active_window_ids_before = active_window_ids_by_session(&state);
+            let mut resize_window_ids = [
                 state
                     .sessions
                     .session(request.source.session_name())
@@ -685,6 +689,10 @@ impl RequestHandler {
                 self.plan_silence_timer_deadline_fanout_locked(&state, &request.source);
             match state.link_window(request.clone()) {
                 Ok(result) => {
+                    resize_window_ids
+                        .extend(changed_active_window_ids(&active_window_ids_before, &state));
+                    resize_window_ids.sort_by_key(|window_id| window_id.as_u32());
+                    resize_window_ids.dedup();
                     let destination_timer_sessions = state
                         .sessions
                         .session_group_members(result.response.target.session_name());

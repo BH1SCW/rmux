@@ -26,7 +26,6 @@ enum PaneExitPlan {
         target: PaneTarget,
         prepare_dead: bool,
         pane_event: super::super::QueuedLifecycleEvent,
-        output: ExitedPaneOutput,
     },
     RemovePane {
         runtime_session_name: rmux_proto::SessionName,
@@ -68,14 +67,14 @@ impl ExitedPaneOutput {
         Self { receiver, sender }
     }
 
-    async fn ensure_eof(self, generation: Option<u64>, output_eof_published: bool) {
+    async fn ensure_eof(&mut self, generation: Option<u64>, output_eof_published: bool) {
         if output_eof_published {
             return;
         }
-        if wait_for_pane_output_eof(self.receiver).await {
+        if wait_for_pane_output_eof(self.receiver.take()).await {
             return;
         }
-        if let Some(sender) = self.sender {
+        if let Some(sender) = self.sender.as_ref() {
             let _ = sender.send_for_generation(generation, Vec::new());
         }
     }
@@ -107,6 +106,30 @@ impl RequestHandler {
     }
 
     pub(in crate::handler) async fn handle_pane_exit_event(&self, event: PaneExitEvent) {
+        // On Windows the child watcher may report exit before the ConPTY reader
+        // publishes its final bytes. Wait for that publication before draining
+        // coalesced alerts, otherwise a trailing OSC 52 can be queued after the
+        // pane has already been removed and will be discarded by the timer.
+        let mut output = {
+            let state = self.state.lock().await;
+            let Some(runtime_session_name) = state.resolve_pane_event_runtime_session(
+                &event.session_name,
+                event.pane_id,
+                event.generation,
+            ) else {
+                return;
+            };
+            ExitedPaneOutput::capture(&state, &runtime_session_name, event.pane_id)
+        };
+        if !event.output_eof_published() {
+            self.notify_pane_exit_output_drain_started();
+        }
+        output
+            .ensure_eof(event.generation, event.output_eof_published())
+            .await;
+        self.flush_pending_pane_alert_for_exit(event.pane_id, event.generation)
+            .await;
+        let mut output = Some(output);
         let mut attempts = 0;
         let plan = loop {
             let plan = {
@@ -124,8 +147,6 @@ impl RequestHandler {
                     return;
                 };
                 let was_dead = state.pane_is_dead(target.session_name(), event.pane_id);
-                let output =
-                    ExitedPaneOutput::capture(&state, &runtime_session_name, event.pane_id);
                 let metadata =
                     match state.observe_runtime_pane_exit(&runtime_session_name, event.pane_id) {
                         Ok(Some(metadata)) => Some(metadata),
@@ -158,7 +179,6 @@ impl RequestHandler {
                             target,
                             prepare_dead: !was_dead,
                             pane_event,
-                            output,
                         })
                     } else {
                         let Some(session) = state.sessions.session(target.session_name()) else {
@@ -258,7 +278,9 @@ impl RequestHandler {
                                 removed_pane_ids: vec![event.pane_id],
                                 pane_event,
                                 lifecycle_events,
-                                output,
+                                output: output
+                                    .take()
+                                    .expect("pane exit output is consumed by one committed plan"),
                             })
                         } else {
                             let timer_mutation =
@@ -312,7 +334,9 @@ impl RequestHandler {
                                         removed_pane_ids: result.removed_pane_ids,
                                         pane_event,
                                         lifecycle_events,
-                                        output,
+                                        output: output.take().expect(
+                                            "pane exit output is consumed by one committed plan",
+                                        ),
                                     })
                                 }
                                 Err(error) => {
@@ -354,11 +378,7 @@ impl RequestHandler {
                 target,
                 prepare_dead,
                 pane_event,
-                output,
             } => {
-                output
-                    .ensure_eof(event.generation, event.output_eof_published())
-                    .await;
                 if prepare_dead {
                     self.prepare_kept_dead_pane_transcript(
                         &runtime_session_name,
@@ -415,9 +435,6 @@ impl RequestHandler {
                     &target,
                     &output,
                 );
-                output
-                    .ensure_eof(event.generation, event.output_eof_published())
-                    .await;
                 self.forget_pane_snapshot_coalescers(&removed_pane_ids);
                 self.cleanup_exited_pane_output_subscription(&runtime_session_name, event.pane_id)
                     .await;
@@ -493,9 +510,6 @@ impl RequestHandler {
                     session_name.clone(),
                     session_id,
                 )));
-                output
-                    .ensure_eof(event.generation, event.output_eof_published())
-                    .await;
                 self.forget_pane_snapshot_coalescers(&removed_pane_ids);
                 self.cleanup_exited_pane_output_subscription(&runtime_session_name, event.pane_id)
                     .await;
@@ -774,7 +788,7 @@ mod tests {
             .expect("matching generation should accept EOF marker");
 
         let receiver = sender.subscribe();
-        let output = ExitedPaneOutput {
+        let mut output = ExitedPaneOutput {
             receiver: Some(receiver),
             sender: Some(sender),
         };

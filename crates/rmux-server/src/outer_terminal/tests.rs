@@ -232,7 +232,7 @@ fn active_pane_mouse_tracking_enables_outer_mouse_with_mouse_option_off() {
             utf8: true,
         }),
     )
-    .with_active_pane_mouse_tracking(true);
+    .with_active_pane_mouse_mode(rmux_core::input::mode::MODE_MOUSE_BUTTON);
 
     let start = String::from_utf8(terminal.attach_start_sequence()).expect("utf8");
     assert!(
@@ -251,7 +251,7 @@ fn without_option_or_pane_tracking_outer_mouse_stays_disabled() {
             utf8: true,
         }),
     )
-    .with_active_pane_mouse_tracking(false);
+    .with_active_pane_mouse_mode(0);
 
     let start = String::from_utf8(terminal.attach_start_sequence()).expect("utf8");
     assert!(
@@ -273,13 +273,13 @@ fn transition_disables_outer_mouse_when_the_pane_stops_tracking() {
         Some(&session_name("alpha")),
         context(),
     )
-    .with_active_pane_mouse_tracking(true);
+    .with_active_pane_mouse_mode(rmux_core::input::mode::MODE_MOUSE_BUTTON);
     let idle = OuterTerminal::resolve_for_session(
         &OptionStore::new(),
         Some(&session_name("alpha")),
         context(),
     )
-    .with_active_pane_mouse_tracking(false);
+    .with_active_pane_mouse_mode(0);
 
     let enable = String::from_utf8(tracking.transition_sequence_from(&idle)).expect("utf8");
     assert!(
@@ -291,6 +291,26 @@ fn transition_disables_outer_mouse_when_the_pane_stops_tracking() {
         disable.contains(MOUSE_DISABLE_SEQUENCE),
         "pane resetting its tracking mode must disable outer mouse on refresh"
     );
+}
+
+#[test]
+fn active_pane_all_motion_tracking_preserves_decset_1003() {
+    let terminal = OuterTerminal::resolve_for_session(
+        &OptionStore::new(),
+        Some(&session_name("alpha")),
+        OuterTerminalContext::default().with_client_terminal(&ClientTerminalContext {
+            terminal_features: vec!["mouse".to_owned()],
+            utf8: true,
+        }),
+    )
+    .with_active_pane_mouse_mode(rmux_core::input::mode::MODE_MOUSE_ALL);
+
+    let start = String::from_utf8(terminal.attach_start_sequence()).expect("utf8");
+    assert!(start.contains("\u{1b}[?1003h"));
+    assert!(!start.contains("\u{1b}[?1002h"));
+
+    let stop = String::from_utf8(terminal.attach_stop_sequence()).expect("utf8");
+    assert!(stop.contains("\u{1b}[?1003l"));
 }
 
 #[test]

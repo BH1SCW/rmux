@@ -1405,6 +1405,104 @@ async fn inbound_osc52_write_creates_paste_buffer_under_set_clipboard_on() {
 }
 
 #[tokio::test]
+async fn inbound_osc52_before_last_pane_eof_keeps_buffer_and_hook() {
+    let handler = RequestHandler::new();
+    let session = create_quiet_session(&handler, "osc52-before-eof").await;
+    let _keeper = create_quiet_session(&handler, "osc52-before-eof-keeper").await;
+    set_server_option_by_name(&handler, "set-clipboard", "on").await;
+    set_global_hook(
+        &handler,
+        HookName::PaneSetClipboard,
+        "set-buffer -b final-clipboard-hook fired",
+    )
+    .await;
+    let lifecycle_events = handler
+        .take_lifecycle_dispatch_receiver()
+        .expect("test owns the lifecycle dispatch receiver");
+    let (hook_shutdown, hook_shutdown_rx) = tokio::sync::oneshot::channel();
+    let hook_handler = handler.clone();
+    let hook_task = tokio::spawn(async move {
+        hook_handler
+            .consume_lifecycle_hooks(lifecycle_events, hook_shutdown_rx)
+            .await;
+    });
+    let target = PaneTarget::with_window(session.clone(), 0, 0);
+    let (pane_id, generation, pane_output) = {
+        let state = handler.state.lock().await;
+        let pane_id = state
+            .sessions
+            .session(&session)
+            .and_then(|session| session.window_at(0))
+            .and_then(|window| window.pane(0).map(|pane| pane.id()))
+            .expect("window pane exists");
+        let generation = state.pane_output_generation(&session, pane_id);
+        let pane_output = state
+            .runtime_pane_output_drain_handles(&session, pane_id)
+            .1
+            .expect("pane output sender exists");
+        (pane_id, generation, pane_output)
+    };
+
+    {
+        let mut state = handler.state.lock().await;
+        state
+            .mark_pane_dead_without_exit_details(&target)
+            .expect("mark last pane naturally exited");
+    }
+    let pause = handler.install_pane_exit_commit_pause();
+    let exit_handler = handler.clone();
+    let exit_session = session.clone();
+    let exit_task = tokio::spawn(async move {
+        exit_handler
+            .handle_pane_exit_event(crate::pane_io::PaneExitEvent::eof_pending(
+                exit_session,
+                pane_id,
+                Some(generation),
+            ))
+            .await;
+    });
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        pause.output_drain_started.notified(),
+    )
+    .await
+    .expect("pane exit waits for pending output before alert flush");
+
+    handler.pane_alert_callback()(crate::pane_io::PaneAlertEvent {
+        session_name: session.clone(),
+        pane_id,
+        bell_count: 0,
+        title_changed: false,
+        title_change: None,
+        clipboard_set: true,
+        clipboard_writes: vec![b"hello-before-eof".to_vec()],
+        queue_activity_alert: false,
+        generation: Some(generation),
+    });
+    let _ = pane_output.send_for_generation(Some(generation), Vec::new());
+    tokio::time::timeout(Duration::from_secs(1), pause.reached.notified())
+        .await
+        .expect("pane exit commits after pending output is published");
+    pause.release.notify_one();
+    exit_task.await.expect("pane exit task joins");
+
+    wait_for_buffer(&handler, "buffer0", "hello-before-eof").await;
+    wait_for_buffer(&handler, "final-clipboard-hook", "fired").await;
+    assert!(handler
+        .state
+        .lock()
+        .await
+        .sessions
+        .session(&session)
+        .is_none());
+    let _ = hook_shutdown.send(());
+    tokio::time::timeout(Duration::from_secs(2), hook_task)
+        .await
+        .expect("lifecycle hook consumer stops")
+        .expect("lifecycle hook consumer joins");
+}
+
+#[tokio::test]
 async fn inbound_osc52_write_creates_no_buffer_without_set_clipboard_on() {
     // Under the `external` default tmux ignores an application's inbound OSC 52
     // entirely (input_osc_52 requires set-clipboard == 2), so no buffer appears.

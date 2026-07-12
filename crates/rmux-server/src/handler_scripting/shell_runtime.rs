@@ -1,3 +1,4 @@
+use std::future::Future;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 
@@ -7,6 +8,9 @@ use rmux_proto::{
     RunShellRequest, RunShellResponse, SessionName, Target,
 };
 
+use super::super::control_support::{
+    current_control_queue_identity, with_control_queue_identity, ControlClientIdentity,
+};
 #[cfg(windows)]
 use super::super::pane_support::format_references_pane_pid;
 use super::super::target_support::{pane_id_target, requester_environment_pane_id};
@@ -22,6 +26,19 @@ use super::targets::active_session_target;
 use crate::format_runtime::render_runtime_template;
 use crate::hook_runtime::current_hook_formats;
 use crate::terminal::{SessionBaseEnvironment, TerminalProfile};
+
+async fn with_background_control_identity<T, F>(
+    identity: Option<ControlClientIdentity>,
+    future: F,
+) -> T
+where
+    F: Future<Output = T>,
+{
+    match identity {
+        Some(identity) => with_control_queue_identity(identity, future).await,
+        None => future.await,
+    }
+}
 
 impl RequestHandler {
     pub(in crate::handler) async fn handle_run_shell(
@@ -62,6 +79,7 @@ impl RequestHandler {
             request.target = self.inherited_run_shell_target(requester_pid).await;
         }
         if request.background {
+            let control_identity = current_control_queue_identity(requester_pid);
             if let Some(delay_seconds) = request.delay_seconds {
                 if let Err(error) = run_shell_delay_duration(delay_seconds.as_secs_f64()) {
                     return Response::Error(ErrorResponse { error });
@@ -82,11 +100,14 @@ impl RequestHandler {
                         .run_shell_task(requester_pid, request, client_name)
                         .await;
                 };
-                if hook_context_active {
-                    crate::hook_runtime::with_hook_execution(hook_formats, task).await;
-                } else {
-                    task.await;
-                }
+                with_background_control_identity(control_identity, async move {
+                    if hook_context_active {
+                        crate::hook_runtime::with_hook_execution(hook_formats, task).await;
+                    } else {
+                        task.await;
+                    }
+                })
+                .await;
             }) {
                 return Response::Error(ErrorResponse { error });
             }
@@ -141,6 +162,7 @@ impl RequestHandler {
         client_name: Option<String>,
     ) -> Response {
         if request.background {
+            let control_identity = current_control_queue_identity(requester_pid);
             let can_write = self.requester_can_write(requester_pid).await;
             let detached_request_guard = self.begin_detached_request();
             let requester_access_guard =
@@ -156,11 +178,14 @@ impl RequestHandler {
                         .if_shell_task(requester_pid, request, client_name)
                         .await;
                 };
-                if hook_context_active {
-                    crate::hook_runtime::with_hook_execution(hook_formats, task).await;
-                } else {
-                    task.await;
-                }
+                with_background_control_identity(control_identity, async move {
+                    if hook_context_active {
+                        crate::hook_runtime::with_hook_execution(hook_formats, task).await;
+                    } else {
+                        task.await;
+                    }
+                })
+                .await;
             }) {
                 return Response::Error(ErrorResponse { error });
             }
@@ -520,6 +545,7 @@ impl RequestHandler {
         context: &QueueExecutionContext,
     ) -> Result<QueueCommandAction, RmuxError> {
         if command.background {
+            let control_identity = current_control_queue_identity(requester_pid);
             let can_write = self.requester_can_write(requester_pid).await;
             let detached_request_guard = self.begin_detached_request();
             let requester_access_guard =
@@ -537,11 +563,14 @@ impl RequestHandler {
                         .execute_queued_if_shell_background(requester_pid, command, context)
                         .await;
                 };
-                if hook_context_active {
-                    crate::hook_runtime::with_hook_execution(hook_formats, task).await;
-                } else {
-                    task.await;
-                }
+                with_background_control_identity(control_identity, async move {
+                    if hook_context_active {
+                        crate::hook_runtime::with_hook_execution(hook_formats, task).await;
+                    } else {
+                        task.await;
+                    }
+                })
+                .await;
             }) {
                 return Ok(QueueCommandAction::Normal {
                     output: None,

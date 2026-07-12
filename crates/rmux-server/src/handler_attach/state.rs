@@ -275,22 +275,6 @@ impl ActiveAttachState {
             .ok_or_else(|| rmux_proto::RmuxError::Server("attached client disappeared".to_owned()))
     }
 
-    pub(in crate::handler) fn attached_client_pids_for_session(
-        &self,
-        session_name: &rmux_proto::SessionName,
-        except_pid: Option<u32>,
-    ) -> Vec<u32> {
-        let mut pids = self
-            .by_pid
-            .iter()
-            .filter_map(|(pid, active)| {
-                (&active.session_name == session_name && except_pid != Some(*pid)).then_some(*pid)
-            })
-            .collect::<Vec<_>>();
-        pids.sort_unstable();
-        pids
-    }
-
     pub(in crate::handler) fn attached_client_pids_except(&self, except_pid: u32) -> Vec<u32> {
         let mut pids = self
             .by_pid

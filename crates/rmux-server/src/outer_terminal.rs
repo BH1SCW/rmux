@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use rmux_core::{
-    alternate_screen_enter_sequence, alternate_screen_exit_sequence, parse_colour, OptionStore,
-    Session,
+    alternate_screen_enter_sequence, alternate_screen_exit_sequence, input::mode, parse_colour,
+    OptionStore, Session,
 };
 #[cfg(test)]
 use rmux_core::{COLOUR_DEFAULT, COLOUR_FLAG_256, COLOUR_NONE, COLOUR_TERMINAL};
@@ -38,6 +38,29 @@ pub(crate) enum CursorScope {
     Pane,
     Prompt,
     CommandPrompt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+enum MouseTrackingMode {
+    #[default]
+    Off,
+    Standard,
+    Button,
+    All,
+}
+
+impl MouseTrackingMode {
+    fn from_pane_mode(mode_bits: u32) -> Self {
+        if mode_bits & mode::MODE_MOUSE_ALL != 0 {
+            Self::All
+        } else if mode_bits & mode::MODE_MOUSE_BUTTON != 0 {
+            Self::Button
+        } else if mode_bits & mode::MODE_MOUSE_STANDARD != 0 {
+            Self::Standard
+        } else {
+            Self::Off
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -128,7 +151,7 @@ pub(crate) struct OuterTerminal {
     supports_overline: bool,
     supports_usstyle: bool,
     supports_mouse: bool,
-    mouse_reporting_enabled: bool,
+    mouse_tracking_mode: MouseTrackingMode,
     ignore_function_keys: bool,
     no_bright: bool,
     bidi: bool,
@@ -405,35 +428,35 @@ impl OuterTerminal {
             .flatten()
     }
 
-    /// Folds the active pane's own mouse-tracking request into the outer
-    /// mouse decision. tmux parity (server_client_reset_state /
-    /// tty_update_mode): the outer terminal reports mouse when the `mouse`
-    /// option is on OR the active pane's application enabled a tracking mode
-    /// (?1000/?1002/?1003), so pane-driven tracking works with `mouse off` —
-    /// e.g. vim or htop over SSH without any rmux mouse configuration.
-    pub(crate) fn with_active_pane_mouse_tracking(mut self, pane_tracks_mouse: bool) -> Self {
-        self.mouse_reporting_enabled = self.mouse_reporting_enabled || pane_tracks_mouse;
+    /// Folds the active pane's exact mouse-tracking request into the outer
+    /// mouse decision. The `mouse` option requires button tracking, while an
+    /// application may request standard, button, or all-motion tracking. Keep
+    /// the strongest requested mode so DECSET 1003 is not degraded to 1002.
+    pub(crate) fn with_active_pane_mouse_mode(mut self, pane_mode_bits: u32) -> Self {
+        self.mouse_tracking_mode = self
+            .mouse_tracking_mode
+            .max(MouseTrackingMode::from_pane_mode(pane_mode_bits));
         self
     }
 
     fn mouse_sequence(&self) -> Option<String> {
-        // Enable in the same order tmux uses in tty_mouse_mode():
-        //   ?1006h  SGR extended coordinates
-        //   ?1000h  normal button tracking   ← must come before ?1002h
-        //   ?1002h  button-event tracking
-        //
-        // Some terminals (e.g. Termius) require ?1000h to be set before
-        // ?1002h; reversing the order causes them to fall back to sending
-        // cursor keys (ESC [ A / ESC [ B) for scroll instead of SGR mouse
-        // events, so WheelUpPane / WheelDownPane bindings never fire.
-        (self.supports_mouse && self.mouse_reporting_enabled)
-            .then_some("\x1b[?1006h\x1b[?1000h\x1b[?1002h".to_owned())
+        if !self.supports_mouse {
+            return None;
+        }
+        let sequence = match self.mouse_tracking_mode {
+            MouseTrackingMode::Off => return None,
+            MouseTrackingMode::Standard => "\x1b[?1006h\x1b[?1000h",
+            // Some terminals require 1000 before the stronger tracking mode.
+            MouseTrackingMode::Button => "\x1b[?1006h\x1b[?1000h\x1b[?1002h",
+            MouseTrackingMode::All => "\x1b[?1006h\x1b[?1000h\x1b[?1003h",
+        };
+        Some(sequence.to_owned())
     }
 
     fn disable_mouse_sequence(&self) -> Option<String> {
         // Disable in reverse order.
         self.supports_mouse
-            .then_some("\x1b[?1002l\x1b[?1000l\x1b[?1006l".to_owned())
+            .then_some("\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1006l".to_owned())
     }
 
     fn extkeys_sequence(&self) -> Option<String> {

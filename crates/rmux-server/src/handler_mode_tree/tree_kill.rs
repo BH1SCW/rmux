@@ -1,4 +1,5 @@
 use std::cmp::Reverse;
+use std::collections::BTreeSet;
 
 use rmux_proto::{
     KillSessionRequest, KillWindowRequest, PaneKillRequest, PaneTargetRef, Request, Response,
@@ -76,6 +77,10 @@ impl RequestHandler {
         mut actions: Vec<ModeTreeAction>,
     ) -> Result<(), RmuxError> {
         actions.sort_by_key(tree_kill_sort_key);
+        let mut stable_targets = BTreeSet::new();
+        actions.retain(|action| {
+            tree_kill_stable_identity(action).is_none_or(|identity| stable_targets.insert(identity))
+        });
         for action in actions {
             let response = match action {
                 ModeTreeAction::TreeTarget {
@@ -190,6 +195,25 @@ impl RequestHandler {
         request: Request,
     ) -> Response {
         dispatch_with_expected_window_occurrence_identity(self, attach_pid, identity, request).await
+    }
+}
+
+fn tree_kill_stable_identity(action: &ModeTreeAction) -> Option<(u8, u32)> {
+    match action {
+        ModeTreeAction::TreeTarget {
+            pane_id: Some(pane_id),
+            ..
+        } => Some((0, pane_id.as_u32())),
+        ModeTreeAction::TreeTarget {
+            window_id: Some(window_id),
+            ..
+        } => Some((1, window_id.as_u32())),
+        ModeTreeAction::TreeTarget { session_id, .. } => Some((2, session_id.as_u32())),
+        ModeTreeAction::None
+        | ModeTreeAction::Buffer { .. }
+        | ModeTreeAction::Client { .. }
+        | ModeTreeAction::CustomizeOption { .. }
+        | ModeTreeAction::CustomizeKey { .. } => None,
     }
 }
 

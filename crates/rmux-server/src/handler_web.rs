@@ -186,6 +186,7 @@ impl RequestHandler {
     ) -> Result<WebShareStream, RmuxError> {
         match access.target().clone() {
             WebShareTarget::Pane(target) => {
+                let session_id = target.session_id();
                 let target = self.stable_web_target(&target).await?;
                 let (snapshot, output) = self.web_resnapshot(&target).await?;
                 let revoke_rx = access.revoke_receiver();
@@ -194,6 +195,7 @@ impl RequestHandler {
                     output,
                     revoke_rx,
                     snapshot,
+                    session_id,
                     target,
                 })))
             }
@@ -974,9 +976,31 @@ impl RequestHandler {
         Ok(PaneTargetRef::by_id(target.session_name().clone(), pane_id))
     }
 
+    #[cfg(test)]
     pub(crate) async fn web_target_alive(&self, target: &PaneTargetRef) -> bool {
         let state = self.state.lock().await;
         resolve_pane_target_ref(&state, target).is_ok()
+    }
+
+    pub(crate) async fn current_web_pane_target(
+        &self,
+        session_id: SessionId,
+        target: &PaneTargetRef,
+    ) -> Result<PaneTargetRef, RmuxError> {
+        let pane_id = target.pane_id().ok_or_else(|| {
+            RmuxError::Server("web pane stream lost its stable pane id".to_owned())
+        })?;
+        let state = self.state.lock().await;
+        let session = state
+            .sessions
+            .session_by_id(session_id)
+            .ok_or_else(|| session_not_found_web(target.session_name()))?;
+        let current = PaneTargetRef::by_id(session.name().clone(), pane_id);
+        let resolved = resolve_pane_target_ref(&state, &current)?;
+        Ok(PaneTargetRef::by_id(
+            resolved.session_name().clone(),
+            pane_id,
+        ))
     }
 
     pub(crate) async fn web_session_alive(&self, session_target: &WebSessionTarget) -> bool {

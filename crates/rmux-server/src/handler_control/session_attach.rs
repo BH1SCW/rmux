@@ -74,6 +74,7 @@ impl RequestHandler {
                 control_identity.control_id(),
                 session_name.clone(),
                 session_id,
+                None,
             )
             .await
             .is_err()

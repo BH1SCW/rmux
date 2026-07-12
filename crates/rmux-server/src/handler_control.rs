@@ -8,7 +8,7 @@ use rmux_os::identity::UserIdentity;
 use rmux_proto::SessionId;
 use tokio::sync::mpsc;
 
-use super::{QueuedLifecycleEvent, RequestHandler};
+use super::{client_support::SwitchTargetSelection, QueuedLifecycleEvent, RequestHandler};
 use crate::control::{ControlClientFlags, ControlModeUpgrade, ControlServerEvent};
 use crate::control_notifications::{collect_control_notifications, ControlClientSnapshot};
 use crate::handler_support::{ambiguous_attached_client, attached_client_required};
@@ -495,8 +495,7 @@ impl RequestHandler {
             next_session_name,
             None,
             None,
-            false,
-            "control session",
+            None,
         )
         .await
     }
@@ -513,8 +512,7 @@ impl RequestHandler {
             Some(next_session_name),
             Some(expected_session_id),
             None,
-            false,
-            "control session",
+            None,
         )
         .await
     }
@@ -525,14 +523,14 @@ impl RequestHandler {
         expected_control_id: u64,
         next_session_name: rmux_proto::SessionName,
         expected_session_id: SessionId,
+        target_selection: Option<SwitchTargetSelection>,
     ) -> Result<Option<rmux_proto::SessionName>, rmux_proto::RmuxError> {
         self.set_control_session_with_expected_identity(
             requester_pid,
             Some(next_session_name),
             Some(expected_session_id),
             Some(expected_control_id),
-            true,
-            "switch-client",
+            target_selection,
         )
         .await
     }
@@ -543,9 +541,15 @@ impl RequestHandler {
         next_session_name: Option<rmux_proto::SessionName>,
         expected_session_id: Option<SessionId>,
         expected_control_id: Option<u64>,
-        touch_attached: bool,
-        command_name: &str,
+        target_selection: Option<SwitchTargetSelection>,
     ) -> Result<Option<rmux_proto::SessionName>, rmux_proto::RmuxError> {
+        let exact_client_identity = expected_control_id.is_some();
+        let command_name = if exact_client_identity {
+            "switch-client"
+        } else {
+            "control session"
+        };
+        let touch_attached = exact_client_identity;
         let queued_control_id =
             current_control_queue_identity(requester_pid).map(ControlClientIdentity::control_id);
         if expected_control_id
@@ -583,11 +587,24 @@ impl RequestHandler {
         {
             return Err(attached_client_required(command_name));
         }
+        if let Some(selection) = target_selection.as_ref() {
+            let session_name = next_session_name
+                .as_ref()
+                .expect("a switch target selection carries a session");
+            let session_id = next_session_id
+                .expect("a switch target selection carries a stable session identity");
+            selection.validate_for_session_identity(&state, session_name, session_id)?;
+        }
         let (previous, delivered) =
             update_control_session(active, next_session_name.clone(), next_session_id);
         if !delivered {
             active_control.by_pid.remove(&requester_pid);
             return Err(attached_client_required(command_name));
+        }
+        if let Some(selection) = target_selection.as_ref() {
+            selection
+                .apply_to_state(&mut state)
+                .expect("prevalidated switch selection remains applicable while locked");
         }
         if touch_attached {
             let session_name = next_session_name

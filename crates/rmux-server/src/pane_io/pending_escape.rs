@@ -39,6 +39,7 @@ fn is_unterminated_consumed_osc(input: &[u8]) -> bool {
 #[derive(Debug, Default)]
 pub(super) struct PendingEscapeFlush {
     deadline: Option<Instant>,
+    unterminated_len: Option<usize>,
 }
 
 impl PendingEscapeFlush {
@@ -48,17 +49,22 @@ impl PendingEscapeFlush {
 
     pub(super) fn clear(&mut self) {
         self.deadline = None;
+        self.unterminated_len = None;
     }
 
     pub(super) fn sync(&mut self, pending_input: &[u8], escape_time: Duration) {
         if is_unterminated_consumed_osc(pending_input) {
-            // Most likely a streaming terminal response: re-arm on every new
-            // fragment so a live response is never flushed mid-body, while an
-            // abandoned prefix (Alt+] followed by typed body bytes) still
-            // flushes once input has stopped for escape_time.
-            self.deadline = Some(Instant::now() + escape_time);
+            // Most likely a streaming terminal response: re-arm only when a
+            // new fragment extends the retained input. Output-only wakeups
+            // must not postpone an abandoned prefix indefinitely.
+            if self.unterminated_len != Some(pending_input.len()) {
+                self.deadline = Some(Instant::now() + escape_time);
+                self.unterminated_len = Some(pending_input.len());
+            }
             return;
         }
+
+        self.unterminated_len = None;
 
         if !is_ambiguous_escape_prefix(pending_input) {
             self.clear();
@@ -101,7 +107,7 @@ mod tests {
     }
 
     #[test]
-    fn unterminated_consumed_osc_keeps_the_deadline_armed_and_rearms_per_fragment() {
+    fn unterminated_consumed_osc_rearms_only_when_input_grows() {
         // A full consumed-OSC prefix without a terminator previously cleared
         // the deadline while the decoder kept retaining the buffer, so a typed
         // `M-] 5 2 ;` left the attach input swallowed forever. The deadline
@@ -121,6 +127,13 @@ mod tests {
         assert!(
             rearmed >= armed,
             "new body fragments must push the deadline forward"
+        );
+
+        flush.sync(b"\x1b]52;c;AAAA", Duration::from_millis(1));
+        assert_eq!(
+            flush.deadline(),
+            Some(rearmed),
+            "output-only wakeups must not postpone an unchanged pending OSC"
         );
 
         flush.sync(b"", Duration::from_millis(500));

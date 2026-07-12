@@ -100,14 +100,12 @@ impl RequestHandler {
             let pending_alerts = Arc::clone(&pending_alerts);
             runtime.spawn(async move {
                 tokio::time::sleep(PANE_ALERT_COALESCE_DELAY).await;
-                let events = {
-                    let mut pending_alerts = pending_alerts
-                        .lock()
-                        .expect("pane alert coalescer mutex must not be poisoned");
-                    pending_alerts.take_pending()
-                };
+                let _dispatch = handler.pane_alert_dispatch.lock().await;
+                let prepared_events = handler
+                    .take_and_prepare_pending_pane_alert_events(&pending_alerts)
+                    .await;
                 let inactive_output_refreshes = handler
-                    .handle_pane_alert_events_deferred_refresh(events)
+                    .apply_prepared_pane_alert_events(prepared_events)
                     .await;
                 for session_name in inactive_output_refreshes {
                     handler.refresh_attached_session(&session_name).await;
@@ -126,6 +124,7 @@ impl RequestHandler {
         }
     }
 
+    #[cfg(test)]
     async fn handle_pane_alert_events_deferred_refresh(
         &self,
         events: Vec<PaneAlertEvent>,
@@ -139,9 +138,70 @@ impl RequestHandler {
         self.apply_prepared_pane_alert_events(prepared_events).await
     }
 
+    async fn take_and_prepare_pending_pane_alert_events(
+        &self,
+        pending_alerts: &std::sync::Mutex<super::pane_alert_coalescer::PaneAlertCoalescer>,
+    ) -> Vec<PreparedPaneAlertEvent> {
+        // Take the state lock before removing coalesced events. Pane exit uses
+        // the same ordering, so an event is either prepared against the live
+        // pane here or drained into the exit transaction before removal.
+        let mut state = self.state.lock().await;
+        let events = pending_alerts
+            .lock()
+            .expect("pane alert coalescer mutex must not be poisoned")
+            .take_pending();
+        events
+            .into_iter()
+            .filter_map(|event| self.prepare_pane_alert_event_locked(&mut state, event))
+            .collect()
+    }
+
+    pub(in crate::handler) async fn flush_pending_pane_alert_for_exit(
+        &self,
+        pane_id: PaneId,
+        generation: Option<u64>,
+    ) {
+        let _dispatch = self.pane_alert_dispatch.lock().await;
+        let prepared = {
+            let mut state = self.state.lock().await;
+            let pending = self
+                .pane_alert_coalescer
+                .lock()
+                .expect("pane alert coalescer mutex must not be poisoned")
+                .take_for_pane_generation(pane_id, generation);
+            pending.and_then(|event| self.prepare_pane_alert_event_locked(&mut state, event))
+        };
+        let Some(prepared) = prepared else {
+            return;
+        };
+        let refreshes = self
+            .apply_prepared_pane_alert_events_before_exit(vec![prepared])
+            .await;
+        for session_name in refreshes {
+            self.refresh_attached_session(&session_name).await;
+        }
+    }
+
     pub(in crate::handler) async fn apply_prepared_pane_alert_events(
         &self,
         prepared_events: Vec<PreparedPaneAlertEvent>,
+    ) -> HashSet<SessionName> {
+        self.apply_prepared_pane_alert_events_with_dispatch(prepared_events, false)
+            .await
+    }
+
+    async fn apply_prepared_pane_alert_events_before_exit(
+        &self,
+        prepared_events: Vec<PreparedPaneAlertEvent>,
+    ) -> HashSet<SessionName> {
+        self.apply_prepared_pane_alert_events_with_dispatch(prepared_events, true)
+            .await
+    }
+
+    async fn apply_prepared_pane_alert_events_with_dispatch(
+        &self,
+        prepared_events: Vec<PreparedPaneAlertEvent>,
+        wait_for_lifecycle_hooks: bool,
     ) -> HashSet<SessionName> {
         let mut inactive_refresh_session_ids = HashSet::new();
         let mut window_alerts = HashMap::<WindowId, PendingStableWindowAlert>::new();
@@ -153,7 +213,11 @@ impl RequestHandler {
                 let _ = self.store_buffer(None, content).await;
             }
             for lifecycle_event in prepared.lifecycle_events {
-                self.emit_prepared(lifecycle_event).await;
+                if wait_for_lifecycle_hooks {
+                    self.emit_prepared_and_wait(lifecycle_event).await;
+                } else {
+                    self.emit_prepared(lifecycle_event).await;
+                }
             }
             if let Some(flags) = prepared.alert_flags {
                 window_alerts
@@ -262,11 +326,20 @@ impl RequestHandler {
         inactive_output_refreshes
     }
 
+    #[cfg(test)]
     pub(in crate::handler) async fn prepare_pane_alert_event(
         &self,
         event: PaneAlertEvent,
     ) -> Option<PreparedPaneAlertEvent> {
         let mut state = self.state.lock().await;
+        self.prepare_pane_alert_event_locked(&mut state, event)
+    }
+
+    fn prepare_pane_alert_event_locked(
+        &self,
+        state: &mut crate::pane_terminals::HandlerState,
+        event: PaneAlertEvent,
+    ) -> Option<PreparedPaneAlertEvent> {
         let runtime_session_name = state.resolve_pane_event_runtime_session(
             &event.session_name,
             event.pane_id,
@@ -275,7 +348,7 @@ impl RequestHandler {
         let pane_target =
             state.pane_target_for_runtime_pane(&runtime_session_name, event.pane_id)?;
         let identity = StablePaneAlertIdentity::capture(
-            &state,
+            state,
             runtime_session_name,
             &pane_target,
             event.pane_id,
@@ -315,7 +388,7 @@ impl RequestHandler {
         let mut lifecycle_events = Vec::new();
         if event.title_changed {
             lifecycle_events.push(prepare_lifecycle_event(
-                &mut state,
+                state,
                 &LifecycleEvent::PaneTitleChanged {
                     target: pane_target.clone(),
                 },
@@ -323,7 +396,7 @@ impl RequestHandler {
         }
         if event.clipboard_set && set_clipboard_on {
             lifecycle_events.push(prepare_lifecycle_event(
-                &mut state,
+                state,
                 &LifecycleEvent::PaneSetClipboard {
                     target: pane_target,
                 },

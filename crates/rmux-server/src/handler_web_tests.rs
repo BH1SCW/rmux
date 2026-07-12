@@ -889,6 +889,45 @@ async fn renaming_session_rekeys_stable_pane_share() {
 }
 
 #[tokio::test]
+async fn open_pane_stream_follows_session_rename_by_stable_identity() {
+    let handler = RequestHandler::new();
+    let session_name = new_session(&handler, "web-pane-stream-old").await;
+    let renamed = SessionName::new("web-pane-stream-new").expect("valid session name");
+    let created = create_share(
+        &handler,
+        share_request(WebShareScope::Pane(
+            PaneTarget::new(session_name.clone(), 0).into(),
+        )),
+    )
+    .await;
+    let token = token_from_url(created.spectator_url.as_deref().expect("spectator URL"));
+    let stream = handler
+        .open_web_share(&token, None)
+        .await
+        .expect("pane stream opens before rename");
+    let WebShareStream::Pane(mut pane) = stream else {
+        panic!("expected pane stream");
+    };
+
+    let response = handler
+        .handle(Request::RenameSession(RenameSessionRequest {
+            target: session_name,
+            new_name: renamed.clone(),
+        }))
+        .await;
+    assert!(matches!(response, Response::RenameSession(_)));
+
+    let current = handler
+        .current_web_pane_target(pane.session_id(), pane.target())
+        .await
+        .expect("open stream resolves renamed session by id");
+    pane.set_target(current);
+    assert_eq!(pane.target().session_name(), &renamed);
+    assert!(handler.web_target_alive(pane.target()).await);
+    assert!(handler.web_resnapshot(pane.target()).await.is_ok());
+}
+
+#[tokio::test]
 async fn kill_session_on_expire_follows_renamed_session_id() {
     let handler = RequestHandler::new();
     let session_name = new_session(&handler, "websession-expiry").await;

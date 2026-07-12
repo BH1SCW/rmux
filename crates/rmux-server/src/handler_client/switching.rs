@@ -4,19 +4,17 @@ use std::time::Instant;
 use rmux_core::{TargetFindContext, TargetFindFlags, TargetFindType, UnresolvedTarget};
 use rmux_proto::request::{SwitchClientExt2Request, SwitchClientExt3Request};
 use rmux_proto::{
-    ErrorResponse, OptionName, Response, RmuxError, SessionId, SessionName, SwitchClientResponse,
-    Target,
+    ErrorResponse, OptionName, PaneTarget, Response, RmuxError, SessionId, SessionName,
+    SwitchClientResponse, Target, WindowTarget,
 };
 
 use crate::handler_support::{ambiguous_attached_client, attached_client_required};
 use crate::pane_io::AttachControl;
 use crate::pane_terminals::{session_not_found, HandlerState};
 
-#[cfg(feature = "web")]
-use super::super::attach_support::attach_render_target_for_session;
 use super::super::{
     active_session_target,
-    attach_support::attach_target_for_session,
+    attach_support::attach_target_for_session_switch,
     attached_client_matches_target, client_environment_snapshot,
     control_support::{current_control_queue_identity, ManagedClient},
     normalize_target_client, parse_session_sort_order, switch_client_target_find_type,
@@ -28,6 +26,88 @@ use super::super::{
 pub(super) struct SwitchSessionIdentity {
     pub(super) session_name: SessionName,
     pub(super) session_id: SessionId,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in crate::handler) enum SwitchTargetSelection {
+    Window(WindowTarget),
+    Pane { target: PaneTarget, zoom: bool },
+}
+
+impl SwitchTargetSelection {
+    pub(in crate::handler) fn session_name(&self) -> &SessionName {
+        match self {
+            Self::Window(target) => target.session_name(),
+            Self::Pane { target, .. } => target.session_name(),
+        }
+    }
+
+    pub(in crate::handler) fn validate_for_session_identity(
+        &self,
+        state: &HandlerState,
+        expected_session_name: &SessionName,
+        expected_session_id: SessionId,
+    ) -> Result<(), RmuxError> {
+        if self.session_name() != expected_session_name {
+            return Err(RmuxError::Server(
+                "switch target selection changed sessions before commit".to_owned(),
+            ));
+        }
+        let session = state
+            .sessions
+            .session(expected_session_name)
+            .filter(|session| session.id() == expected_session_id)
+            .ok_or_else(|| session_not_found(expected_session_name))?;
+        let mut preview = session.clone();
+        self.apply_to_session(&mut preview)
+    }
+
+    pub(in crate::handler) fn apply_to_state(
+        &self,
+        state: &mut HandlerState,
+    ) -> Result<(), RmuxError> {
+        let session_name = self.session_name().clone();
+        let session = state
+            .sessions
+            .session_mut(&session_name)
+            .ok_or_else(|| session_not_found(&session_name))?;
+        self.apply_to_session(session)
+    }
+
+    pub(in crate::handler) fn apply_to_session(
+        &self,
+        session: &mut rmux_core::Session,
+    ) -> Result<(), RmuxError> {
+        match self {
+            Self::Window(target) => session.select_window(target.window_index()),
+            Self::Pane { target, zoom } => {
+                let (was_zoomed, zoom_pane) = {
+                    let window = session.window_at(target.window_index()).ok_or_else(|| {
+                        RmuxError::invalid_target(
+                            target.to_string(),
+                            "window index does not exist in session",
+                        )
+                    })?;
+                    (window.is_zoomed(), window.active_pane_index())
+                };
+                if was_zoomed && *zoom {
+                    session.toggle_zoom_in_window(target.window_index(), zoom_pane)?;
+                }
+                session.select_window(target.window_index())?;
+                session.select_pane_in_window(target.window_index(), target.pane_index())?;
+                if was_zoomed && *zoom {
+                    session.toggle_zoom_in_window(target.window_index(), target.pane_index())?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ResolvedSwitchTarget {
+    session: SwitchSessionIdentity,
+    selection: Option<SwitchTargetSelection>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -276,9 +356,12 @@ impl RequestHandler {
                         });
                     };
                     active.last_session.clone().zip(active.last_session_id).map(
-                        |(session_name, session_id)| SwitchSessionIdentity {
-                            session_name,
-                            session_id,
+                        |(session_name, session_id)| ResolvedSwitchTarget {
+                            session: SwitchSessionIdentity {
+                                session_name,
+                                session_id,
+                            },
+                            selection: None,
                         },
                     )
                 }
@@ -307,9 +390,12 @@ impl RequestHandler {
                                 .session(session_name)
                                 .is_some_and(|session| session.id() == *session_id)
                         })
-                        .map(|(session_name, session_id)| SwitchSessionIdentity {
-                            session_name,
-                            session_id,
+                        .map(|(session_name, session_id)| ResolvedSwitchTarget {
+                            session: SwitchSessionIdentity {
+                                session_name,
+                                session_id,
+                            },
+                            selection: None,
                         })
                 }
             }
@@ -322,7 +408,10 @@ impl RequestHandler {
                 )
                 .await
             {
-                Ok(session_name) => session_name,
+                Ok(session_name) => session_name.map(|session| ResolvedSwitchTarget {
+                    session,
+                    selection: None,
+                }),
                 Err(error) => return Response::Error(ErrorResponse { error }),
             }
         } else {
@@ -331,13 +420,14 @@ impl RequestHandler {
 
         if let Some(target_session) = switch_target {
             #[cfg(test)]
-            pause_after_switch_target_identity_capture(&target_session.session_name).await;
-            let target_session_name = target_session.session_name.clone();
+            pause_after_switch_target_identity_capture(&target_session.session.session_name).await;
+            let target_session_name = target_session.session.session_name.clone();
             let response = self
                 .switch_managed_client_to_session_identity(
                     requester_pid,
                     client,
-                    target_session,
+                    target_session.session,
+                    target_session.selection,
                     request.skip_environment_update,
                 )
                 .await;
@@ -649,6 +739,7 @@ impl RequestHandler {
             requester_pid,
             client,
             target_session,
+            None,
             skip_environment_update,
         )
         .await
@@ -659,6 +750,7 @@ impl RequestHandler {
         requester_pid: u32,
         client: SwitchManagedClientIdentity,
         target_session: SwitchSessionIdentity,
+        target_selection: Option<SwitchTargetSelection>,
         skip_environment_update: bool,
     ) -> Response {
         let SwitchSessionIdentity {
@@ -735,36 +827,15 @@ impl RequestHandler {
                         {
                             return Err(RmuxError::SessionNotFound(session_name.to_string()));
                         }
-                        #[cfg(feature = "web")]
-                        let result = if render_stream {
-                            attach_render_target_for_session(
-                                state,
-                                &session_name,
-                                attached_count,
-                                &terminal_context,
-                                &self.socket_path(),
-                            )
-                        } else {
-                            attach_target_for_session(
-                                state,
-                                &session_name,
-                                attached_count,
-                                &terminal_context,
-                                &self.socket_path(),
-                            )
-                        };
-                        #[cfg(not(feature = "web"))]
-                        let result = {
-                            let _ = render_stream;
-                            attach_target_for_session(
-                                state,
-                                &session_name,
-                                attached_count,
-                                &terminal_context,
-                                &self.socket_path(),
-                            )
-                        };
-                        result
+                        attach_target_for_session_switch(
+                            state,
+                            &session_name,
+                            attached_count,
+                            &terminal_context,
+                            &self.socket_path(),
+                            render_stream,
+                            target_selection.as_ref(),
+                        )
                     })
                     .await
                 {
@@ -777,9 +848,9 @@ impl RequestHandler {
                         attach_pid,
                         attach_id,
                         AttachControl::switch(target),
-                        "switch-client",
                         session_name.clone(),
                         session_id,
+                        target_selection,
                     )
                     .await
                 {
@@ -805,6 +876,7 @@ impl RequestHandler {
                         control_id,
                         session_name.clone(),
                         session_id,
+                        target_selection,
                     )
                     .await
                 {
@@ -879,8 +951,9 @@ impl RequestHandler {
         flags: TargetFindFlags,
         zoom: bool,
     ) -> Result<SwitchSessionIdentity, RmuxError> {
-        self.apply_switch_target_inner(target, current_session, flags, zoom, None)
+        self.apply_switch_target_inner(target, current_session, flags, zoom, None, true)
             .await
+            .map(|resolved| resolved.session)
     }
 
     async fn apply_switch_target_for_client_identity(
@@ -890,8 +963,8 @@ impl RequestHandler {
         flags: TargetFindFlags,
         zoom: bool,
         client: SwitchManagedClientIdentity,
-    ) -> Result<SwitchSessionIdentity, RmuxError> {
-        self.apply_switch_target_inner(target, current_session, flags, zoom, Some(client))
+    ) -> Result<ResolvedSwitchTarget, RmuxError> {
+        self.apply_switch_target_inner(target, current_session, flags, zoom, Some(client), false)
             .await
     }
 
@@ -902,7 +975,8 @@ impl RequestHandler {
         flags: TargetFindFlags,
         zoom: bool,
         client: Option<SwitchManagedClientIdentity>,
-    ) -> Result<SwitchSessionIdentity, RmuxError> {
+        apply_selection: bool,
+    ) -> Result<ResolvedSwitchTarget, RmuxError> {
         let find_type = switch_client_target_find_type(target);
         self.with_switch_client_state(client, |state| {
             let current_target = match current_session {
@@ -946,50 +1020,33 @@ impl RequestHandler {
                 )));
             }
 
-            let session_name = match resolved {
-                Target::Session(session_name) => session_name,
-                Target::Window(target) => {
-                    let session = state
-                        .sessions
-                        .session_mut(target.session_name())
-                        .ok_or_else(|| session_not_found(target.session_name()))?;
-                    session.select_window(target.window_index())?;
-                    target.session_name().clone()
-                }
-                Target::Pane(target) => {
-                    let session = state
-                        .sessions
-                        .session_mut(target.session_name())
-                        .ok_or_else(|| session_not_found(target.session_name()))?;
-                    let (was_zoomed, zoom_pane) = {
-                        let window = session.window_at(target.window_index()).ok_or_else(|| {
-                            RmuxError::invalid_target(
-                                target.to_string(),
-                                "window index does not exist in session",
-                            )
-                        })?;
-                        (window.is_zoomed(), window.active_pane_index())
-                    };
-                    if was_zoomed && zoom {
-                        session.toggle_zoom_in_window(target.window_index(), zoom_pane)?;
-                    }
-                    session.select_window(target.window_index())?;
-                    session.select_pane_in_window(target.window_index(), target.pane_index())?;
-                    if was_zoomed && zoom {
-                        session
-                            .toggle_zoom_in_window(target.window_index(), target.pane_index())?;
-                    }
-                    target.session_name().clone()
-                }
+            let (session_name, selection) = match resolved {
+                Target::Session(session_name) => (session_name, None),
+                Target::Window(target) => (
+                    target.session_name().clone(),
+                    Some(SwitchTargetSelection::Window(target)),
+                ),
+                Target::Pane(target) => (
+                    target.session_name().clone(),
+                    Some(SwitchTargetSelection::Pane { target, zoom }),
+                ),
             };
+            if apply_selection {
+                if let Some(selection) = selection.as_ref() {
+                    selection.apply_to_state(state)?;
+                }
+            }
             let session_id = state
                 .sessions
                 .session(&session_name)
                 .ok_or_else(|| session_not_found(&session_name))?
                 .id();
-            Ok(SwitchSessionIdentity {
-                session_name,
-                session_id,
+            Ok(ResolvedSwitchTarget {
+                session: SwitchSessionIdentity {
+                    session_name,
+                    session_id,
+                },
+                selection,
             })
         })
         .await
@@ -1245,6 +1302,7 @@ mod tests {
         let beta = session_name("switch-attach-generation-beta");
         create_session(&handler, alpha.clone()).await;
         create_session(&handler, beta.clone()).await;
+        let beta_window = create_window_with_name(&handler, &beta, "target").await;
 
         let attach_pid = 91_343;
         let (old_tx, mut old_rx) = mpsc::unbounded_channel();
@@ -1254,14 +1312,14 @@ mod tests {
         let pause = install_switch_target_identity_pause(beta.clone());
 
         let switch_handler = handler.clone();
-        let switch_beta = beta.clone();
+        let switch_target = format!("{beta}:{beta_window}");
         let switch = tokio::spawn(async move {
             switch_handler
                 .handle_switch_client_ext3(
                     attach_pid,
                     SwitchClientExt3Request {
                         target_client: None,
-                        target: Some(switch_beta.to_string()),
+                        target: Some(switch_target),
                         key_table: Some("copy-mode".to_owned()),
                         last_session: false,
                         next_session: false,
@@ -1305,6 +1363,94 @@ mod tests {
         assert_eq!(replacement.session_name, alpha);
         assert_eq!(replacement.key_table_name, None);
         assert!(!replacement.flags.contains(ClientFlags::READONLY));
+        drop(active_attach);
+        let state = handler.state.lock().await;
+        assert_eq!(
+            state
+                .sessions
+                .session(&beta)
+                .expect("beta session survives")
+                .active_window_index(),
+            0,
+            "a failed client identity commit must not change the target session selection"
+        );
+    }
+
+    #[tokio::test]
+    async fn switch_client_commits_window_selection_with_attach_identity() {
+        let handler = RequestHandler::new();
+        let alpha = session_name("switch-window-commit-alpha");
+        let beta = session_name("switch-window-commit-beta");
+        create_session(&handler, alpha.clone()).await;
+        create_session(&handler, beta.clone()).await;
+        let created_window = handler
+            .handle(Request::NewWindow(Box::new(NewWindowRequest {
+                target: beta.clone(),
+                name: Some("target".to_owned()),
+                detached: true,
+                environment: None,
+                command: None,
+                start_directory: None,
+                target_window_index: None,
+                insert_at_target: false,
+                process_command: None,
+            })))
+            .await;
+        let Response::NewWindow(created_window) = created_window else {
+            panic!("target window creation failed: {created_window:?}");
+        };
+        let beta_window = created_window.target.window_index();
+
+        let attach_pid = 91_348;
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+        handler.register_attach(attach_pid, alpha, control_tx).await;
+
+        let response = handler
+            .handle_switch_client_ext3(
+                attach_pid,
+                SwitchClientExt3Request {
+                    target_client: None,
+                    target: Some(format!("{beta}:{beta_window}")),
+                    key_table: None,
+                    last_session: false,
+                    next_session: false,
+                    previous_session: false,
+                    toggle_read_only: false,
+                    sort_order: None,
+                    skip_environment_update: true,
+                    zoom: false,
+                },
+            )
+            .await;
+
+        assert_eq!(
+            response,
+            Response::SwitchClient(SwitchClientResponse {
+                session_name: beta.clone(),
+            })
+        );
+        assert!(matches!(
+            control_rx.try_recv(),
+            Ok(AttachControl::Switch(target)) if target.session_name == beta
+        ));
+        let state = handler.state.lock().await;
+        assert_eq!(
+            state
+                .sessions
+                .session(&beta)
+                .expect("beta session survives")
+                .active_window_index(),
+            beta_window
+        );
+        drop(state);
+        let active_attach = handler.active_attach.lock().await;
+        assert_eq!(
+            active_attach
+                .by_pid
+                .get(&attach_pid)
+                .map(|active| active.session_name.clone()),
+            Some(beta)
+        );
     }
 
     #[tokio::test]
@@ -1375,6 +1521,7 @@ mod tests {
         let beta = session_name("switch-control-generation-beta");
         create_session(&handler, alpha.clone()).await;
         create_session(&handler, beta.clone()).await;
+        let beta_window = create_window_with_name(&handler, &beta, "target").await;
 
         let control_pid = 91_344;
         let (old_tx, mut old_rx) = mpsc::channel(CONTROL_SERVER_EVENT_CAPACITY);
@@ -1402,14 +1549,14 @@ mod tests {
         let pause = install_switch_target_identity_pause(beta.clone());
 
         let switch_handler = handler.clone();
-        let switch_beta = beta.clone();
+        let switch_target = format!("{beta}:{beta_window}");
         let switch = tokio::spawn(async move {
             switch_handler
                 .handle_switch_client_ext3(
                     control_pid,
                     SwitchClientExt3Request {
                         target_client: None,
-                        target: Some(switch_beta.to_string()),
+                        target: Some(switch_target),
                         key_table: None,
                         last_session: false,
                         next_session: false,
@@ -1468,6 +1615,17 @@ mod tests {
         assert_eq!(replacement.id, replacement_id);
         assert_eq!(replacement.session_name.as_ref(), Some(&alpha));
         assert_eq!(replacement.last_session, None);
+        drop(active_control);
+        let state = handler.state.lock().await;
+        assert_eq!(
+            state
+                .sessions
+                .session(&beta)
+                .expect("beta session survives")
+                .active_window_index(),
+            0,
+            "a failed control identity commit must not change the target session selection"
+        );
     }
 
     #[tokio::test]

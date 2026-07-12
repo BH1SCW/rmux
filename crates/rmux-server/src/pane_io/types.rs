@@ -126,7 +126,7 @@ pub(crate) struct PaneExitEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PaneExitOutputState {
     EofPublished,
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     EofPending,
 }
 
@@ -144,7 +144,7 @@ impl PaneExitEvent {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(crate) fn eof_pending(
         session_name: rmux_proto::SessionName,
         pane_id: PaneId,
