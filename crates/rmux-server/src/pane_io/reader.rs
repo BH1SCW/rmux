@@ -606,34 +606,23 @@ fn osc52_payload_is_clipboard_set(sequence: &[u8]) -> bool {
         return false;
     };
     let payload = &body[separator + 1..];
-    payload != b"?" && base64_payload_syntax_is_valid(payload)
-}
-
-fn base64_payload_syntax_is_valid(payload: &[u8]) -> bool {
-    if payload.len() % 4 == 1 {
+    if payload.is_empty() || payload == b"?" {
         return false;
     }
-
-    let mut padding = 0usize;
-    let mut seen_padding = false;
-    for &byte in payload {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' if !seen_padding => {}
-            b'=' => {
-                seen_padding = true;
-                padding += 1;
-                if padding > 2 {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-    }
-    true
+    // Use the same strict decoder as `osc52_clipboard_write_payload` so the
+    // clipboard_set flag (which drives the PaneSetClipboard hook emission)
+    // stays in sync with buffer storage. Base64 payloads that decode to zero
+    // bytes (e.g. a lone `==` sequence) match the syntax-only classifier but
+    // are dropped by paste_add on the frozen tmux 3.7b oracle — mirror that
+    // so the hook does not fire without a stored buffer.
+    osc52_payload_decodes(payload)
 }
 
 /// Decodes an inbound OSC 52 clipboard-write passthrough to its raw bytes, or
-/// returns None for a query (`?`) or a malformed / non-clipboard passthrough.
+/// returns None for a query (`?`), an empty/malformed payload, or a
+/// non-clipboard passthrough. Matches the frozen tmux 3.7b oracle: empty and
+/// invalid-base64 writes create no paste buffer (input_osc_52 returns early
+/// without paste_add).
 fn osc52_clipboard_write_payload(passthrough: &TerminalPassthrough) -> Option<Vec<u8>> {
     if passthrough.kind() != TerminalPassthroughKind::Clipboard {
         return None;
@@ -644,10 +633,25 @@ fn osc52_clipboard_write_payload(passthrough: &TerminalPassthrough) -> Option<Ve
         .or_else(|| body.strip_suffix(b"\x1b\\"))?;
     let separator = body.iter().position(|byte| *byte == b';')?;
     let payload = &body[separator + 1..];
-    if payload == b"?" {
+    if payload.is_empty() || payload == b"?" {
         return None;
     }
+    let decoded = decode_base64_standard(payload)?;
+    // A decoded length of 0 is possible when the base64 symbols round to zero
+    // output bytes (e.g. a lone `=` sequence). tmux drops these too.
+    if decoded.is_empty() {
+        return None;
+    }
+    Some(decoded)
+}
+
+/// Same validation as `osc52_clipboard_write_payload` reduced to a boolean,
+/// exposed to the outer-forward gate in `passthrough.rs`. Kept in this module
+/// so both paths share the exact same decoder.
+pub(super) fn osc52_payload_decodes(payload: &[u8]) -> bool {
     decode_base64_standard(payload)
+        .map(|decoded| !decoded.is_empty())
+        .unwrap_or(false)
 }
 
 /// Standard-alphabet base64 decode, tolerating the missing padding some OSC 52
@@ -931,6 +935,13 @@ mod tests {
         assert!(!osc52_payload_is_clipboard_set(b"\x1b]52;c;?\x07"));
         assert!(!osc52_payload_is_clipboard_set(b"\x1b]52;c;%%\x07"));
         assert!(!osc52_payload_is_clipboard_set(b"\x1b]52;c;abcde\x07"));
+        // The classifier must reject the same payloads the write decoder
+        // rejects, otherwise the PaneSetClipboard hook fires without a stored
+        // buffer (diverges from the frozen tmux 3.7b oracle: paste_add and
+        // notify_pane must fire together or not at all).
+        assert!(!osc52_payload_is_clipboard_set(b"\x1b]52;c;\x07"));
+        assert!(!osc52_payload_is_clipboard_set(b"\x1b]52;c;==\x07"));
+        assert!(!osc52_payload_is_clipboard_set(b"\x1b]52;c;!!!\x07"));
     }
 
     #[test]
@@ -982,6 +993,42 @@ mod tests {
             b"\x1b]52;c;aGk=\x07".to_vec()
         ))
         .is_none());
+    }
+
+    #[test]
+    fn osc52_empty_payload_is_dropped_matching_oracle() {
+        // tmux 3.7b's input_osc_52 returns early on an empty payload — no
+        // paste_add, no outer forward. rmux must not create an empty buffer.
+        assert!(
+            osc52_clipboard_write_payload(&TerminalPassthrough::clipboard(
+                b"\x1b]52;c;\x07".to_vec()
+            ))
+            .is_none()
+        );
+        // Neither should a base64 payload that decodes to zero bytes (a lone
+        // padding sequence).
+        assert!(
+            osc52_clipboard_write_payload(&TerminalPassthrough::clipboard(
+                b"\x1b]52;c;==\x07".to_vec()
+            ))
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn osc52_invalid_base64_payload_is_dropped_matching_oracle() {
+        assert!(
+            osc52_clipboard_write_payload(&TerminalPassthrough::clipboard(
+                b"\x1b]52;c;!!!\x07".to_vec()
+            ))
+            .is_none()
+        );
+        assert!(
+            osc52_clipboard_write_payload(&TerminalPassthrough::clipboard(
+                b"\x1b]52;c;@@@@\x07".to_vec()
+            ))
+            .is_none()
+        );
     }
 }
 

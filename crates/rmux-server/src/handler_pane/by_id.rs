@@ -199,7 +199,12 @@ impl RequestHandler {
                 target: WindowTarget::with_window(session_name.clone(), window_index),
             })
             .await;
-            self.refresh_attached_session(&session_name).await;
+            // See handle_resize_pane in layout.rs: skip the refresh (and its
+            // Windows deferred-pane wait) when nothing is attached so a
+            // still-starting sibling cannot stall a detached resize.
+            if self.attached_count(&session_name).await > 0 {
+                self.refresh_attached_session(&session_name).await;
+            }
         }
 
         response
@@ -546,7 +551,13 @@ impl RequestHandler {
                     PendingInlineHookFormat::AfterCommand,
                 );
             }
-            self.refresh_attached_session(&session_name).await;
+            // See handle_select_pane in handler_pane/selection.rs: skip the
+            // refresh (and its Windows deferred-pane wait) when nothing is
+            // attached so a still-starting sibling cannot stall a detached
+            // select via the pane-id-typed SDK API either.
+            if self.attached_count(&session_name).await > 0 {
+                self.refresh_attached_session(&session_name).await;
+            }
         }
 
         response

@@ -360,20 +360,24 @@ impl RequestHandler {
             })
             .await;
         }
+        // Under `set-clipboard on`, an inbound OSC 52 write also lands in a paste
+        // buffer (tmux's paste_add in input_osc_52), so a detached client keeps
+        // the copied text and it shows in `list-buffers`. `external`/`off` create
+        // nothing, matching tmux's on-only gate on application clipboard writes.
+        // Store BEFORE firing pane-set-clipboard so the hook (matching tmux's
+        // ordering: paste_add runs synchronously and the notify_pane hook
+        // command runs afterward on the command queue) can observe the new
+        // buffer via `#{buffer_sample}` / `list-buffers`.
+        if set_clipboard_on {
+            for content in event.clipboard_writes {
+                let _ = self.store_buffer(None, content).await;
+            }
+        }
         if event.clipboard_set && set_clipboard_on {
             self.emit(LifecycleEvent::PaneSetClipboard {
                 target: pane_target,
             })
             .await;
-        }
-        // Under `set-clipboard on`, an inbound OSC 52 write also lands in a paste
-        // buffer (tmux's paste_add in input_osc_52), so a detached client keeps
-        // the copied text and it shows in `list-buffers`. `external`/`off` create
-        // nothing, matching tmux's on-only gate on application clipboard writes.
-        if set_clipboard_on {
-            for content in event.clipboard_writes {
-                let _ = self.store_buffer(None, content).await;
-            }
         }
         if !event.queue_activity_alert && event.bell_count == 0 {
             return inactive_output_refresh;

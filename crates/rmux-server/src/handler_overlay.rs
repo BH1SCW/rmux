@@ -82,8 +82,6 @@ impl RequestHandler {
         pending_input: &mut Vec<u8>,
         bytes: &[u8],
     ) -> io::Result<bool> {
-        pending_input.extend_from_slice(bytes);
-
         let overlay_kind = {
             let active_attach = self.active_attach.lock().await;
             active_attach
@@ -98,8 +96,24 @@ impl RequestHandler {
         };
 
         let Some(overlay_kind) = overlay_kind else {
+            pending_input.extend_from_slice(bytes);
             return Ok(false);
         };
+
+        // Menu overlays and no-job popups decode input as keys; a
+        // bracketed-paste envelope would otherwise let the leading ESC close
+        // the overlay and leak the body into the underlying pane. Popup jobs
+        // (overlay_kind == 1 with a live job) get their bytes verbatim inside
+        // `handle_popup_raw_input` so the child process's ?2004h path still
+        // works; that helper scrubs markers only when the popup has no job.
+        // Strip the CONCATENATED buffer so a marker that straddles the
+        // pending_input / bytes seam still collapses.
+        pending_input.extend_from_slice(bytes);
+        if overlay_kind == 0 {
+            let scrubbed = super::pane_support::strip_bracketed_paste_markers(pending_input);
+            pending_input.clear();
+            pending_input.extend_from_slice(&scrubbed);
+        }
 
         if overlay_kind == 1 {
             let mut offset = 0;

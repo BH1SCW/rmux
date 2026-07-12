@@ -475,11 +475,15 @@ and fires the pane-set-clipboard hook. tmux's own selections (copy-mode yank and
 forwards even under `off`, unchanged.
 
 Residual divergence: an application's inbound OSC 52 query (a request of the form
-ESC ] 52 ; c ; ? ) is forwarded to the outer terminal rather than answered from
-rmux's paste buffer per get-clipboard. tmux answers the query from the top buffer
-under the default get-clipboard buffer; honoring get-clipboard (none / buffer /
-external) for inbound pane queries is not yet implemented. Clipboard writes — the
-subject of issue #91 — match tmux.
+ESC ] 52 ; c ; ? ) is handled per set-clipboard: under `on` it is forwarded to
+the outer terminal rather than answered from rmux's paste buffer per
+get-clipboard; under the `external` default and `off` it is dropped entirely
+(neither answered nor forwarded). tmux answers the query from the top buffer
+under the default get-clipboard buffer regardless of set-clipboard; honouring
+get-clipboard (none / buffer / external) for inbound pane queries is not yet
+implemented. Malformed OSC 52 writes and empty payloads are dropped rather than
+forwarded verbatim, matching tmux's validate-then-paste_add ordering. Clipboard
+writes — the subject of issue #91 — match tmux.
 
 Test/fixture: outer-terminal gate tests in
 `crates/rmux-server/src/outer_terminal/tests.rs`, client and daemon capability

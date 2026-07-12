@@ -611,10 +611,29 @@ impl RequestHandler {
 // destination is not skipped.
 #[cfg(windows)]
 fn request_deferred_wait_target(request: &Request) -> Option<rmux_proto::Target> {
-    use rmux_proto::Target;
+    use rmux_proto::{PaneTargetRef, Target};
+    fn scope_from_ref(target: &PaneTargetRef) -> Target {
+        match target {
+            PaneTargetRef::Slot(pane) => Target::Pane(pane.clone()),
+            // The id-typed API cannot resolve `pane_id -> (window_index,
+            // pane_index)` without taking the state lock, so scope the wait
+            // to the pane's session — still much better than the all-session
+            // fallback the SDK path used before.
+            PaneTargetRef::Id { session_name, .. } => Target::Session(session_name.clone()),
+        }
+    }
     match request {
         Request::SelectPane(request) => Some(Target::Pane(request.target.clone())),
+        Request::SelectPaneAdjacent(request) => Some(Target::Pane(request.target.clone())),
+        Request::SelectPaneMark(request) => Some(Target::Pane(request.target.clone())),
+        Request::LastPane(request) => Some(Target::Window(request.target.clone())),
         Request::ResizePane(request) => Some(Target::Pane(request.target.clone())),
+        // Request::ResizePaneTargetAction accepts an optional raw -t string;
+        // the parser hasn't resolved the requester's current pane at this
+        // layer, so keep the conservative wait to stay safe against a
+        // still-starting sibling.
+        Request::PaneResize(request) => Some(scope_from_ref(&request.target)),
+        Request::PaneSelect(request) => Some(scope_from_ref(&request.target)),
         Request::PipePane(request) => Some(Target::Pane(request.target.clone())),
         Request::PasteBuffer(request) => Some(Target::Pane(request.target.clone())),
         _ => None,

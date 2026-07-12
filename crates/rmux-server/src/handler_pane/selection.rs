@@ -43,7 +43,12 @@ impl RequestHandler {
                     PendingInlineHookFormat::AfterCommand,
                 );
             }
-            self.refresh_attached_session(&session_name).await;
+            // See handle_select_pane below: skip refresh on a session with no
+            // attached/control client so an unrelated deferred pane wait cannot
+            // stall a detached select.
+            if self.attached_count(&session_name).await > 0 {
+                self.refresh_attached_session(&session_name).await;
+            }
         }
 
         response
@@ -243,7 +248,9 @@ impl RequestHandler {
                 })
                 .await;
             }
-            self.refresh_attached_session(&session_name).await;
+            if self.attached_count(&session_name).await > 0 {
+                self.refresh_attached_session(&session_name).await;
+            }
         }
 
         response
@@ -318,7 +325,9 @@ impl RequestHandler {
             if let Some(target) = title_changed_target {
                 self.emit(LifecycleEvent::PaneTitleChanged { target }).await;
             }
-            self.refresh_attached_session(&session_name).await;
+            if self.attached_count(&session_name).await > 0 {
+                self.refresh_attached_session(&session_name).await;
+            }
             self.refresh_control_session(&session_name).await;
         }
 
