@@ -10,9 +10,11 @@ impl RequestHandler {
         &self,
         requester_pid: u32,
         session_name: &SessionName,
+        template_session: Option<&SessionName>,
         detached: bool,
     ) {
-        self.sync_new_session_silence_timers(session_name).await;
+        self.sync_new_session_silence_timers(session_name, template_session)
+            .await;
         let current_target = {
             let state = self.state.lock().await;
             active_session_target(&state.sessions, session_name)

@@ -8,8 +8,9 @@ use crate::handler::scripting_support::{
 };
 use crate::handler::ControlRegistration;
 use crate::outer_terminal::OuterTerminalContext;
+use rmux_core::LifecycleEvent;
 use rmux_os::identity::UserIdentity;
-use rmux_proto::SetBufferRequest;
+use rmux_proto::{HookLifecycle, SetBufferRequest, SetHookRequest};
 use tokio::sync::mpsc;
 
 #[tokio::test]
@@ -622,6 +623,114 @@ async fn parsed_queue_resolves_session_only_new_window_targets_at_protocol_bound
             .expect("window exists")
             .name(),
         Some("logs")
+    );
+}
+
+#[tokio::test]
+async fn parsed_queue_new_window_prepares_linked_identity_before_same_slot_reuse() {
+    let handler = Arc::new(RequestHandler::new());
+    let alpha = session_name("queued-new-window-slot-reuse");
+    assert!(matches!(
+        handler
+            .handle(Request::NewSession(NewSessionRequest {
+                session_name: alpha.clone(),
+                detached: true,
+                size: Some(TerminalSize { cols: 80, rows: 24 }),
+                environment: None,
+            }))
+            .await,
+        Response::NewSession(_)
+    ));
+    let hook = handler
+        .handle(Request::SetHook(SetHookRequest {
+            scope: ScopeSelector::Global,
+            hook: HookName::WindowLinked,
+            command: "kill-window".to_owned(),
+            lifecycle: HookLifecycle::Persistent,
+        }))
+        .await;
+    assert!(matches!(hook, Response::SetHook(_)), "{hook:?}");
+    let mut events = handler.subscribe_lifecycle_events();
+    let pause = handler.install_window_lifecycle_emit_pause();
+    let parsed = CommandParser::new()
+        .parse("new-window -d -t queued-new-window-slot-reuse:1")
+        .expect("commands parse");
+
+    let queue_handler = Arc::clone(&handler);
+    let creating = tokio::spawn(async move {
+        queue_handler
+            .execute_parsed_commands_for_test(std::process::id(), parsed)
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(1), pause.reached.notified())
+        .await
+        .expect("queued new-window reaches post-commit lifecycle pause");
+
+    let removed = handler
+        .handle_kill_window(KillWindowRequest {
+            target: WindowTarget::with_window(alpha.clone(), 1),
+            kill_all_others: false,
+        })
+        .await;
+    assert!(matches!(removed, Response::KillWindow(_)), "{removed:?}");
+    let replacement = handler
+        .handle_new_window(
+            std::process::id(),
+            NewWindowRequest {
+                target: alpha.clone(),
+                name: None,
+                detached: true,
+                start_directory: None,
+                environment: None,
+                command: None,
+                process_command: None,
+                target_window_index: Some(1),
+                insert_at_target: false,
+            },
+        )
+        .await;
+    assert!(
+        matches!(replacement, Response::NewWindow(_)),
+        "{replacement:?}"
+    );
+    let replacement_id = handler
+        .state
+        .lock()
+        .await
+        .sessions
+        .session(&alpha)
+        .and_then(|session| session.window_at(1))
+        .expect("replacement window exists")
+        .id();
+    while events.try_recv().is_ok() {}
+    pause.release.notify_one();
+    creating
+        .await
+        .expect("queued new-window task joins")
+        .expect("queue succeeds");
+
+    let event = loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
+            .await
+            .expect("queued window-linked event arrives")
+            .expect("lifecycle sender remains open");
+        if matches!(
+            &event.event,
+            LifecycleEvent::WindowLinked { session_name, .. } if session_name == &alpha
+        ) {
+            break event;
+        }
+    };
+    handler.dispatch_lifecycle_hook(event).await;
+    let state = handler.state.lock().await;
+    assert_eq!(
+        state
+            .sessions
+            .session(&alpha)
+            .and_then(|session| session.window_at(1))
+            .expect("replacement slot survives the destructive hook")
+            .id(),
+        replacement_id
     );
 }
 

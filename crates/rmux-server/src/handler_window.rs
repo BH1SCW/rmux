@@ -8,10 +8,10 @@ use rmux_proto::{
 #[cfg(windows)]
 use super::pane_support::format_references_pane_pid;
 use super::{
-    client_environment_snapshot, client_spawn_environment,
-    scripting_support::render_start_directory_template, RequestHandler,
+    attach_support::surviving_attached_resize_targets, client_environment_snapshot,
+    client_spawn_environment, scripting_support::render_start_directory_template, RequestHandler,
 };
-use crate::hook_runtime::PendingInlineHookFormat;
+use crate::hook_runtime::{hooks_disabled, PendingInlineHookFormat};
 use crate::pane_terminals::{
     HandlerState, NewWindowOptions, RespawnWindowOptions, WindowSpawnOptions,
 };
@@ -80,8 +80,11 @@ impl RequestHandler {
         if wait_for_deferred_pane_pid {
             self.wait_for_windows_deferred_all_pane_pids().await;
         }
-        let response = {
+        let (response, linked_event) = {
             let mut state = self.state.lock().await;
+            if let Err(error) = super::require_expected_session_identity(&state, &session_name) {
+                return Response::Error(ErrorResponse { error });
+            }
             let timer_sessions = state.sessions.session_group_members(&session_name);
             let timer_mutation =
                 self.plan_window_mutation_silence_timers_locked(&state, timer_sessions);
@@ -136,9 +139,16 @@ impl RequestHandler {
                         &[],
                         timer_targets,
                     );
-                    Response::NewWindow(response)
+                    let linked_event = super::prepare_lifecycle_event_if_enabled(
+                        &mut state,
+                        &LifecycleEvent::WindowLinked {
+                            session_name: session_name.clone(),
+                            target: Some(response.target.clone()),
+                        },
+                    );
+                    (Response::NewWindow(response), linked_event)
                 }
-                Err(error) => Response::Error(ErrorResponse { error }),
+                Err(error) => (Response::Error(ErrorResponse { error }), None),
             }
         };
 
@@ -163,11 +173,10 @@ impl RequestHandler {
                     ))),
                     PendingInlineHookFormat::AfterCommand,
                 );
-                self.emit(LifecycleEvent::WindowLinked {
-                    session_name: session_name.clone(),
-                    target: Some(success.target.clone()),
-                })
-                .await;
+                if let Some(linked_event) = linked_event {
+                    self.pause_before_window_lifecycle_emit().await;
+                    self.emit_prepared(linked_event).await;
+                }
             }
             self.refresh_attached_session(&session_name).await;
         }
@@ -180,8 +189,11 @@ impl RequestHandler {
         request: rmux_proto::KillWindowRequest,
     ) -> Response {
         let session_name = request.target.session_name().clone();
-        let (response, removed_windows, removed_pane_ids) = {
+        let (response, removed_windows, removed_pane_ids, lifecycle_events) = {
             let mut state = self.state.lock().await;
+            if let Err(error) = super::require_expected_window_identity(&state, &request.target) {
+                return Response::Error(ErrorResponse { error });
+            }
             let timer_sessions = state
                 .sessions
                 .iter()
@@ -204,14 +216,35 @@ impl RequestHandler {
                         &result.reindexed_windows,
                         Vec::new(),
                     );
+                    let lifecycle_events = if hooks_disabled() {
+                        Vec::new()
+                    } else {
+                        result
+                            .removed_windows
+                            .iter()
+                            .map(|removed_window| {
+                                super::prepare_lifecycle_event(
+                                    &mut state,
+                                    &LifecycleEvent::WindowUnlinked {
+                                        session_name: removed_window.target.session_name().clone(),
+                                        target: Some(removed_window.target.clone()),
+                                        window_id: Some(removed_window.window_id),
+                                        window_name: Some(removed_window.window_name.clone()),
+                                    },
+                                )
+                            })
+                            .collect()
+                    };
                     (
                         Response::KillWindow(result.response),
                         result.removed_windows,
                         result.removed_pane_ids,
+                        lifecycle_events,
                     )
                 }
                 Err(error) => (
                     Response::Error(ErrorResponse { error }),
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                 ),
@@ -219,6 +252,7 @@ impl RequestHandler {
         };
 
         if matches!(response, Response::KillWindow(_)) {
+            self.pause_before_window_lifecycle_emit().await;
             self.forget_pane_snapshot_coalescers(&removed_pane_ids);
             let mut affected_sessions = removed_windows
                 .iter()
@@ -232,15 +266,8 @@ impl RequestHandler {
                 }
             }
             self.bump_active_attach_epoch();
-            for removed_window in removed_windows {
-                let removed_session_name = removed_window.target.session_name().clone();
-                self.emit(LifecycleEvent::WindowUnlinked {
-                    session_name: removed_session_name,
-                    target: Some(removed_window.target),
-                    window_id: Some(removed_window.window_id),
-                    window_name: Some(removed_window.window_name),
-                })
-                .await;
+            for lifecycle_event in lifecycle_events {
+                self.emit_prepared(lifecycle_event).await;
             }
             for affected_session in affected_sessions {
                 self.refresh_attached_session(&affected_session).await;
@@ -259,6 +286,9 @@ impl RequestHandler {
         let target_window_index = request.target.window_index();
         let (response, window_changed, resize_sessions) = {
             let mut state = self.state.lock().await;
+            if let Err(error) = super::require_expected_window_identity(&state, &request.target) {
+                return Response::Error(ErrorResponse { error });
+            }
             let previous_window_index = state
                 .sessions
                 .session(&session_name)
@@ -325,6 +355,9 @@ impl RequestHandler {
         let target = request.target.clone();
         let (response, refresh_sessions) = {
             let mut state = self.state.lock().await;
+            if let Err(error) = super::require_expected_window_identity(&state, &request.target) {
+                return Response::Error(ErrorResponse { error });
+            }
             match state.rename_window(request.target, request.name) {
                 Ok(response) => {
                     let refresh_sessions = state.window_linked_session_family_list(
@@ -527,8 +560,31 @@ impl RequestHandler {
         request: rmux_proto::LinkWindowRequest,
     ) -> Response {
         self.pause_before_window_lifecycle_mutation().await;
-        let (response, removed_destination_pane_ids, refresh_sessions) = {
+        let (
+            response,
+            removed_destination_pane_ids,
+            mut refresh_sessions,
+            resize_window_ids,
+            linked_event,
+        ) = {
             let mut state = self.state.lock().await;
+            let resize_window_ids = [
+                state
+                    .sessions
+                    .session(request.source.session_name())
+                    .and_then(|session| session.window_at(request.source.window_index()))
+                    .map(rmux_core::Window::id),
+                state
+                    .sessions
+                    .session(request.target.session_name())
+                    .and_then(|session| session.window_at(request.target.window_index()))
+                    .map(rmux_core::Window::id),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+            let deadline_fanout =
+                self.plan_silence_timer_deadline_fanout_locked(&state, &request.source);
             match state.link_window(request.clone()) {
                 Ok(result) => {
                     let destination_timer_sessions = state
@@ -555,33 +611,66 @@ impl RequestHandler {
                         result.response.target.window_index(),
                     );
                     self.record_panes_closed_as_killed(&result.removed_pane_ids);
+                    if let Some(deadline_fanout) = deadline_fanout {
+                        deadline_fanout
+                            .apply_expired_state_locked(&mut state, &destination_timer_targets);
+                    }
                     self.sync_inserted_window_silence_timers_locked(
                         &state,
                         destination_timer_targets,
                         reindexed_timer_sessions,
                         reindexed_windows,
+                        deadline_fanout,
+                    );
+                    let linked_event = super::prepare_lifecycle_event_if_enabled(
+                        &mut state,
+                        &LifecycleEvent::WindowLinked {
+                            session_name: result.response.target.session_name().clone(),
+                            target: Some(result.response.target.clone()),
+                        },
                     );
                     (
                         Response::LinkWindow(result.response),
                         result.removed_pane_ids,
                         refresh_sessions,
+                        resize_window_ids,
+                        linked_event,
                     )
                 }
                 Err(error) => (
                     Response::Error(ErrorResponse { error }),
                     Vec::new(),
                     Vec::new(),
+                    Vec::new(),
+                    None,
                 ),
             }
         };
 
-        if let Response::LinkWindow(success) = &response {
+        if matches!(response, Response::LinkWindow(_)) {
             self.forget_pane_snapshot_coalescers(&removed_destination_pane_ids);
-            self.emit(LifecycleEvent::WindowLinked {
-                session_name: success.target.session_name().clone(),
-                target: Some(success.target.clone()),
-            })
-            .await;
+            if let Some(linked_event) = linked_event {
+                self.pause_before_window_lifecycle_emit().await;
+                self.emit_prepared(linked_event).await;
+            }
+            let resize_targets = {
+                let state = self.state.lock().await;
+                let resize_targets = surviving_attached_resize_targets(&state, resize_window_ids);
+                for resize_target in &resize_targets {
+                    refresh_sessions.extend(state.window_linked_session_family_list(
+                        resize_target.session_name(),
+                        resize_target.window_index(),
+                    ));
+                }
+                resize_targets
+            };
+            for resize_target in resize_targets {
+                let _ = self
+                    .reconcile_attached_window_size_and_emit(&resize_target)
+                    .await;
+            }
+            refresh_sessions.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+            refresh_sessions.dedup();
             for session_name in refresh_sessions {
                 self.refresh_attached_session(&session_name).await;
             }
@@ -609,6 +698,15 @@ impl RequestHandler {
             match state.move_window(request.clone()) {
                 Ok(result) => {
                     self.record_panes_closed_as_killed(&result.removed_pane_ids);
+                    if let (Some(source), Some(destination)) =
+                        (request.source.clone(), result.response.target.as_ref())
+                    {
+                        timer_mutation.fanout_target_to_destination_group_locked(
+                            &state,
+                            source,
+                            destination,
+                        );
+                    }
                     self.apply_window_mutation_silence_timers_and_arm_all_locked(
                         &state,
                         timer_mutation,
@@ -640,9 +738,19 @@ impl RequestHandler {
     ) -> Response {
         let session_name = request.target.session_name().clone();
         self.pause_before_window_lifecycle_mutation().await;
-        let (response, removed_window, removed_pane_ids, refresh_sessions) = {
+        let (response, removed_pane_ids, refresh_sessions, resize_targets, lifecycle_event) = {
             let mut state = self.state.lock().await;
-            let refresh_sessions = state.sessions.session_group_members(&session_name);
+            let mut refresh_sessions = state
+                .window_linked_session_family_list(&session_name, request.target.window_index());
+            let linked_targets =
+                state.window_linked_window_targets(&session_name, request.target.window_index());
+            let removed_window_id = state
+                .sessions
+                .session(&session_name)
+                .and_then(|session| session.window_at(request.target.window_index()))
+                .map(rmux_core::Window::id);
+            refresh_sessions.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+            refresh_sessions.dedup();
             let timer_sessions = state
                 .sessions
                 .iter()
@@ -652,6 +760,19 @@ impl RequestHandler {
                 self.plan_window_mutation_silence_timers_locked(&state, timer_sessions);
             match state.unlink_window(request.target, request.kill_if_last) {
                 Ok(result) => {
+                    state.expand_with_active_window_linked_session_families(&mut refresh_sessions);
+                    let resize_targets = removed_window_id
+                        .and_then(|window_id| {
+                            linked_targets.into_iter().find(|target| {
+                                state
+                                    .sessions
+                                    .session(target.session_name())
+                                    .and_then(|session| session.window_at(target.window_index()))
+                                    .is_some_and(|window| window.id() == window_id)
+                            })
+                        })
+                        .into_iter()
+                        .collect();
                     self.record_panes_closed_as_killed(&result.removed_pane_ids);
                     self.apply_window_mutation_silence_timers_locked(
                         &state,
@@ -660,34 +781,52 @@ impl RequestHandler {
                         &result.reindexed_windows,
                         Vec::new(),
                     );
+                    let lifecycle_event = if hooks_disabled() {
+                        None
+                    } else {
+                        Some(super::prepare_lifecycle_event(
+                            &mut state,
+                            &LifecycleEvent::WindowUnlinked {
+                                session_name: session_name.clone(),
+                                target: Some(result.removed_window.target.clone()),
+                                window_id: Some(result.removed_window.window_id),
+                                window_name: Some(result.removed_window.window_name.clone()),
+                            },
+                        ))
+                    };
                     (
                         Response::UnlinkWindow(result.response),
-                        Some(result.removed_window),
                         result.removed_pane_ids,
                         refresh_sessions,
+                        resize_targets,
+                        lifecycle_event,
                     )
                 }
                 Err(error) => (
                     Response::Error(ErrorResponse { error }),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
                     None,
-                    Vec::new(),
-                    Vec::new(),
                 ),
             }
         };
 
         if matches!(response, Response::UnlinkWindow(_)) {
+            self.pause_before_window_lifecycle_emit().await;
             self.forget_pane_snapshot_coalescers(&removed_pane_ids);
-            if let Some(removed_window) = removed_window {
-                self.emit(LifecycleEvent::WindowUnlinked {
-                    session_name: session_name.clone(),
-                    target: Some(removed_window.target),
-                    window_id: Some(removed_window.window_id),
-                    window_name: Some(removed_window.window_name),
-                })
-                .await;
+            if let Some(lifecycle_event) = lifecycle_event {
+                self.emit_prepared(lifecycle_event).await;
+            }
+            for resize_target in resize_targets {
+                let _ = self
+                    .reconcile_attached_window_size_and_emit(&resize_target)
+                    .await;
             }
             for refresh_session in refresh_sessions {
+                let _ = self
+                    .reconcile_attached_session_size_and_emit(&refresh_session)
+                    .await;
                 self.refresh_attached_session(&refresh_session).await;
             }
         }
@@ -714,6 +853,8 @@ impl RequestHandler {
                 }
             }
             let timer_overrides = swap_window_timer_target_overrides(&state, &request);
+            let source = request.source.clone();
+            let target = request.target.clone();
             let mut timer_mutation = self.plan_all_window_mutation_silence_timers_locked(&state);
             for (source, destination) in timer_overrides {
                 match destination {
@@ -723,6 +864,16 @@ impl RequestHandler {
             }
             match state.swap_window(request.source, request.target, request.detached) {
                 Ok(response) => {
+                    timer_mutation.fanout_target_to_destination_group_locked(
+                        &state,
+                        source,
+                        &response.target,
+                    );
+                    timer_mutation.fanout_target_to_destination_group_locked(
+                        &state,
+                        target,
+                        &response.source,
+                    );
                     self.apply_window_mutation_silence_timers_and_arm_all_locked(
                         &state,
                         timer_mutation,

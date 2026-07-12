@@ -75,6 +75,18 @@ impl OutputSubscriptionState {
         self.draining_panes.remove(pane);
     }
 
+    fn rekey_pane(
+        &mut self,
+        previous: &PaneOutputSubscriptionKey,
+        current: PaneOutputSubscriptionKey,
+    ) {
+        let was_draining = self.draining_panes.remove(previous);
+        let _ = self.registry.rekey_pane(previous, current.clone());
+        if was_draining {
+            self.draining_panes.insert(current);
+        }
+    }
+
     fn begin_pane_drain(&mut self, pane: PaneOutputSubscriptionKey) -> bool {
         if !self.registry.contains_pane(&pane) {
             return false;
@@ -362,6 +374,19 @@ impl RequestHandler {
             }
         }
         let _ = self.request_shutdown_if_pending();
+    }
+
+    pub(crate) fn rekey_pane_output_subscriptions(
+        &self,
+        rekeys: &[(PaneOutputSubscriptionKey, PaneOutputSubscriptionKey)],
+    ) {
+        let mut subscriptions = self
+            .subscriptions
+            .lock()
+            .expect("subscription registry mutex must not be poisoned");
+        for (previous, current) in rekeys {
+            subscriptions.rekey_pane(previous, current.clone());
+        }
     }
 
     pub(crate) async fn drain_exited_pane_output_subscriptions(

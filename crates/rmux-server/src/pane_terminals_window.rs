@@ -133,7 +133,7 @@ impl HandlerState {
                 .and_then(|session| session.pane_id_in_window(window_index, 0)),
             Some(pane_id)
         );
-        self.synchronize_session_group_from(session_name)?;
+        self.synchronize_session_group_from_with_window_selection_map(session_name, &index_map)?;
         self.sync_pane_lifecycle_dimensions_for_session(session_name);
 
         Ok(NewWindowResponse { target })

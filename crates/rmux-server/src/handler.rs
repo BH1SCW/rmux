@@ -66,6 +66,8 @@ mod session_lease_support;
 mod session_support;
 #[path = "handler_shutdown.rs"]
 mod shutdown_support;
+#[path = "handler/web_request_identity.rs"]
+mod web_request_identity;
 pub(crate) use shutdown_support::DetachedRequestGuard;
 #[path = "handler_subscriptions.rs"]
 mod subscription_support;
@@ -136,6 +138,7 @@ use lifecycle_dispatch_queue::BoundedDispatchQueue;
 pub(in crate::handler) use lifecycle_support::after_hook_format_values;
 pub(in crate::handler) use lifecycle_support::{
     defer_lifecycle_event, prepare_deferred_lifecycle_event, prepare_lifecycle_event,
+    prepare_lifecycle_event_if_enabled,
 };
 pub(crate) use lifecycle_support::{
     DeferredLifecycleEvent, LifecycleDispatchItem, QueuedLifecycleEvent,
@@ -151,6 +154,10 @@ pub(in crate::handler) use target_support::{
     target_for_scope_selector, target_to_scope, with_visible_pane_bases, SessionLookup,
 };
 use wait_support::SdkWaitState;
+pub(in crate::handler) use web_request_identity::{
+    dispatch_with_expected_session_identity, dispatch_with_expected_window_identity,
+    require_expected_session_identity, require_expected_window_identity,
+};
 
 /// Default detached session size used when `new-session` omits `-x` and `-y`.
 ///
@@ -231,6 +238,8 @@ pub(crate) struct RequestHandler {
     #[cfg(test)]
     window_lifecycle_mutation_pause: Arc<StdMutex<Option<Arc<WindowLifecycleMutationPause>>>>,
     #[cfg(test)]
+    window_lifecycle_emit_pause: Arc<StdMutex<Option<Arc<WindowLifecycleEmitPause>>>>,
+    #[cfg(test)]
     silence_timer_apply_pause: Arc<StdMutex<Option<Arc<SilenceTimerApplyPause>>>>,
     #[cfg(test)]
     pane_state_lag_rebase_pause: Arc<StdMutex<Option<Arc<PaneStateLagRebasePause>>>>,
@@ -242,6 +251,10 @@ pub(crate) struct RequestHandler {
     alert_plan_effect_pause: Arc<StdMutex<Option<Arc<AlertPlanEffectPause>>>>,
     #[cfg(test)]
     pane_alert_apply_pause: Arc<StdMutex<Option<Arc<PaneAlertApplyPause>>>>,
+    #[cfg(test)]
+    attached_size_selection_pause: Arc<StdMutex<Option<Arc<AttachedSizeSelectionPause>>>>,
+    #[cfg(test)]
+    attached_size_apply_pause: Arc<StdMutex<Option<Arc<AttachedSizeApplyPause>>>>,
 }
 
 pub(crate) struct ConfigLoadingGuard {
@@ -302,6 +315,8 @@ impl Clone for RequestHandler {
             #[cfg(test)]
             window_lifecycle_mutation_pause: self.window_lifecycle_mutation_pause.clone(),
             #[cfg(test)]
+            window_lifecycle_emit_pause: self.window_lifecycle_emit_pause.clone(),
+            #[cfg(test)]
             silence_timer_apply_pause: self.silence_timer_apply_pause.clone(),
             #[cfg(test)]
             pane_state_lag_rebase_pause: self.pane_state_lag_rebase_pause.clone(),
@@ -313,6 +328,10 @@ impl Clone for RequestHandler {
             alert_plan_effect_pause: self.alert_plan_effect_pause.clone(),
             #[cfg(test)]
             pane_alert_apply_pause: self.pane_alert_apply_pause.clone(),
+            #[cfg(test)]
+            attached_size_selection_pause: self.attached_size_selection_pause.clone(),
+            #[cfg(test)]
+            attached_size_apply_pause: self.attached_size_apply_pause.clone(),
         }
     }
 }
@@ -410,6 +429,8 @@ impl WeakRequestHandler {
             #[cfg(test)]
             window_lifecycle_mutation_pause: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
+            window_lifecycle_emit_pause: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
             silence_timer_apply_pause: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             pane_state_lag_rebase_pause: Arc::new(StdMutex::new(None)),
@@ -421,6 +442,10 @@ impl WeakRequestHandler {
             alert_plan_effect_pause: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             pane_alert_apply_pause: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            attached_size_selection_pause: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            attached_size_apply_pause: Arc::new(StdMutex::new(None)),
         })
     }
 }
@@ -435,6 +460,13 @@ struct PasteBufferDeletePause {
 #[cfg(test)]
 #[derive(Debug, Default)]
 struct WindowLifecycleMutationPause {
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct WindowLifecycleEmitPause {
     reached: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
@@ -487,6 +519,20 @@ struct AlertPlanEffectPause {
 #[cfg(test)]
 #[derive(Debug, Default)]
 struct PaneAlertApplyPause {
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct AttachedSizeSelectionPause {
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct AttachedSizeApplyPause {
     reached: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
@@ -648,6 +694,8 @@ impl RequestHandler {
             #[cfg(test)]
             window_lifecycle_mutation_pause: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
+            window_lifecycle_emit_pause: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
             silence_timer_apply_pause: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             pane_state_lag_rebase_pause: Arc::new(StdMutex::new(None)),
@@ -659,6 +707,10 @@ impl RequestHandler {
             alert_plan_effect_pause: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             pane_alert_apply_pause: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            attached_size_selection_pause: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            attached_size_apply_pause: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -841,6 +893,32 @@ impl RequestHandler {
     async fn pause_before_window_lifecycle_mutation(&self) {}
 
     #[cfg(test)]
+    fn install_window_lifecycle_emit_pause(&self) -> Arc<WindowLifecycleEmitPause> {
+        let pause = Arc::new(WindowLifecycleEmitPause::default());
+        *self
+            .window_lifecycle_emit_pause
+            .lock()
+            .expect("window lifecycle emit pause") = Some(pause.clone());
+        pause
+    }
+
+    #[cfg(test)]
+    async fn pause_before_window_lifecycle_emit(&self) {
+        let pause = self
+            .window_lifecycle_emit_pause
+            .lock()
+            .expect("window lifecycle emit pause")
+            .take();
+        if let Some(pause) = pause {
+            pause.reached.notify_one();
+            pause.release.notified().await;
+        }
+    }
+
+    #[cfg(not(test))]
+    async fn pause_before_window_lifecycle_emit(&self) {}
+
+    #[cfg(test)]
     fn install_alert_plan_effect_pause(&self) -> Arc<AlertPlanEffectPause> {
         let pause = Arc::new(AlertPlanEffectPause::default());
         *self
@@ -891,6 +969,58 @@ impl RequestHandler {
 
     #[cfg(not(test))]
     async fn pause_before_pane_alert_final_apply(&self) {}
+
+    #[cfg(test)]
+    fn install_attached_size_selection_pause(&self) -> Arc<AttachedSizeSelectionPause> {
+        let pause = Arc::new(AttachedSizeSelectionPause::default());
+        *self
+            .attached_size_selection_pause
+            .lock()
+            .expect("attached size selection pause") = Some(pause.clone());
+        pause
+    }
+
+    #[cfg(test)]
+    async fn pause_after_attached_size_selection(&self) {
+        let pause = self
+            .attached_size_selection_pause
+            .lock()
+            .expect("attached size selection pause")
+            .take();
+        if let Some(pause) = pause {
+            pause.reached.notify_one();
+            pause.release.notified().await;
+        }
+    }
+
+    #[cfg(not(test))]
+    async fn pause_after_attached_size_selection(&self) {}
+
+    #[cfg(test)]
+    fn install_attached_size_apply_pause(&self) -> Arc<AttachedSizeApplyPause> {
+        let pause = Arc::new(AttachedSizeApplyPause::default());
+        *self
+            .attached_size_apply_pause
+            .lock()
+            .expect("attached size apply pause") = Some(pause.clone());
+        pause
+    }
+
+    #[cfg(test)]
+    async fn pause_before_attached_size_apply(&self) {
+        let pause = self
+            .attached_size_apply_pause
+            .lock()
+            .expect("attached size apply pause")
+            .take();
+        if let Some(pause) = pause {
+            pause.reached.notify_one();
+            pause.release.notified().await;
+        }
+    }
+
+    #[cfg(not(test))]
+    async fn pause_before_attached_size_apply(&self) {}
 
     #[cfg(test)]
     fn install_silence_timer_apply_pause(&self) -> Arc<SilenceTimerApplyPause> {
@@ -1063,6 +1193,10 @@ mod display_message_tests;
 #[cfg(test)]
 #[path = "handler_alert_tests.rs"]
 mod alert_tests;
+
+#[cfg(test)]
+#[path = "handler_winlink_insertion_tests.rs"]
+mod winlink_insertion_tests;
 
 #[cfg(test)]
 #[path = "handler_pane_alert_race_tests.rs"]

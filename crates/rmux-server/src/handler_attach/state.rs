@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use rmux_core::KeyCode;
 use rmux_os::identity::UserIdentity;
-use rmux_proto::{PaneTarget, TerminalPixels, TerminalSize, WindowTarget};
+use rmux_proto::{PaneTarget, SessionId, TerminalPixels, TerminalSize, WindowTarget};
 use tokio::sync::mpsc;
 
 use super::super::mode_tree_support::ModeTreeClientState;
@@ -30,7 +30,9 @@ pub(in crate::handler) struct ActiveAttachState {
 pub(in crate::handler) struct ActiveAttach {
     pub(in crate::handler) id: u64,
     pub(in crate::handler) session_name: rmux_proto::SessionName,
+    pub(in crate::handler) session_id: SessionId,
     pub(in crate::handler) last_session: Option<rmux_proto::SessionName>,
+    pub(in crate::handler) last_session_id: Option<SessionId>,
     pub(in crate::handler) flags: ClientFlags,
     pub(in crate::handler) pan_window: Option<u32>,
     pub(in crate::handler) pan_ox: u32,
@@ -113,13 +115,16 @@ impl ActiveAttachState {
     pub(in crate::handler) fn rename_session(
         &mut self,
         session_name: &rmux_proto::SessionName,
+        session_id: SessionId,
         new_name: &rmux_proto::SessionName,
     ) {
         for active in self.by_pid.values_mut() {
-            if &active.session_name == session_name {
+            if &active.session_name == session_name && active.session_id == session_id {
                 active.session_name = new_name.clone();
             }
-            if active.last_session.as_ref() == Some(session_name) {
+            if active.last_session.as_ref() == Some(session_name)
+                && active.last_session_id == Some(session_id)
+            {
                 active.last_session = Some(new_name.clone());
             }
         }
@@ -145,13 +150,6 @@ impl ActiveAttachState {
             windows.retain(|_, pid| *pid != attach_pid);
             !windows.is_empty()
         });
-    }
-
-    pub(in crate::handler) fn forget_session_windows(
-        &mut self,
-        session_name: &rmux_proto::SessionName,
-    ) {
-        let _ = self.active_client_by_window.remove(session_name);
     }
 
     pub(in crate::handler) fn forget_window(&mut self, target: &WindowTarget) {

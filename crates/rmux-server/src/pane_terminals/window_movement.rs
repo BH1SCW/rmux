@@ -112,15 +112,24 @@ impl HandlerState {
         }
 
         if source.session_name() == target.session_name() {
+            let winlink_alert_map =
+                BTreeMap::from([(source.window_index(), target.window_index())]);
             return self.move_window_within_session(
                 source,
                 target.window_index(),
                 request.kill_destination,
                 request.detached,
+                &winlink_alert_map,
             );
         }
 
-        self.move_window_across_sessions(source, target, request.kill_destination, request.detached)
+        self.move_window_across_sessions(
+            source,
+            target,
+            request.kill_destination,
+            request.detached,
+            None,
+        )
     }
 
     fn first_available_window_index(&self, session_name: &SessionName) -> Result<u32, RmuxError> {
@@ -171,6 +180,7 @@ impl HandlerState {
             let previous_auto_named_windows = self.auto_named_windows.clone();
             let previous_window_link_slots = self.window_link_slots.clone();
             let previous_window_link_groups = self.window_link_groups.clone();
+            let previous_window_link_occurrences = self.window_link_occurrences.clone();
             ensure_session_panes_exist(self, &session_name, &previous_session)?;
 
             {
@@ -210,12 +220,19 @@ impl HandlerState {
                 self.auto_named_windows = previous_auto_named_windows;
                 self.window_link_slots = previous_window_link_slots;
                 self.window_link_groups = previous_window_link_groups;
+                self.window_link_occurrences = previous_window_link_occurrences;
                 self.restore_session_after_resize_error(&session_name, previous_session, &error)?;
                 return Err(error);
             }
-            self.synchronize_session_group_from_with_window_selection_map(
+            let window_selection_map = BTreeMap::new();
+            let winlink_alert_map = BTreeMap::from([
+                (source.window_index(), target.window_index()),
+                (target.window_index(), source.window_index()),
+            ]);
+            self.synchronize_session_group_from_with_window_selection_and_winlink_alert_maps(
                 &session_name,
-                &BTreeMap::new(),
+                &window_selection_map,
+                &winlink_alert_map,
             )?;
 
             return Ok(SwapWindowResponse { source, target });
@@ -276,8 +293,9 @@ impl HandlerState {
         let previous_auto_named_windows = self.auto_named_windows.clone();
         let previous_window_link_slots = self.window_link_slots.clone();
         let previous_window_link_groups = self.window_link_groups.clone();
+        let previous_window_link_occurrences = self.window_link_occurrences.clone();
 
-        self.reindex_windows_from_base(&session_name)?;
+        let winlink_alert_map = self.reindex_windows_from_base(&session_name)?;
         if let Err(error) = self.resize_terminals(&session_name) {
             self.replace_session(&session_name, previous_session)?;
             self.options = previous_options;
@@ -285,10 +303,14 @@ impl HandlerState {
             self.auto_named_windows = previous_auto_named_windows;
             self.window_link_slots = previous_window_link_slots;
             self.window_link_groups = previous_window_link_groups;
+            self.window_link_occurrences = previous_window_link_occurrences;
             return Err(error);
         }
 
-        self.synchronize_session_group_from(&session_name)?;
+        self.synchronize_session_group_from_with_winlink_alert_map(
+            &session_name,
+            &winlink_alert_map,
+        )?;
         self.sync_pane_lifecycle_dimensions_for_session(&session_name);
 
         Ok(MoveWindowResponse {
@@ -303,6 +325,7 @@ impl HandlerState {
         destination_index: u32,
         kill_destination: bool,
         detached: bool,
+        group_winlink_alert_map: &BTreeMap<u32, u32>,
     ) -> Result<MoveWindowResponse, RmuxError> {
         let session_name = source.session_name().clone();
         let previous_session = self
@@ -315,6 +338,7 @@ impl HandlerState {
         let previous_auto_named_windows = self.auto_named_windows.clone();
         let previous_window_link_slots = self.window_link_slots.clone();
         let previous_window_link_groups = self.window_link_groups.clone();
+        let previous_window_link_occurrences = self.window_link_occurrences.clone();
         ensure_session_panes_exist(self, &session_name, &previous_session)?;
         let target_link_runtime_transfer_slot = if kill_destination
             && source.window_index() != destination_index
@@ -396,6 +420,7 @@ impl HandlerState {
                     self.auto_named_windows = previous_auto_named_windows;
                     self.window_link_slots = previous_window_link_slots;
                     self.window_link_groups = previous_window_link_groups;
+                    self.window_link_occurrences = previous_window_link_occurrences;
                     self.replace_session(&session_name, previous_session)?;
                     return Err(error);
                 }
@@ -418,6 +443,7 @@ impl HandlerState {
                     self.auto_named_windows = previous_auto_named_windows;
                     self.window_link_slots = previous_window_link_slots;
                     self.window_link_groups = previous_window_link_groups;
+                    self.window_link_occurrences = previous_window_link_occurrences;
                     self.restore_session_after_resize_error(
                         &session_name,
                         previous_session.clone(),
@@ -436,6 +462,7 @@ impl HandlerState {
             self.auto_named_windows = previous_auto_named_windows;
             self.window_link_slots = previous_window_link_slots;
             self.window_link_groups = previous_window_link_groups;
+            self.window_link_occurrences = previous_window_link_occurrences;
             self.replace_session(&session_name, previous_session)?;
             if !removed_terminals.is_empty() {
                 self.terminals
@@ -451,7 +478,10 @@ impl HandlerState {
             return Err(error);
         }
         removed_outputs.abort_output_readers();
-        self.synchronize_session_group_from(&session_name)?;
+        self.synchronize_session_group_from_with_winlink_alert_map(
+            &session_name,
+            group_winlink_alert_map,
+        )?;
         self.remove_pane_lifecycles(&removed_pane_ids);
         self.sync_pane_lifecycle_dimensions_for_session(&session_name);
 

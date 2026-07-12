@@ -42,6 +42,7 @@ impl HandlerState {
         let previous_auto_named_windows = self.auto_named_windows.clone();
         let previous_window_link_slots = self.window_link_slots.clone();
         let previous_window_link_groups = self.window_link_groups.clone();
+        let previous_window_link_occurrences = self.window_link_occurrences.clone();
 
         let session = self
             .sessions
@@ -55,6 +56,7 @@ impl HandlerState {
             self.auto_named_windows = previous_auto_named_windows;
             self.window_link_slots = previous_window_link_slots;
             self.window_link_groups = previous_window_link_groups;
+            self.window_link_occurrences = previous_window_link_occurrences;
             return Err(error);
         }
         Ok(index_map)

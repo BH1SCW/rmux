@@ -292,6 +292,7 @@ async fn serve_connection(
                         .register_attach_with_access(
                             requester.pid,
                             session_name.clone(),
+                            Some(attach.session_id),
                             AttachRegistration {
                                 control_tx: attach.control_tx,
                                 control_backlog: attach.control_backlog.clone(),
@@ -306,7 +307,10 @@ async fn serve_connection(
                                 client_size: attach.client_size,
                             },
                         )
-                        .await;
+                        .await
+                        .ok_or_else(|| {
+                            io::Error::other("attach session changed before registration")
+                        })?;
                     drop(detached_connection_guard);
                     drop(detached_request_guard.take());
                     handler.emit_client_attached(requester.pid, session_name).await;

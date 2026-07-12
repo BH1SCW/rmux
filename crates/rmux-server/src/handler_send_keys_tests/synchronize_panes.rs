@@ -68,6 +68,62 @@ async fn live_attach_synchronize_panes_writes_to_each_live_pane() {
 }
 
 #[tokio::test]
+async fn live_attach_synchronize_panes_keeps_terminal_responses_on_active_pane() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("sync-terminal-response");
+    let (requester_pid, pane_zero, pane_one) = setup_synchronized_attached_mode_captures(
+        &handler,
+        &alpha,
+        0,
+        b"\x1b[?1004h",
+        b"\x1b[?1004h",
+    )
+    .await;
+
+    let kitty_response = b"\x1b_Gi=7;OK\x1b\\";
+    let mut expected = Vec::new();
+    for split in 1..kitty_response.len() {
+        let mut pending_input = Vec::new();
+        handler
+            .handle_attached_live_input(requester_pid, &mut pending_input, &kitty_response[..split])
+            .await
+            .expect("first fragmented Kitty APC chunk succeeds");
+        assert_eq!(pending_input, kitty_response[..split], "split at {split}");
+        handler
+            .handle_attached_live_input(requester_pid, &mut pending_input, &kitty_response[split..])
+            .await
+            .expect("second fragmented Kitty APC chunk succeeds");
+        assert!(pending_input.is_empty(), "split at {split}");
+        expected.extend_from_slice(kitty_response);
+    }
+
+    let mut pending_input = Vec::new();
+    for response_fragment in [
+        b"\x1b[12;".as_slice(),
+        b"34R".as_slice(),
+        b"\x1b[".as_slice(),
+        b"I".as_slice(),
+    ] {
+        handler
+            .handle_attached_live_input(requester_pid, &mut pending_input, response_fragment)
+            .await
+            .expect("pane-bound terminal response succeeds");
+    }
+    assert!(pending_input.is_empty());
+    expected.extend_from_slice(b"\x1b[12;34R\x1b[I");
+
+    let state = handler.state.lock().await;
+    assert_eq!(
+        state.pane_input_capture_for_test(&pane_zero),
+        Some(expected)
+    );
+    assert_eq!(
+        state.pane_input_capture_for_test(&pane_one),
+        Some(Vec::new())
+    );
+}
+
+#[tokio::test]
 async fn live_attach_synchronize_panes_wraps_paste_per_pane_when_active_is_plain() {
     let handler = RequestHandler::new();
     let alpha = session_name("sync-paste-active-plain");

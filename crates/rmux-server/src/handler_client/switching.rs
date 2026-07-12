@@ -319,8 +319,17 @@ impl RequestHandler {
                 {
                     return Response::Error(ErrorResponse { error });
                 }
-                let target = {
+                let (target, target_session_id) = {
                     let state = self.state.lock().await;
+                    let Some(target_session_id) = state
+                        .sessions
+                        .session(&session_name)
+                        .map(rmux_core::Session::id)
+                    else {
+                        return Response::Error(ErrorResponse {
+                            error: RmuxError::SessionNotFound(session_name.to_string()),
+                        });
+                    };
                     #[cfg(feature = "web")]
                     let result = if render_stream {
                         attach_render_target_for_session(
@@ -351,17 +360,18 @@ impl RequestHandler {
                         )
                     };
                     match result {
-                        Ok(target) => target,
+                        Ok(target) => (target, target_session_id),
                         Err(error) => return Response::Error(ErrorResponse { error }),
                     }
                 };
 
                 match self
-                    .send_attach_control(
+                    .send_attach_control_for_session_identity(
                         attach_pid,
                         AttachControl::switch(target),
                         "switch-client",
-                        Some(session_name.clone()),
+                        session_name.clone(),
+                        target_session_id,
                     )
                     .await
                 {
@@ -382,7 +392,7 @@ impl RequestHandler {
                 }
             }
             ManagedClient::Control(control_pid) => {
-                {
+                let session_id = {
                     let mut state = self.state.lock().await;
                     let Some(session) = state.sessions.session_mut(&session_name) else {
                         return Response::Error(ErrorResponse {
@@ -390,10 +400,11 @@ impl RequestHandler {
                         });
                     };
                     session.touch_attached();
-                }
+                    session.id()
+                };
 
                 match self
-                    .set_control_session(control_pid, Some(session_name.clone()))
+                    .set_control_session_identity(control_pid, session_name.clone(), session_id)
                     .await
                 {
                     Ok(_previous_session_name) => {

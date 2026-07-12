@@ -12,15 +12,18 @@ impl RequestHandler {
             return false;
         }
 
-        let window_id = {
+        let (session_id, window_id) = {
             let mut state = self.state.lock().await;
             let Some(session) = state.sessions.session_mut(session_name) else {
                 return false;
             };
             session.touch_attached();
-            session
-                .window_at(session.active_window_index())
-                .map(|window| window.id().as_u32())
+            (
+                session.id(),
+                session
+                    .window_at(session.active_window_index())
+                    .map(|window| window.id().as_u32()),
+            )
         };
 
         if let Some(window_id) = window_id {
@@ -28,7 +31,7 @@ impl RequestHandler {
                 .await;
         }
 
-        self.set_control_session(requester_pid, Some(session_name.clone()))
+        self.set_control_session_identity(requester_pid, session_name.clone(), session_id)
             .await
             .is_ok()
     }
@@ -50,14 +53,16 @@ impl RequestHandler {
             return false;
         }
 
-        {
+        let session_id = {
             let mut state = self.state.lock().await;
-            if let Some(session) = state.sessions.session_mut(session_name) {
-                session.touch_attached();
-            }
-        }
+            let Some(session) = state.sessions.session_mut(session_name) else {
+                return false;
+            };
+            session.touch_attached();
+            session.id()
+        };
 
-        self.set_control_session(requester_pid, Some(session_name.clone()))
+        self.set_control_session_identity(requester_pid, session_name.clone(), session_id)
             .await
             .is_ok()
     }

@@ -480,12 +480,7 @@ impl RequestHandler {
             return;
         };
         let _ = self
-            .send_attach_control(
-                attach_pid,
-                AttachControl::Write(payload),
-                command_name,
-                None,
-            )
+            .send_attach_control(attach_pid, AttachControl::Write(payload), command_name)
             .await;
     }
 }

@@ -12,7 +12,7 @@ use super::pane_io_encoding::{
     tokens_route_windows_control_as_pty_bytes, windows_console_input_for_target_tokens,
     write_windows_console_input_action_to_target_io,
 };
-use super::pane_kill_effects::KillPaneLifecycleBatch;
+use super::pane_kill_effects::{after_kill_pane_target, KillPaneLifecycleBatch};
 #[cfg(windows)]
 use super::pane_windows_console_sequence::prepare_single_pane_windows_console_input_sequence;
 use super::{
@@ -166,6 +166,11 @@ impl RequestHandler {
                 Ok(target) => target,
                 Err(error) => return Response::Error(ErrorResponse { error }),
             };
+            if let Err(error) =
+                super::super::require_expected_session_identity(&state, target.session_name())
+            {
+                return Response::Error(ErrorResponse { error });
+            }
             let window_index = target.window_index();
             let pane_index = target.pane_index();
             let response_target = target.clone();
@@ -222,8 +227,11 @@ impl RequestHandler {
             affected_sessions,
             destroyed_sessions,
             removed_subscription_keys,
+            subscription_rekeys,
             removed_pane_ids,
+            resize_targets,
             layout_window,
+            after_hook_target,
         ) = {
             let mut state = self.state.lock().await;
             let target = match resolve_pane_target_ref(&state, &request.target) {
@@ -232,10 +240,22 @@ impl RequestHandler {
                     return Response::Error(ErrorResponse { error });
                 }
             };
+            if let Err(error) =
+                super::super::require_expected_session_identity(&state, target.session_name())
+            {
+                return Response::Error(ErrorResponse { error });
+            }
             let hook_batch =
                 KillPaneLifecycleBatch::capture(&state, &target, request.kill_all_except);
             let layout_window = target.window_index();
-            let removed_subscription_keys = state
+            let linked_targets =
+                state.window_linked_window_targets(target.session_name(), target.window_index());
+            let target_window_id = state
+                .sessions
+                .session(target.session_name())
+                .and_then(|session| session.window_at(target.window_index()))
+                .map(rmux_core::Window::id);
+            let previous_subscription_keys = state
                 .pane_output_subscription_keys_for_kill(&target, request.kill_all_except)
                 .unwrap_or_default();
             let timer_mutation = self.plan_all_window_mutation_silence_timers_locked(&state);
@@ -247,10 +267,13 @@ impl RequestHandler {
                         Vec::new(),
                         &[],
                     );
-                    let affected_sessions = result.affected_sessions.clone();
+                    let mut affected_sessions = result.affected_sessions.clone();
+                    state.expand_with_active_window_linked_session_families(&mut affected_sessions);
                     let destroyed_sessions = result.destroyed_sessions.clone();
                     let lifecycle_events =
                         hook_batch.prepare_committed(&mut state, &destroyed_sessions);
+                    let after_hook_target =
+                        after_kill_pane_target(&state, &result.hook_context, &affected_sessions);
                     if !result.session_destroyed && result.response.window_destroyed {
                         let _ = state.hooks.remove_window(&WindowTarget::with_window(
                             session_name.clone(),
@@ -260,14 +283,50 @@ impl RequestHandler {
                         let _ = state.hooks.remove_pane(&target);
                     }
                     self.record_panes_closed_as_killed(&result.removed_pane_ids);
+                    let mut removed_subscription_keys = Vec::new();
+                    let mut subscription_rekeys = Vec::new();
+                    for previous_key in previous_subscription_keys {
+                        if result.removed_pane_ids.contains(&previous_key.pane_id()) {
+                            removed_subscription_keys.push(previous_key);
+                            continue;
+                        }
+                        if let Some(current_key) = state
+                            .pane_output_subscription_key_for_pane_id(previous_key.pane_id())
+                            .filter(|current_key| current_key != &previous_key)
+                        {
+                            subscription_rekeys.push((previous_key, current_key));
+                        }
+                    }
+                    let resize_targets = result
+                        .response
+                        .window_destroyed
+                        .then(|| {
+                            target_window_id.and_then(|window_id| {
+                                linked_targets.into_iter().find(|target| {
+                                    state
+                                        .sessions
+                                        .session(target.session_name())
+                                        .and_then(|session| {
+                                            session.window_at(target.window_index())
+                                        })
+                                        .is_some_and(|window| window.id() == window_id)
+                                })
+                            })
+                        })
+                        .flatten()
+                        .into_iter()
+                        .collect();
                     (
                         Response::KillPane(result.response),
                         lifecycle_events,
                         affected_sessions,
                         destroyed_sessions,
                         removed_subscription_keys,
+                        subscription_rekeys,
                         result.removed_pane_ids,
+                        resize_targets,
                         layout_window,
+                        after_hook_target,
                     )
                 }
                 Err(error) => (
@@ -277,10 +336,29 @@ impl RequestHandler {
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
                     layout_window,
+                    None,
                 ),
             }
         };
+
+        if matches!(response, Response::KillPane(_)) {
+            self.rekey_pane_output_subscriptions(&subscription_rekeys);
+            match after_hook_target {
+                Some(target) => self.queue_exact_pane_inline_hook(
+                    HookName::AfterKillPane,
+                    target.target,
+                    target.identity,
+                    PendingInlineHookFormat::AfterCommand,
+                ),
+                None => self.queue_missing_target_inline_hook(
+                    HookName::AfterKillPane,
+                    PendingInlineHookFormat::AfterCommand,
+                ),
+            }
+        }
 
         for (destroyed_session, session_id) in &destroyed_sessions {
             self.prune_web_session(Some((
@@ -302,16 +380,38 @@ impl RequestHandler {
                 .iter()
                 .map(|(destroyed_session, _)| destroyed_session.clone())
                 .collect::<Vec<_>>();
-            self.remove_session_leases(&destroyed_names);
+            let destroyed_identities = destroyed_sessions
+                .iter()
+                .map(|(session_name, session_id)| {
+                    (session_name.clone(), SessionId::new(*session_id))
+                })
+                .collect::<Vec<_>>();
+            self.remove_session_leases(&destroyed_identities);
+            for affected_session in &affected_sessions {
+                if let Some((_, session_id)) = destroyed_identities
+                    .iter()
+                    .find(|(session_name, _)| session_name == affected_session)
+                {
+                    self.exit_attached_session_identity(affected_session, *session_id)
+                        .await;
+                    self.cancel_session_silence_timers(affected_session).await;
+                    self.refresh_control_session(affected_session).await;
+                }
+            }
+            for resize_target in resize_targets {
+                let _ = self
+                    .reconcile_attached_window_size_and_emit(&resize_target)
+                    .await;
+            }
             for affected_session in affected_sessions {
                 if destroyed_names.contains(&affected_session) {
-                    self.exit_attached_session(&affected_session).await;
-                    self.cancel_session_silence_timers(&affected_session).await;
-                    self.refresh_control_session(&affected_session).await;
-                } else {
-                    self.dismiss_mode_tree_for_session(&affected_session).await;
-                    self.refresh_attached_session(&affected_session).await;
+                    continue;
                 }
+                let _ = self
+                    .reconcile_attached_session_size_and_emit(&affected_session)
+                    .await;
+                self.dismiss_mode_tree_for_session(&affected_session).await;
+                self.refresh_attached_session(&affected_session).await;
             }
             if !destroyed_names.is_empty() {
                 let _ = self.queue_shutdown_if_server_empty().await;
@@ -444,6 +544,11 @@ impl RequestHandler {
                 Ok(target) => target,
                 Err(error) => return Response::Error(ErrorResponse { error }),
             };
+            if let Err(error) =
+                super::super::require_expected_session_identity(&state, target.session_name())
+            {
+                return Response::Error(ErrorResponse { error });
+            }
             let window_index = target.window_index();
             let pane_index = target.pane_index();
             let pane_changed = title.is_none()

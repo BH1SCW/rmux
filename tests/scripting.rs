@@ -123,7 +123,7 @@ fn targeted_run_shell_falls_back_to_the_caller_if_the_target_disappears(
         let started = harness.tmpdir().join(format!("{session}-started"));
         let release = harness.tmpdir().join(format!("{session}-release"));
         let shell_command = format!(
-            "printf '%s' \"$RMUX_PANE\" > {}; while [ ! -f {} ]; do sleep 0.05; done; printf hello",
+            "printf '%s' \"$RMUX_PANE\" > {}; while [ ! -f {} ]; do sleep 0.02; done; printf hello",
             shell_quote(&started),
             shell_quote(&release),
         );
@@ -145,10 +145,13 @@ fn targeted_run_shell_falls_back_to_the_caller_if_the_target_disappears(
             command.args(["run-shell", "-t", target.as_str(), shell_command.as_str()]);
         }
         let caller = std::thread::spawn(move || command.output());
-        wait_for_file_text(&started, original_pane_id.trim())?;
-        let killed = run_concurrent_cli(&harness, &["kill-pane", "-t", target.as_str()])?;
-        fs::write(&release, "go")?;
-        assert_success(&killed);
+        if let Err(error) = wait_for_file_text(&started, original_pane_id.trim()) {
+            let _ = fs::write(&release, b"");
+            return Err(error);
+        }
+        let killed = run_concurrent_cli(&harness, &["kill-pane", "-t", target.as_str()]);
+        fs::write(&release, b"")?;
+        assert_success(&killed?);
         let output = caller
             .join()
             .map_err(|_| "run-shell caller thread panicked")??;
@@ -180,7 +183,7 @@ fn targeted_run_shell_does_not_deliver_to_a_replacement_in_the_same_pane_slot(
         let started = harness.tmpdir().join(format!("{session}-started"));
         let release = harness.tmpdir().join(format!("{session}-release"));
         let shell_command = format!(
-            "printf '%s' \"$RMUX_PANE\" > {}; while [ ! -f {} ]; do sleep 0.05; done; printf replacement-safe",
+            "printf '%s' \"$RMUX_PANE\" > {}; while [ ! -f {} ]; do sleep 0.02; done; printf replacement-safe",
             shell_quote(&started),
             shell_quote(&release),
         );
@@ -204,18 +207,19 @@ fn targeted_run_shell_does_not_deliver_to_a_replacement_in_the_same_pane_slot(
             command.args(["run-shell", "-t", target.as_str(), shell_command.as_str()]);
         }
         let caller = std::thread::spawn(move || command.output());
-        wait_for_file_text(&started, original_pane_id.trim())?;
-        let killed = run_concurrent_cli(&harness, &["kill-pane", "-t", target.as_str()])?;
-        assert_success(&killed);
-        assert_success(&harness.run(&["split-window", "-d", "-t", session])?);
-        let replacement_pane_id = stdout(&harness.run(&[
-            "display-message",
-            "-p",
-            "-t",
-            target.as_str(),
-            "#{pane_id}",
-        ])?);
-        fs::write(&release, "go")?;
+        if let Err(error) = wait_for_file_text(&started, original_pane_id.trim()) {
+            let _ = fs::write(&release, b"");
+            return Err(error);
+        }
+        let killed = run_concurrent_cli(&harness, &["kill-pane", "-t", target.as_str()]);
+        let replacement = harness.run(&["split-window", "-d", "-t", session]);
+        let replacement_pane =
+            harness.run(&["display-message", "-p", "-t", target.as_str(), "#{pane_id}"]);
+        fs::write(&release, b"")?;
+
+        assert_success(&killed?);
+        assert_success(&replacement?);
+        let replacement_pane_id = stdout(&replacement_pane?);
         assert_ne!(
             replacement_pane_id, original_pane_id,
             "replacement must have a distinct stable pane identity"

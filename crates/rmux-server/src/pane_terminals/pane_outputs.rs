@@ -204,6 +204,15 @@ impl HandlerState {
         ))
     }
 
+    pub(crate) fn pane_output_subscription_key_for_pane_id(
+        &self,
+        pane_id: PaneId,
+    ) -> Option<PaneOutputSubscriptionKey> {
+        self.pane_alias_targets(pane_id)
+            .into_iter()
+            .find_map(|target| self.pane_output_subscription_key_for_target(&target).ok())
+    }
+
     pub(crate) fn pane_output_subscription_keys_for_kill(
         &self,
         target: &rmux_proto::PaneTarget,

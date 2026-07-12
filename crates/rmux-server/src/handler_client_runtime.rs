@@ -205,13 +205,8 @@ impl RequestHandler {
             );
             outer_terminal.wrap_render_frame(&frame)
         };
-        self.send_attach_control(
-            attach_pid,
-            AttachControl::Write(bytes),
-            "refresh-client",
-            None,
-        )
-        .await?;
+        self.send_attach_control(attach_pid, AttachControl::Write(bytes), "refresh-client")
+            .await?;
         Ok(())
     }
 }

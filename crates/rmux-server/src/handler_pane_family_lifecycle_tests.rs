@@ -1,12 +1,20 @@
 use super::pane_group_transfer_tests::{create_grouped_session, create_session, pane_id};
 use super::RequestHandler;
-use crate::pane_io::PaneExitEvent;
+use crate::pane_io::{AttachControl, PaneExitEvent};
 use rmux_core::LifecycleEvent;
 use rmux_proto::{
-    BreakPaneRequest, HookLifecycle, HookName, KillPaneRequest, LinkWindowRequest, PaneKillRequest,
+    BreakPaneRequest, HookLifecycle, HookName, KillPaneRequest, LinkWindowRequest,
+    NewWindowRequest, PaneKillRequest, PaneOutputCursorRequest, PaneOutputSubscriptionStart,
     PaneTarget, PaneTargetRef, Request, Response, ScopeSelector, SessionName, SetHookRequest,
-    WindowTarget,
+    SubscribePaneOutputRefRequest, WindowTarget,
 };
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+#[path = "handler_pane_family_lifecycle_tests/inactive_winlink_resize.rs"]
+mod inactive_winlink_resize;
+#[path = "handler_pane_family_lifecycle_tests/resize_policy.rs"]
+mod resize_policy;
 
 type LifecycleKey = (HookName, SessionName);
 
@@ -163,6 +171,283 @@ async fn pane_id_grouped_last_pane_removes_only_addressed_alias_product_divergen
     state
         .ensure_panes_exist(&owner, &[family_pane_id])
         .expect("the surviving group owner retains the shared pane runtime");
+}
+
+#[tokio::test]
+async fn pane_id_grouped_last_pane_with_real_winlink_preserves_surviving_family() {
+    let handler = RequestHandler::new();
+    let (_keeper, owner, peer, family_pane_id) =
+        create_grouped_last_pane_family(&handler, "pane-id-linked-group").await;
+    let linked_survivor = create_session(&handler, "pane-id-linked-survivor").await;
+    let linked = handler
+        .handle(Request::LinkWindow(LinkWindowRequest {
+            source: WindowTarget::with_window(owner.clone(), 0),
+            target: WindowTarget::with_window(linked_survivor.clone(), 1),
+            after: false,
+            before: false,
+            kill_destination: false,
+            detached: true,
+        }))
+        .await;
+    assert!(matches!(linked, Response::LinkWindow(_)), "{linked:?}");
+
+    let response = handler
+        .handle(Request::PaneKill(PaneKillRequest {
+            target: PaneTargetRef::by_id(peer.clone(), family_pane_id),
+            kill_all_except: false,
+        }))
+        .await;
+    assert!(matches!(response, Response::KillPane(_)), "{response:?}");
+
+    let state = handler.state.lock().await;
+    assert!(state.sessions.session(&owner).is_some());
+    assert!(state.sessions.session(&peer).is_none());
+    assert!(state
+        .sessions
+        .session(&linked_survivor)
+        .and_then(|session| session.window_at(1))
+        .is_some());
+    state
+        .ensure_panes_exist(&owner, &[family_pane_id])
+        .expect("the surviving real winlink family retains the shared pane runtime");
+}
+
+#[tokio::test]
+async fn pane_id_grouped_runtime_owner_with_real_winlink_transfers_surviving_family() {
+    let handler = RequestHandler::new();
+    let (_keeper, owner, peer, family_pane_id) =
+        create_grouped_last_pane_family(&handler, "pane-id-linked-owner").await;
+    let linked_survivor = create_session(&handler, "pane-id-linked-owner-survivor").await;
+    let linked = handler
+        .handle(Request::LinkWindow(LinkWindowRequest {
+            source: WindowTarget::with_window(owner.clone(), 0),
+            target: WindowTarget::with_window(linked_survivor.clone(), 1),
+            after: false,
+            before: false,
+            kill_destination: false,
+            detached: true,
+        }))
+        .await;
+    assert!(matches!(linked, Response::LinkWindow(_)), "{linked:?}");
+
+    let response = handler
+        .handle(Request::PaneKill(PaneKillRequest {
+            target: PaneTargetRef::by_id(owner.clone(), family_pane_id),
+            kill_all_except: false,
+        }))
+        .await;
+    assert!(matches!(response, Response::KillPane(_)), "{response:?}");
+
+    let state = handler.state.lock().await;
+    assert!(state.sessions.session(&owner).is_none());
+    assert!(state.sessions.session(&peer).is_some());
+    assert!(state
+        .sessions
+        .session(&linked_survivor)
+        .and_then(|session| session.window_at(1))
+        .is_some());
+    state
+        .ensure_panes_exist(&peer, &[family_pane_id])
+        .expect("the surviving peer owns the linked pane runtime");
+}
+
+#[tokio::test]
+async fn pane_id_duplicate_winlink_removes_only_the_resolved_alias() {
+    let handler = RequestHandler::new();
+    let source = create_session(&handler, "pane-id-duplicate-alias").await;
+    let _keeper = create_session(&handler, "pane-id-duplicate-keeper").await;
+    let linked = handler
+        .handle(Request::LinkWindow(LinkWindowRequest {
+            source: WindowTarget::with_window(source.clone(), 0),
+            target: WindowTarget::with_window(source.clone(), 1),
+            after: false,
+            before: false,
+            kill_destination: false,
+            detached: true,
+        }))
+        .await;
+    assert!(matches!(linked, Response::LinkWindow(_)), "{linked:?}");
+    let pane_id = {
+        let state = handler.state.lock().await;
+        pane_id(&state, &source, 0, 0)
+    };
+
+    let response = handler
+        .handle(Request::PaneKill(PaneKillRequest {
+            target: PaneTargetRef::by_id(source.clone(), pane_id),
+            kill_all_except: false,
+        }))
+        .await;
+    assert!(matches!(response, Response::KillPane(_)), "{response:?}");
+
+    let state = handler.state.lock().await;
+    let session = state.sessions.session(&source).expect("session survives");
+    assert_eq!(session.windows().len(), 1);
+    state
+        .ensure_panes_exist(&source, &[pane_id])
+        .expect("the unresolved duplicate alias retains the pane runtime");
+}
+
+#[tokio::test]
+async fn pane_id_grouped_alias_removal_preserves_live_output_subscription() {
+    let handler = RequestHandler::new();
+    let (_keeper, owner, peer, family_pane_id) =
+        create_grouped_last_pane_family(&handler, "pane-id-subscription").await;
+    let connection_id = 4242;
+    let subscribed = handler
+        .handle_subscribe_pane_output_ref(
+            connection_id,
+            SubscribePaneOutputRefRequest {
+                target: PaneTargetRef::by_id(owner.clone(), family_pane_id),
+                start: PaneOutputSubscriptionStart::Now,
+            },
+        )
+        .await;
+    let Response::SubscribePaneOutput(subscribed) = subscribed else {
+        panic!("live grouped pane should accept subscription: {subscribed:?}");
+    };
+
+    let response = handler
+        .handle(Request::PaneKill(PaneKillRequest {
+            target: PaneTargetRef::by_id(peer.clone(), family_pane_id),
+            kill_all_except: false,
+        }))
+        .await;
+    assert!(matches!(response, Response::KillPane(_)), "{response:?}");
+
+    let cursor = handler
+        .handle_pane_output_cursor(
+            connection_id,
+            PaneOutputCursorRequest {
+                subscription_id: subscribed.subscription_id,
+                max_events: Some(8),
+            },
+        )
+        .await;
+    assert!(
+        matches!(cursor, Response::PaneOutputCursor(_)),
+        "subscription to the still-live pane must survive alias removal: {cursor:?}"
+    );
+}
+
+#[tokio::test]
+async fn pane_id_runtime_owner_alias_removal_rekeys_live_output_subscription() {
+    let handler = RequestHandler::new();
+    let (_keeper, owner, peer, family_pane_id) =
+        create_grouped_last_pane_family(&handler, "pane-id-owner-subscription").await;
+    let connection_id = 4243;
+    let subscribed = handler
+        .handle_subscribe_pane_output_ref(
+            connection_id,
+            SubscribePaneOutputRefRequest {
+                target: PaneTargetRef::by_id(owner.clone(), family_pane_id),
+                start: PaneOutputSubscriptionStart::Now,
+            },
+        )
+        .await;
+    let Response::SubscribePaneOutput(subscribed) = subscribed else {
+        panic!("live grouped pane should accept subscription: {subscribed:?}");
+    };
+
+    let removed_owner = handler
+        .handle(Request::PaneKill(PaneKillRequest {
+            target: PaneTargetRef::by_id(owner, family_pane_id),
+            kill_all_except: false,
+        }))
+        .await;
+    assert!(
+        matches!(removed_owner, Response::KillPane(_)),
+        "{removed_owner:?}"
+    );
+    let live_cursor = handler
+        .handle_pane_output_cursor(
+            connection_id,
+            PaneOutputCursorRequest {
+                subscription_id: subscribed.subscription_id,
+                max_events: Some(8),
+            },
+        )
+        .await;
+    assert!(
+        matches!(live_cursor, Response::PaneOutputCursor(_)),
+        "{live_cursor:?}"
+    );
+
+    let removed_runtime = handler
+        .handle(Request::PaneKill(PaneKillRequest {
+            target: PaneTargetRef::by_id(peer, family_pane_id),
+            kill_all_except: false,
+        }))
+        .await;
+    assert!(
+        matches!(removed_runtime, Response::KillPane(_)),
+        "{removed_runtime:?}"
+    );
+    let closed_cursor = handler
+        .handle_pane_output_cursor(
+            connection_id,
+            PaneOutputCursorRequest {
+                subscription_id: subscribed.subscription_id,
+                max_events: Some(8),
+            },
+        )
+        .await;
+    assert!(
+        matches!(closed_cursor, Response::Error(_)),
+        "{closed_cursor:?}"
+    );
+}
+
+#[tokio::test]
+async fn pane_id_grouped_multiwindow_refreshes_mutated_owner() {
+    let handler = RequestHandler::new();
+    let owner = create_session(&handler, "pane-id-multi-owner").await;
+    let new_window = handler
+        .handle(Request::NewWindow(Box::new(NewWindowRequest {
+            target: owner.clone(),
+            name: None,
+            detached: true,
+            start_directory: None,
+            environment: None,
+            command: None,
+            process_command: None,
+            target_window_index: Some(1),
+            insert_at_target: false,
+        })))
+        .await;
+    assert!(
+        matches!(new_window, Response::NewWindow(_)),
+        "{new_window:?}"
+    );
+    let peer = create_grouped_session(&handler, "pane-id-multi-peer", &owner).await;
+    handler.wait_for_initial_panes_for_test().await;
+    let closing_pane_id = {
+        let state = handler.state.lock().await;
+        pane_id(&state, &peer, 0, 0)
+    };
+
+    let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+    handler
+        .register_attach(4343, owner.clone(), control_tx)
+        .await;
+    while tokio::time::timeout(Duration::from_millis(500), control_rx.recv())
+        .await
+        .is_ok()
+    {}
+
+    let response = handler
+        .handle(Request::PaneKill(PaneKillRequest {
+            target: PaneTargetRef::by_id(peer.clone(), closing_pane_id),
+            kill_all_except: false,
+        }))
+        .await;
+    assert!(matches!(response, Response::KillPane(_)), "{response:?}");
+
+    let control = tokio::time::timeout(Duration::from_millis(250), control_rx.recv())
+        .await
+        .expect("mutated non-addressed owner must be refreshed")
+        .expect("owner attach remains connected");
+    assert!(matches!(control, AttachControl::Switch(_)), "{control:?}");
 }
 
 #[tokio::test]

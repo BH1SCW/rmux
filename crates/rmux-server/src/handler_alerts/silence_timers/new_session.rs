@@ -1,11 +1,12 @@
 use rmux_proto::{SessionName, WindowTarget};
 
-use super::{desired_silence_timers, RequestHandler, SilenceTimerState};
+use super::{desired_silence_timers, monitor_silence_seconds, RequestHandler, SilenceTimerState};
 
 impl RequestHandler {
     pub(in crate::handler) async fn sync_new_session_silence_timers(
         &self,
         session_name: &SessionName,
+        template_session: Option<&SessionName>,
     ) {
         // Serialize with cancel_session_silence_timers: every state-derived
         // timer producer holds the state lock across its timers-map mutation,
@@ -24,24 +25,29 @@ impl RequestHandler {
                 .collect::<Vec<_>>();
             let desired = desired_silence_timers(&state, &targets);
             let group_members = state.sessions.session_group_members(session_name);
+            let mut inheritance_sources = Vec::new();
+            if let Some(template_session) = template_session.filter(|template| {
+                *template != session_name && state.sessions.session(template).is_some()
+            }) {
+                inheritance_sources.push(template_session.clone());
+            }
+            for member in group_members {
+                if member != *session_name && !inheritance_sources.contains(&member) {
+                    inheritance_sources.push(member);
+                }
+            }
             let inherited_from = desired
                 .iter()
                 .map(|desired| {
-                    group_members
-                        .iter()
-                        .filter(|member| *member != session_name)
-                        .find_map(|member| {
-                            let member_session = state.sessions.session(member)?;
-                            let preferred_index = desired.target.window_index();
-                            if member_session
-                                .window_at(preferred_index)
-                                .is_some_and(|window| window.id() == desired.window_id)
-                            {
-                                return Some(WindowTarget::with_window(
-                                    member.clone(),
-                                    preferred_index,
-                                ));
-                            }
+                    inheritance_sources.iter().find_map(|member| {
+                        let member_session = state.sessions.session(member)?;
+                        let preferred_index = desired.target.window_index();
+                        let source_target = if member_session
+                            .window_at(preferred_index)
+                            .is_some_and(|window| window.id() == desired.window_id)
+                        {
+                            WindowTarget::with_window(member.clone(), preferred_index)
+                        } else {
                             let mut matches = member_session
                                 .windows()
                                 .iter()
@@ -50,8 +56,15 @@ impl RequestHandler {
                                     WindowTarget::with_window(member.clone(), index)
                                 });
                             let only_match = matches.next()?;
-                            matches.next().is_none().then_some(only_match)
-                        })
+                            matches.next().is_none().then_some(only_match)?
+                        };
+                        let was_monitored = monitor_silence_seconds(
+                            &state.options,
+                            source_target.session_name(),
+                            source_target.window_index(),
+                        ) > 0;
+                        Some((source_target, was_monitored))
+                    })
                 })
                 .collect::<Vec<_>>();
             (desired, inherited_from)
@@ -63,7 +76,7 @@ impl RequestHandler {
                 .silence_timers
                 .lock()
                 .expect("silence timer mutex must not be poisoned");
-            for (desired, source_target) in desired.into_iter().zip(inherited_from) {
+            for (desired, inheritance) in desired.into_iter().zip(inherited_from) {
                 let next_generation = timers
                     .get(&desired.target)
                     .map_or(1, |timer| timer.generation.saturating_add(1));
@@ -73,10 +86,14 @@ impl RequestHandler {
                 if desired.seconds == 0 {
                     continue;
                 }
-                let Some(source_target) = source_target else {
+                let Some((source_target, source_was_monitored)) = inheritance else {
                     configure_fresh.push(desired);
                     continue;
                 };
+                if !source_was_monitored {
+                    configure_fresh.push(desired);
+                    continue;
+                }
                 let inherited_deadline = timers.get(&source_target).and_then(|source| {
                     (source.window_id == desired.window_id).then_some(source.deadline)
                 });

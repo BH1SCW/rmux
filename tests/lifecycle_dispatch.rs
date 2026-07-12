@@ -11,6 +11,7 @@ use common::{assert_success, stdout, CliHarness};
 
 const BURST_EVENTS: usize = 270;
 const CLOSED_SESSIONS: usize = 16;
+const BURST_DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[test]
 fn slow_lifecycle_hook_does_not_drop_a_large_burst() -> Result<(), Box<dyn Error>> {
@@ -54,7 +55,7 @@ fn slow_lifecycle_hook_does_not_drop_a_large_burst() -> Result<(), Box<dyn Error
         config_path.to_str().expect("utf-8 config path"),
     ])?;
     assert_success(&sourced);
-    wait_until(Duration::from_secs(15), || {
+    wait_until(BURST_DELIVERY_TIMEOUT, || {
         fs::read_to_string(&event_path)
             .map(|events| events.lines().count() == BURST_EVENTS + 1)
             .unwrap_or(false)

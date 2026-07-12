@@ -770,6 +770,232 @@ async fn window_unlinked_hooks_keep_removed_window_name_and_id() {
 }
 
 #[tokio::test]
+async fn kill_window_renumbered_unlinked_hook_keeps_removed_formats_and_active_target() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("kill-window-unlinked-target");
+    create_session(&handler, alpha.as_str()).await;
+    for (window_index, name) in [(1, "removed"), (2, "renumbered")] {
+        let response = handler
+            .handle(Request::NewWindow(Box::new(NewWindowRequest {
+                target: alpha.clone(),
+                name: Some(name.to_owned()),
+                detached: true,
+                start_directory: None,
+                environment: None,
+                command: None,
+                process_command: None,
+                target_window_index: Some(window_index),
+                insert_at_target: false,
+            })))
+            .await;
+        assert!(matches!(response, Response::NewWindow(_)), "{response:?}");
+    }
+
+    let (active_window_id, removed_window_id, renumbered_window_id) = {
+        let state = handler.state.lock().await;
+        let session = state.sessions.session(&alpha).expect("alpha exists");
+        (
+            session.window_at(0).expect("active window exists").id(),
+            session.window_at(1).expect("removed window exists").id(),
+            session.window_at(2).expect("renumbered window exists").id(),
+        )
+    };
+    assert!(matches!(
+        handler
+            .handle(Request::SetOption(SetOptionRequest {
+                scope: ScopeSelector::Session(alpha.clone()),
+                option: OptionName::RenumberWindows,
+                value: "on".to_owned(),
+                mode: SetOptionMode::Replace,
+            }))
+            .await,
+        Response::SetOption(_)
+    ));
+    set_global_hook(
+        &handler,
+        HookName::WindowUnlinked,
+        &format!(
+            "if-shell -F '#{{==:#{{window_id}} #{{hook_window}} #{{hook_window_name}},{active_window_id} {removed_window_id} removed}}' 'set-buffer -b kill-window-unlinked-target active-removed' 'set-buffer -b kill-window-unlinked-target wrong'"
+        ),
+    )
+    .await;
+
+    let response = handler
+        .handle(Request::KillWindow(rmux_proto::KillWindowRequest {
+            target: WindowTarget::with_window(alpha.clone(), 1),
+            kill_all_others: false,
+        }))
+        .await;
+    assert!(matches!(response, Response::KillWindow(_)), "{response:?}");
+
+    assert_eq!(
+        buffer_text(&handler, "kill-window-unlinked-target").await,
+        Some("active-removed".to_owned()),
+        "window-unlinked must target the active survivor while preserving the removed window formats"
+    );
+    let state = handler.state.lock().await;
+    let session = state.sessions.session(&alpha).expect("alpha survives");
+    assert_eq!(session.active_window_index(), 0);
+    assert_eq!(
+        session
+            .window_at(1)
+            .expect("old window 2 was renumbered")
+            .id(),
+        renumbered_window_id
+    );
+}
+
+#[tokio::test]
+async fn unlink_window_unlinked_hook_targets_the_surviving_window_alias() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("unlink-window-unlinked-source");
+    let keeper = session_name("unlink-window-unlinked-keeper");
+    create_session(&handler, alpha.as_str()).await;
+    create_session(&handler, keeper.as_str()).await;
+    let response = handler
+        .handle(Request::NewWindow(Box::new(NewWindowRequest {
+            target: alpha.clone(),
+            name: Some("linked".to_owned()),
+            detached: true,
+            start_directory: None,
+            environment: None,
+            command: None,
+            process_command: None,
+            target_window_index: Some(1),
+            insert_at_target: false,
+        })))
+        .await;
+    assert!(matches!(response, Response::NewWindow(_)), "{response:?}");
+    let linked_window_id = {
+        let state = handler.state.lock().await;
+        state
+            .sessions
+            .session(&alpha)
+            .and_then(|session| session.window_at(1))
+            .expect("linked source exists")
+            .id()
+    };
+    let response = handler
+        .handle(Request::LinkWindow(rmux_proto::LinkWindowRequest {
+            source: WindowTarget::with_window(alpha.clone(), 1),
+            target: WindowTarget::with_window(keeper.clone(), 5),
+            after: false,
+            before: false,
+            kill_destination: false,
+            detached: true,
+        }))
+        .await;
+    assert!(matches!(response, Response::LinkWindow(_)), "{response:?}");
+    set_global_hook(
+        &handler,
+        HookName::WindowUnlinked,
+        &format!(
+            "if-shell -F '#{{==:#{{window_id}},{linked_window_id}}}' 'set-buffer -b unlink-window-unlinked-target alias' 'set-buffer -b unlink-window-unlinked-target wrong'"
+        ),
+    )
+    .await;
+
+    let response = handler
+        .handle(Request::UnlinkWindow(rmux_proto::UnlinkWindowRequest {
+            target: WindowTarget::with_window(alpha.clone(), 1),
+            kill_if_last: false,
+        }))
+        .await;
+    assert!(
+        matches!(response, Response::UnlinkWindow(_)),
+        "{response:?}"
+    );
+
+    assert_eq!(
+        buffer_text(&handler, "unlink-window-unlinked-target").await,
+        Some("alias".to_owned()),
+        "window-unlinked must follow the stable window identity to its surviving alias"
+    );
+    let state = handler.state.lock().await;
+    assert!(state
+        .sessions
+        .session(&alpha)
+        .and_then(|session| session.window_at(1))
+        .is_none());
+    assert_eq!(
+        state
+            .sessions
+            .session(&keeper)
+            .and_then(|session| session.window_at(5))
+            .expect("surviving alias remains linked")
+            .id(),
+        linked_window_id
+    );
+}
+
+#[tokio::test]
+async fn unlink_window_kill_if_last_renumbered_hook_keeps_removed_formats_and_active_target() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("unlink-kill-unlinked-target");
+    create_session(&handler, alpha.as_str()).await;
+    for window_index in [1, 2] {
+        let response = handler
+            .handle(Request::NewWindow(Box::new(NewWindowRequest {
+                target: alpha.clone(),
+                name: Some(format!("window-{window_index}")),
+                detached: true,
+                start_directory: None,
+                environment: None,
+                command: None,
+                process_command: None,
+                target_window_index: Some(window_index),
+                insert_at_target: false,
+            })))
+            .await;
+        assert!(matches!(response, Response::NewWindow(_)), "{response:?}");
+    }
+    let (active_window_id, removed_window_id) = {
+        let state = handler.state.lock().await;
+        let session = state.sessions.session(&alpha).expect("alpha exists");
+        (
+            session.window_at(0).expect("active window exists").id(),
+            session.window_at(1).expect("removed window exists").id(),
+        )
+    };
+    assert!(matches!(
+        handler
+            .handle(Request::SetOption(SetOptionRequest {
+                scope: ScopeSelector::Session(alpha.clone()),
+                option: OptionName::RenumberWindows,
+                value: "on".to_owned(),
+                mode: SetOptionMode::Replace,
+            }))
+            .await,
+        Response::SetOption(_)
+    ));
+    set_global_hook(
+        &handler,
+        HookName::WindowUnlinked,
+        &format!(
+            "if-shell -F '#{{==:#{{window_id}} #{{hook_window}} #{{hook_window_name}},{active_window_id} {removed_window_id} window-1}}' 'set-buffer -b unlink-kill-unlinked-target active-removed' 'set-buffer -b unlink-kill-unlinked-target wrong'"
+        ),
+    )
+    .await;
+
+    let response = handler
+        .handle(Request::UnlinkWindow(rmux_proto::UnlinkWindowRequest {
+            target: WindowTarget::with_window(alpha.clone(), 1),
+            kill_if_last: true,
+        }))
+        .await;
+    assert!(
+        matches!(response, Response::UnlinkWindow(_)),
+        "{response:?}"
+    );
+
+    assert_eq!(
+        buffer_text(&handler, "unlink-kill-unlinked-target").await,
+        Some("active-removed".to_owned()),
+        "destructive unlink must target the active survivor while preserving the removed window formats"
+    );
+}
+
+#[tokio::test]
 async fn relative_move_window_unlinked_hook_follows_the_moved_window_identity() {
     let handler = RequestHandler::new();
     let alpha = session_name("relative-move-unlinked");

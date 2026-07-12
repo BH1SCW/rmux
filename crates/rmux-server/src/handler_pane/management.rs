@@ -12,7 +12,7 @@ use crate::pane_io::AttachControl;
 use crate::pane_terminals::HandlerState;
 use crate::terminal::validate_process_command;
 
-use super::pane_kill_effects::KillPaneLifecycleBatch;
+use super::pane_kill_effects::{after_kill_pane_target, KillPaneLifecycleBatch};
 use super::pane_split_effects::{apply_split_window_effects, split_window_effects};
 
 pub(in crate::handler) struct SplitWindowParts {
@@ -125,6 +125,11 @@ impl RequestHandler {
         let spawn_environment = client_spawn_environment(client_environment.as_ref());
         let response = {
             let mut state = self.state.lock().await;
+            if let Err(error) =
+                super::super::require_expected_session_identity(&state, &session_name)
+            {
+                return Response::Error(ErrorResponse { error });
+            }
             let start_directory = match render_start_directory_template(
                 &state,
                 &format_target,
@@ -229,6 +234,7 @@ impl RequestHandler {
             destroyed_sessions,
             removed_subscription_keys,
             removed_pane_ids,
+            after_hook_target,
         ) = {
             let mut state = self.state.lock().await;
             let hook_batch =
@@ -245,10 +251,13 @@ impl RequestHandler {
                         Vec::new(),
                         &[],
                     );
-                    let affected_sessions = result.affected_sessions.clone();
+                    let mut affected_sessions = result.affected_sessions.clone();
+                    state.expand_with_active_window_linked_session_families(&mut affected_sessions);
                     let destroyed_sessions = result.destroyed_sessions.clone();
                     let lifecycle_events =
                         hook_batch.prepare_committed(&mut state, &destroyed_sessions);
+                    let after_hook_target =
+                        after_kill_pane_target(&state, &result.hook_context, &affected_sessions);
                     if !result.session_destroyed && result.response.window_destroyed {
                         let _ = state.hooks.remove_window(&WindowTarget::with_window(
                             session_name.clone(),
@@ -265,6 +274,7 @@ impl RequestHandler {
                         destroyed_sessions,
                         removed_subscription_keys,
                         result.removed_pane_ids,
+                        after_hook_target,
                     )
                 }
                 Err(error) => (
@@ -274,9 +284,25 @@ impl RequestHandler {
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
+                    None,
                 ),
             }
         };
+
+        if matches!(response, Response::KillPane(_)) {
+            match after_hook_target {
+                Some(target) => self.queue_exact_pane_inline_hook(
+                    HookName::AfterKillPane,
+                    target.target,
+                    target.identity,
+                    PendingInlineHookFormat::AfterCommand,
+                ),
+                None => self.queue_missing_target_inline_hook(
+                    HookName::AfterKillPane,
+                    PendingInlineHookFormat::AfterCommand,
+                ),
+            }
+        }
 
         for (destroyed_session, session_id) in &destroyed_sessions {
             self.prune_web_session(Some((
@@ -298,16 +324,33 @@ impl RequestHandler {
                 .iter()
                 .map(|(destroyed_session, _)| destroyed_session.clone())
                 .collect::<Vec<_>>();
-            self.remove_session_leases(&destroyed_names);
+            let destroyed_identities = destroyed_sessions
+                .iter()
+                .map(|(session_name, session_id)| {
+                    (session_name.clone(), SessionId::new(*session_id))
+                })
+                .collect::<Vec<_>>();
+            self.remove_session_leases(&destroyed_identities);
+            for affected_session in &affected_sessions {
+                if let Some((_, session_id)) = destroyed_identities
+                    .iter()
+                    .find(|(session_name, _)| session_name == affected_session)
+                {
+                    self.exit_attached_session_identity(affected_session, *session_id)
+                        .await;
+                    self.cancel_session_silence_timers(affected_session).await;
+                    self.refresh_control_session(affected_session).await;
+                }
+            }
             for affected_session in affected_sessions {
                 if destroyed_names.contains(&affected_session) {
-                    self.exit_attached_session(&affected_session).await;
-                    self.cancel_session_silence_timers(&affected_session).await;
-                    self.refresh_control_session(&affected_session).await;
-                } else {
-                    self.dismiss_mode_tree_for_session(&affected_session).await;
-                    self.refresh_attached_session(&affected_session).await;
+                    continue;
                 }
+                let _ = self
+                    .reconcile_attached_session_size_and_emit(&affected_session)
+                    .await;
+                self.dismiss_mode_tree_for_session(&affected_session).await;
+                self.refresh_attached_session(&affected_session).await;
             }
             if !destroyed_names.is_empty() {
                 let _ = self.queue_shutdown_if_server_empty().await;

@@ -10,10 +10,14 @@ use super::super::RequestHandler;
 use super::{monitor_silence_seconds, SilenceTimerState};
 use crate::pane_terminals::HandlerState;
 
+#[path = "silence_timers/deadline_fanout.rs"]
+mod deadline_fanout;
 #[path = "silence_timers/new_session.rs"]
 mod new_session;
 #[path = "silence_timers/window_mutations.rs"]
 mod window_mutations;
+
+pub(in crate::handler) use deadline_fanout::SilenceTimerDeadlineFanout;
 
 #[derive(Clone)]
 struct DesiredSilenceTimer {
@@ -164,6 +168,7 @@ impl RequestHandler {
         destination_targets: Vec<WindowTarget>,
         reindexed_session_names: Vec<SessionName>,
         index_map: BTreeMap<u32, u32>,
+        deadline_fanout: Option<SilenceTimerDeadlineFanout>,
     ) {
         let desired_destinations = desired_silence_timers(state, &destination_targets);
 
@@ -194,6 +199,7 @@ impl RequestHandler {
             reindexed_targets,
             destination_targets,
             desired_destinations,
+            deadline_fanout,
         );
     }
 
@@ -222,7 +228,7 @@ impl RequestHandler {
                 })
                 .collect::<Vec<_>>()
         };
-        self.apply_silence_timer_reindex(state, reindexed_targets, Vec::new(), Vec::new());
+        self.apply_silence_timer_reindex(state, reindexed_targets, Vec::new(), Vec::new(), None);
     }
 
     fn apply_silence_timer_reindex(
@@ -231,6 +237,7 @@ impl RequestHandler {
         reindexed_targets: Vec<(WindowTarget, WindowTarget)>,
         removed_targets: Vec<WindowTarget>,
         desired_destinations: Vec<DesiredSilenceTimer>,
+        deadline_fanout: Option<SilenceTimerDeadlineFanout>,
     ) {
         let mut touched_targets = removed_targets.into_iter().collect::<HashSet<_>>();
         touched_targets.extend(
@@ -319,7 +326,14 @@ impl RequestHandler {
             if desired.seconds == 0 {
                 continue;
             }
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(desired.seconds);
+            let deadline = match deadline_fanout
+                .filter(|fanout| fanout.window_id == desired.window_id)
+                .map(|fanout| fanout.deadline)
+            {
+                Some(Some(deadline)) => deadline,
+                Some(None) => continue,
+                None => tokio::time::Instant::now() + Duration::from_secs(desired.seconds),
+            };
             let task = self.spawn_silence_timer_task(
                 target.clone(),
                 desired.session_id,

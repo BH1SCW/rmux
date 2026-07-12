@@ -44,6 +44,47 @@ async fn swap_window_preserves_group_peer_selection_by_winlink_index() {
 }
 
 #[tokio::test]
+async fn swap_window_permutes_group_peer_duplicate_alias_alerts_without_selection() {
+    let handler = RequestHandler::new();
+    let owner = session_name("swap-alert-duplicate-owner");
+    let peer = session_name("swap-alert-duplicate-peer");
+    create_session(&handler, owner.as_str()).await;
+    link_duplicate_window(&handler, &owner, 0, 1).await;
+    create_grouped_session(&handler, peer.as_str(), &owner).await;
+    {
+        let mut state = handler.state.lock().await;
+        let peer_session = state
+            .sessions
+            .session_mut(&peer)
+            .expect("group peer exists");
+        peer_session
+            .select_window(1)
+            .expect("peer selects the second winlink");
+        assert!(peer_session.add_winlink_alert_flags(0, rmux_core::WINLINK_ACTIVITY));
+        assert!(peer_session.add_winlink_alert_flags(1, rmux_core::WINLINK_BELL));
+    }
+
+    let response = handler
+        .handle(Request::SwapWindow(SwapWindowRequest {
+            source: WindowTarget::with_window(owner.clone(), 0),
+            target: WindowTarget::with_window(owner, 1),
+            detached: true,
+        }))
+        .await;
+    assert!(matches!(response, Response::SwapWindow(_)), "{response:?}");
+
+    let state = handler.state.lock().await;
+    let peer_session = state.sessions.session(&peer).expect("group peer survives");
+    assert_eq!(peer_session.active_window_index(), 1);
+    assert_eq!(peer_session.last_window_index(), Some(0));
+    assert_eq!(peer_session.winlink_alert_flags(0), rmux_core::WINLINK_BELL);
+    assert_eq!(
+        peer_session.winlink_alert_flags(1),
+        rmux_core::WINLINK_ACTIVITY
+    );
+}
+
+#[tokio::test]
 async fn swap_window_preserves_unrelated_and_grouped_peer_silence_deadlines() {
     let handler = RequestHandler::new();
     let alpha = session_name("swap-silence-alpha");

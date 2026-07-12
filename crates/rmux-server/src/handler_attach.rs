@@ -18,6 +18,52 @@ use crate::terminal::TerminalProfile;
 
 pub(super) const ATTACH_CONTROL_BACKLOG_LIMIT: usize = 64;
 
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct AttachControlIdentityPause {
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+static ATTACH_CONTROL_IDENTITY_PAUSE: std::sync::Mutex<
+    Option<(u32, std::sync::Arc<AttachControlIdentityPause>)>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn install_attach_control_identity_pause(
+    attach_pid: u32,
+) -> std::sync::Arc<AttachControlIdentityPause> {
+    let pause = std::sync::Arc::new(AttachControlIdentityPause::default());
+    *ATTACH_CONTROL_IDENTITY_PAUSE
+        .lock()
+        .expect("attach control identity pause lock") = Some((attach_pid, pause.clone()));
+    pause
+}
+
+#[cfg(test)]
+async fn pause_after_attach_control_identity_capture(attach_pid: u32) {
+    let pause = ATTACH_CONTROL_IDENTITY_PAUSE
+        .lock()
+        .expect("attach control identity pause lock")
+        .as_ref()
+        .filter(|(paused_pid, _)| *paused_pid == attach_pid)
+        .map(|(_, pause)| pause.clone());
+    let Some(pause) = pause else {
+        return;
+    };
+    pause.reached.notify_one();
+    pause.release.notified().await;
+    let mut installed = ATTACH_CONTROL_IDENTITY_PAUSE
+        .lock()
+        .expect("attach control identity pause lock");
+    if installed.as_ref().is_some_and(|(paused_pid, current)| {
+        *paused_pid == attach_pid && std::sync::Arc::ptr_eq(current, &pause)
+    }) {
+        *installed = None;
+    }
+}
+
 #[path = "handler_attach/key_table.rs"]
 mod key_table;
 #[path = "handler_attach/refresh.rs"]
@@ -30,7 +76,9 @@ mod resize_policy;
 mod state;
 
 pub(crate) use crate::client_flags::ClientFlags;
-pub(in crate::handler) use resize_policy::AttachedWindowSizePolicy;
+pub(in crate::handler) use resize_policy::{
+    surviving_attached_resize_targets, AttachedWindowSizePolicy,
+};
 pub(crate) use state::AttachRegistration;
 pub(super) use state::{
     ActiveAttach, ActiveAttachState, DisplayPanesClientState, DisplayPanesLabel,
@@ -154,12 +202,75 @@ impl RequestHandler {
         attach_pid: u32,
         command: AttachControl,
         command_name: &str,
+    ) -> Result<rmux_proto::SessionName, rmux_proto::RmuxError> {
+        if matches!(command, AttachControl::Switch(_)) {
+            return Err(rmux_proto::RmuxError::Server(
+                "session switch requires a stable session identity".to_owned(),
+            ));
+        }
+        self.send_attach_control_with_expected_session_id(
+            attach_pid,
+            command,
+            command_name,
+            None,
+            None,
+        )
+        .await
+    }
+
+    pub(super) async fn send_attach_control_for_session_identity(
+        &self,
+        attach_pid: u32,
+        command: AttachControl,
+        command_name: &str,
+        next_session_name: rmux_proto::SessionName,
+        expected_session_id: rmux_proto::SessionId,
+    ) -> Result<rmux_proto::SessionName, rmux_proto::RmuxError> {
+        self.send_attach_control_with_expected_session_id(
+            attach_pid,
+            command,
+            command_name,
+            Some(next_session_name),
+            Some(expected_session_id),
+        )
+        .await
+    }
+
+    async fn send_attach_control_with_expected_session_id(
+        &self,
+        attach_pid: u32,
+        command: AttachControl,
+        command_name: &str,
         next_session_name: Option<rmux_proto::SessionName>,
+        expected_session_id: Option<rmux_proto::SessionId>,
     ) -> Result<rmux_proto::SessionName, rmux_proto::RmuxError> {
         let is_switch = matches!(command, AttachControl::Switch(_));
+        let next_session_id = if let Some(session_name) = next_session_name.as_ref() {
+            let state = self.state.lock().await;
+            let session_id = state
+                .sessions
+                .session(session_name)
+                .ok_or_else(|| rmux_proto::RmuxError::SessionNotFound(session_name.to_string()))?
+                .id();
+            if expected_session_id.is_some_and(|expected| expected != session_id) {
+                return Err(rmux_proto::RmuxError::SessionNotFound(
+                    session_name.to_string(),
+                ));
+            }
+            Some(session_id)
+        } else {
+            None
+        };
+        #[cfg(test)]
+        pause_after_attach_control_identity_capture(attach_pid).await;
         let switch_changes_session = if is_switch {
-            self.attach_switch_changes_session(attach_pid, next_session_name.as_ref(), command_name)
-                .await?
+            self.attach_switch_changes_session(
+                attach_pid,
+                next_session_name.as_ref(),
+                next_session_id,
+                command_name,
+            )
+            .await?
         } else {
             false
         };
@@ -176,6 +287,24 @@ impl RequestHandler {
                 | AttachControl::DetachKill
                 | AttachControl::DetachExecShellCommand(_)
         );
+        // Keep the model generation stable until the attached client has been
+        // updated. Otherwise a kill/recreate of the same session name between
+        // target construction and this assignment can bind the client to a
+        // stale target while recording the replacement session's name.
+        let state = self.state.lock().await;
+        if let (Some(session_name), Some(expected_session_id)) =
+            (next_session_name.as_ref(), next_session_id)
+        {
+            let current_session_id = state
+                .sessions
+                .session(session_name)
+                .map(rmux_core::Session::id);
+            if current_session_id != Some(expected_session_id) {
+                return Err(rmux_proto::RmuxError::SessionNotFound(
+                    session_name.to_string(),
+                ));
+            }
+        }
         let mut active_attach = self.active_attach.lock().await;
         let Some(active) = active_attach.by_pid.get_mut(&attach_pid) else {
             return Err(attached_client_required(command_name));
@@ -183,11 +312,11 @@ impl RequestHandler {
         let previous_session_name = active.session_name.clone();
         let mut overlay_to_terminate = None;
 
-        if is_switch
-            && next_session_name
-                .as_ref()
-                .is_some_and(|session_name| session_name != &active.session_name)
-        {
+        let switches_session_identity = next_session_name.as_ref().is_some_and(|session_name| {
+            session_name != &active.session_name
+                || next_session_id.is_some_and(|session_id| session_id != active.session_id)
+        });
+        if is_switch && switches_session_identity {
             overlay_to_terminate = reset_interactive_attach_state_for_session_switch(active);
         }
         let closing_control = matches!(
@@ -204,10 +333,13 @@ impl RequestHandler {
             );
         if render_stream_switch_refresh {
             if let Some(session_name) = next_session_name {
-                if session_name != active.session_name {
+                if switches_session_identity {
                     active.last_session = Some(active.session_name.clone());
+                    active.last_session_id = Some(active.session_id);
                 }
                 active.session_name = session_name;
+                active.session_id = next_session_id
+                    .expect("a session switch target must carry its stable identity");
             }
             if !active.render_refresh_pending {
                 active.render_refresh_pending = true;
@@ -218,6 +350,7 @@ impl RequestHandler {
                 }
             }
             drop(active_attach);
+            drop(state);
             if clear_prompt {
                 self.clear_prompt_for_attach(attach_pid).await;
             }
@@ -261,12 +394,16 @@ impl RequestHandler {
             active.closing.store(true, Ordering::SeqCst);
         }
         if let Some(session_name) = next_session_name {
-            if session_name != active.session_name {
+            if switches_session_identity {
                 active.last_session = Some(active.session_name.clone());
+                active.last_session_id = Some(active.session_id);
             }
             active.session_name = session_name;
+            active.session_id =
+                next_session_id.expect("a session switch target must carry its stable identity");
         }
         drop(active_attach);
+        drop(state);
 
         if clear_prompt {
             self.clear_prompt_for_attach(attach_pid).await;
@@ -283,6 +420,7 @@ impl RequestHandler {
         &self,
         attach_pid: u32,
         next_session_name: Option<&rmux_proto::SessionName>,
+        next_session_id: Option<rmux_proto::SessionId>,
         command_name: &str,
     ) -> Result<bool, rmux_proto::RmuxError> {
         let Some(next_session_name) = next_session_name else {
@@ -293,39 +431,52 @@ impl RequestHandler {
             .by_pid
             .get(&attach_pid)
             .ok_or_else(|| attached_client_required(command_name))?;
-        Ok(next_session_name != &active.session_name)
+        Ok(next_session_name != &active.session_name
+            || next_session_id.is_some_and(|session_id| session_id != active.session_id))
     }
 
-    pub(super) async fn exit_attached_session(&self, session_name: &rmux_proto::SessionName) {
-        self.close_attached_session(session_name, || AttachControl::Exited)
+    pub(super) async fn exit_attached_session_identity(
+        &self,
+        session_name: &rmux_proto::SessionName,
+        session_id: rmux_proto::SessionId,
+    ) {
+        self.close_attached_session(session_name, session_id, || AttachControl::Exited)
             .await;
     }
 
     async fn close_attached_session<F>(
         &self,
         session_name: &rmux_proto::SessionName,
+        session_id: rmux_proto::SessionId,
         mut control: F,
     ) where
         F: FnMut() -> AttachControl,
     {
         let mut overlay_jobs = Vec::new();
+        let mut removed_pids = Vec::new();
         let mut active_attach = self.active_attach.lock().await;
         for active in active_attach.by_pid.values_mut() {
-            if active.last_session.as_ref() == Some(session_name) {
+            if active.last_session.as_ref() == Some(session_name)
+                && active.last_session_id == Some(session_id)
+            {
                 active.last_session = None;
+                active.last_session_id = None;
             }
         }
-        active_attach.by_pid.retain(|_, active| {
-            if &active.session_name != session_name {
+        active_attach.by_pid.retain(|pid, active| {
+            if &active.session_name != session_name || active.session_id != session_id {
                 return true;
             }
 
             overlay_jobs.push(active.overlay.take());
+            removed_pids.push(*pid);
             let _ = active.control_tx.send(control());
             active.closing.store(true, Ordering::SeqCst);
             false
         });
-        active_attach.forget_session_windows(session_name);
+        for pid in removed_pids {
+            active_attach.forget_attached_client_windows(pid);
+        }
         drop(active_attach);
         self.bump_active_attach_epoch();
         for overlay in overlay_jobs {
@@ -862,10 +1013,14 @@ mod tests {
 
     use rmux_core::{command_parser::CommandParser, OptionStore, PaneGeometry};
     use rmux_os::identity::UserIdentity;
-    use rmux_proto::{NewSessionRequest, Request, Response, SessionName, TerminalSize};
+    use rmux_proto::{
+        KillSessionRequest, NewSessionRequest, OptionName, Request, Response, ScopeSelector,
+        SessionName, SetOptionMode, TerminalSize,
+    };
     use tokio::sync::mpsc;
 
     use super::{
+        attach_target_for_session, install_attach_control_identity_pause,
         reset_interactive_attach_state_for_session_switch, ActiveAttach, AttachRegistration,
         RequestHandler, ATTACH_CONTROL_BACKLOG_LIMIT,
     };
@@ -880,6 +1035,7 @@ mod tests {
     async fn attach_control_backlog_limit_removes_slow_client() {
         let handler = RequestHandler::new();
         let session_name = SessionName::new("alpha").expect("valid session name");
+        create_test_session(&handler, &session_name).await;
         let (control_tx, _control_rx) = mpsc::unbounded_channel();
         let control_backlog = Arc::new(AtomicUsize::new(ATTACH_CONTROL_BACKLOG_LIMIT));
         let uid = current_owner_uid();
@@ -888,6 +1044,7 @@ mod tests {
             .register_attach_with_access(
                 77,
                 session_name.clone(),
+                None,
                 AttachRegistration {
                     control_tx,
                     control_backlog: control_backlog.clone(),
@@ -902,10 +1059,11 @@ mod tests {
                     client_size: Some(TerminalSize { cols: 80, rows: 24 }),
                 },
             )
-            .await;
+            .await
+            .expect("attach registration succeeds");
 
         let error = handler
-            .send_attach_control(77, AttachControl::Refresh, "refresh-client", None)
+            .send_attach_control(77, AttachControl::Refresh, "refresh-client")
             .await
             .expect_err("overloaded attach client should reject refresh");
 
@@ -921,6 +1079,7 @@ mod tests {
     async fn render_stream_refresh_substitution_does_not_advance_render_generation() {
         let handler = RequestHandler::new();
         let session_name = SessionName::new("alpha").expect("valid session name");
+        create_test_session(&handler, &session_name).await;
         let (control_tx, mut control_rx) = mpsc::unbounded_channel();
         let control_backlog = Arc::new(AtomicUsize::new(0));
         let uid = current_owner_uid();
@@ -929,6 +1088,7 @@ mod tests {
             .register_attach_with_access(
                 77,
                 session_name.clone(),
+                None,
                 AttachRegistration {
                     control_tx,
                     control_backlog: control_backlog.clone(),
@@ -943,7 +1103,8 @@ mod tests {
                     client_size: Some(TerminalSize { cols: 80, rows: 24 }),
                 },
             )
-            .await;
+            .await
+            .expect("attach registration succeeds");
 
         let pane_output = pane_output_channel();
         let (pane_output_start_sequence, pane_output) = pane_output.subscribe_live_from_now();
@@ -965,13 +1126,15 @@ mod tests {
             persistent_overlay_state_id: None,
             live_pane: None,
         };
+        let target_session_id = test_session_id(&handler, &session_name).await;
 
         handler
-            .send_attach_control(
+            .send_attach_control_for_session_identity(
                 77,
                 AttachControl::switch(target),
                 "switch-client",
-                Some(session_name.clone()),
+                session_name.clone(),
+                target_session_id,
             )
             .await
             .expect("render-stream refresh substitution should be accepted");
@@ -1052,13 +1215,15 @@ mod tests {
             persistent_overlay_state_id: None,
             live_pane: None,
         };
+        let target_session_id = test_session_id(&handler, &beta).await;
 
         handler
-            .send_attach_control(
+            .send_attach_control_for_session_identity(
                 77,
                 AttachControl::switch(target),
                 "switch-client",
-                Some(beta),
+                beta,
+                target_session_id,
             )
             .await
             .expect("session switch succeeds");
@@ -1081,6 +1246,158 @@ mod tests {
         assert!(active.mode_tree_frame.is_none());
     }
 
+    #[tokio::test]
+    async fn session_switch_fails_closed_when_target_name_is_recreated_after_capture() {
+        let handler = RequestHandler::new();
+        let alpha = SessionName::new("switch-identity-alpha").expect("valid session name");
+        let beta = SessionName::new("switch-identity-beta").expect("valid session name");
+        create_test_session(&handler, &alpha).await;
+        create_test_session(&handler, &beta).await;
+
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+        handler
+            .register_attach(91_337, alpha.clone(), control_tx)
+            .await;
+        let alpha_id = handler
+            .active_attach
+            .lock()
+            .await
+            .by_pid
+            .get(&91_337)
+            .expect("attach exists")
+            .session_id;
+
+        let pane_output = pane_output_channel();
+        let (pane_output_start_sequence, pane_output) = pane_output.subscribe_live_from_now();
+        let target = AttachTarget {
+            session_name: beta.clone(),
+            pane_master: None,
+            pane_output,
+            pane_output_start_sequence,
+            render_frame: b"BETA".to_vec(),
+            outer_terminal: OuterTerminal::resolve(
+                &OptionStore::default(),
+                OuterTerminalContext::default(),
+            ),
+            cursor_style: 0,
+            active_pane_geometry: PaneGeometry::new(0, 0, 80, 24),
+            raw_passthrough: false,
+            kitty_graphics_passthrough: false,
+            sixel_passthrough: false,
+            persistent_overlay_state_id: None,
+            live_pane: None,
+        };
+        let target_session_id = test_session_id(&handler, &beta).await;
+        let pause = install_attach_control_identity_pause(91_337);
+        let switch_handler = handler.clone();
+        let switch_beta = beta.clone();
+        let switch = tokio::spawn(async move {
+            switch_handler
+                .send_attach_control_for_session_identity(
+                    91_337,
+                    AttachControl::switch(target),
+                    "switch-client",
+                    switch_beta,
+                    target_session_id,
+                )
+                .await
+        });
+
+        pause.reached.notified().await;
+        let killed = handler
+            .handle(Request::KillSession(KillSessionRequest {
+                target: beta.clone(),
+                kill_all_except_target: false,
+                clear_alerts: false,
+                kill_group: false,
+            }))
+            .await;
+        assert!(matches!(killed, Response::KillSession(_)), "{killed:?}");
+        create_test_session(&handler, &beta).await;
+        pause.release.notify_one();
+
+        assert_eq!(
+            switch.await.expect("switch task joins"),
+            Err(rmux_proto::RmuxError::SessionNotFound(beta.to_string()))
+        );
+        assert!(matches!(
+            control_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let active_attach = handler.active_attach.lock().await;
+        let active = active_attach.by_pid.get(&91_337).expect("attach survives");
+        assert_eq!(
+            (&active.session_name, active.session_id),
+            (&alpha, alpha_id)
+        );
+    }
+
+    #[tokio::test]
+    async fn session_switch_rejects_target_built_for_replaced_session_identity() {
+        let handler = RequestHandler::new();
+        let alpha = SessionName::new("switch-built-alpha").expect("valid session name");
+        let beta = SessionName::new("switch-built-beta").expect("valid session name");
+        create_test_session(&handler, &alpha).await;
+        create_test_session(&handler, &beta).await;
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+        handler
+            .register_attach(91_339, alpha.clone(), control_tx)
+            .await;
+        let terminal_context = handler
+            .terminal_context_for_attached_client(91_339)
+            .await
+            .expect("attach terminal context exists");
+        let (target, target_session_id) = {
+            let state = handler.state.lock().await;
+            let target_session_id = state.sessions.session(&beta).expect("old beta exists").id();
+            let target = attach_target_for_session(
+                &state,
+                &beta,
+                1,
+                &terminal_context,
+                &handler.socket_path(),
+            )
+            .expect("old beta target builds");
+            (target, target_session_id)
+        };
+
+        let killed = handler
+            .handle(Request::KillSession(KillSessionRequest {
+                target: beta.clone(),
+                kill_all_except_target: false,
+                clear_alerts: false,
+                kill_group: false,
+            }))
+            .await;
+        assert!(matches!(killed, Response::KillSession(_)), "{killed:?}");
+        create_test_session(&handler, &beta).await;
+
+        assert_eq!(
+            handler
+                .send_attach_control_for_session_identity(
+                    91_339,
+                    AttachControl::switch(target),
+                    "switch-client",
+                    beta.clone(),
+                    target_session_id,
+                )
+                .await,
+            Err(rmux_proto::RmuxError::SessionNotFound(beta.to_string()))
+        );
+        assert!(matches!(
+            control_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let active_attach = handler.active_attach.lock().await;
+        assert_eq!(
+            active_attach
+                .by_pid
+                .get(&91_339)
+                .map(|active| active.session_name.clone()),
+            Some(alpha)
+        );
+    }
+
     #[test]
     fn session_switch_resets_stale_interactive_overlay_state() {
         let session_name = SessionName::new("alpha").expect("valid session name");
@@ -1090,7 +1407,9 @@ mod tests {
         let mut active = ActiveAttach {
             id: 1,
             session_name,
+            session_id: rmux_proto::SessionId::new(1),
             last_session: None,
+            last_session_id: None,
             flags: ClientFlags::default(),
             pan_window: Some(2),
             pan_ox: 3,
@@ -1144,5 +1463,149 @@ mod tests {
         assert_eq!(active.overlay_state_id, 14);
         assert_eq!(active.display_panes_state_id, 18);
         assert_eq!(active.render_generation, 5);
+    }
+
+    #[tokio::test]
+    async fn stale_session_cleanup_preserves_attach_for_recreated_identity() {
+        let handler = RequestHandler::new();
+        let session_name = SessionName::new("reused").expect("valid session name");
+        create_test_session(&handler, &session_name).await;
+        let old_session_id = handler
+            .state
+            .lock()
+            .await
+            .sessions
+            .session(&session_name)
+            .expect("session exists")
+            .id();
+        let (old_tx, mut old_rx) = mpsc::unbounded_channel();
+        let (new_tx, mut new_rx) = mpsc::unbounded_channel();
+        let _old_attach = handler
+            .register_attach(77, session_name.clone(), old_tx)
+            .await;
+        let _new_attach = handler
+            .register_attach(88, session_name.clone(), new_tx)
+            .await;
+        let new_session_id = rmux_proto::SessionId::new(old_session_id.as_u32() + 1);
+        handler
+            .active_attach
+            .lock()
+            .await
+            .by_pid
+            .get_mut(&88)
+            .expect("new attach exists")
+            .session_id = new_session_id;
+
+        handler
+            .exit_attached_session_identity(&session_name, old_session_id)
+            .await;
+
+        assert!(matches!(old_rx.try_recv(), Ok(AttachControl::Exited)));
+        assert!(matches!(
+            new_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let active_attach = handler.active_attach.lock().await;
+        assert!(!active_attach.by_pid.contains_key(&77));
+        assert_eq!(
+            active_attach
+                .by_pid
+                .get(&88)
+                .map(|active| active.session_id),
+            Some(new_session_id)
+        );
+    }
+
+    #[tokio::test]
+    async fn finishing_stale_attach_does_not_destroy_recreated_unattached_session() {
+        let handler = RequestHandler::new();
+        let session_name = SessionName::new("attach-finish-reused").expect("valid session name");
+        create_test_session(&handler, &session_name).await;
+        let old_session_id = handler
+            .state
+            .lock()
+            .await
+            .sessions
+            .session(&session_name)
+            .expect("old session exists")
+            .id();
+        let killed = handler
+            .handle(Request::KillSession(KillSessionRequest {
+                target: session_name.clone(),
+                kill_all_except_target: false,
+                clear_alerts: false,
+                kill_group: false,
+            }))
+            .await;
+        assert!(matches!(killed, Response::KillSession(_)), "{killed:?}");
+        create_test_session(&handler, &session_name).await;
+        let new_session_id = {
+            let mut state = handler.state.lock().await;
+            let session_id = state
+                .sessions
+                .session(&session_name)
+                .expect("new session exists")
+                .id();
+            state
+                .options
+                .set(
+                    ScopeSelector::Session(session_name.clone()),
+                    OptionName::DestroyUnattached,
+                    "on".to_owned(),
+                    SetOptionMode::Replace,
+                )
+                .expect("destroy-unattached option is valid");
+            session_id
+        };
+        assert_ne!(new_session_id, old_session_id);
+        let (control_tx, _control_rx) = mpsc::unbounded_channel();
+        let attach_id = handler
+            .register_attach(91_338, session_name.clone(), control_tx)
+            .await;
+        handler
+            .active_attach
+            .lock()
+            .await
+            .by_pid
+            .get_mut(&91_338)
+            .expect("attach exists")
+            .session_id = old_session_id;
+
+        handler.finish_attach(91_338, attach_id).await;
+
+        let state = handler.state.lock().await;
+        assert_eq!(
+            state
+                .sessions
+                .session(&session_name)
+                .map(rmux_core::Session::id),
+            Some(new_session_id)
+        );
+    }
+
+    async fn create_test_session(handler: &RequestHandler, session_name: &SessionName) {
+        let response = handler
+            .handle(Request::NewSession(NewSessionRequest {
+                session_name: session_name.clone(),
+                detached: true,
+                size: None,
+                environment: None,
+            }))
+            .await;
+        assert!(matches!(response, Response::NewSession(_)));
+    }
+
+    async fn test_session_id(
+        handler: &RequestHandler,
+        session_name: &SessionName,
+    ) -> rmux_proto::SessionId {
+        handler
+            .state
+            .lock()
+            .await
+            .sessions
+            .session(session_name)
+            .expect("test session exists")
+            .id()
     }
 }

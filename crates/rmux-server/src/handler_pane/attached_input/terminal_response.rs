@@ -2,6 +2,9 @@
 pub(super) enum TerminalResponseDecode {
     NotResponse,
     Partial,
+    PaneBound {
+        size: usize,
+    },
     Matched {
         size: usize,
         event: Option<TerminalControlEvent>,
@@ -75,6 +78,9 @@ fn decode_terminal_response_after_append(
         b'n' => matched(final_index + 1, decode_theme_report(input, final_index)),
         b'c' | b't' => matched(final_index + 1, None),
         b'y' if is_decrpm_response(input, final_index) => matched(final_index + 1, None),
+        b'R' => TerminalResponseDecode::PaneBound {
+            size: final_index + 1,
+        },
         _ => TerminalResponseDecode::NotResponse,
     }
 }
@@ -178,10 +184,10 @@ mod tests {
     }
 
     #[test]
-    fn leaves_cursor_position_response_for_pane() {
+    fn marks_cursor_position_response_as_pane_bound() {
         assert_eq!(
             decode_terminal_response(b"\x1b[12;40R"),
-            TerminalResponseDecode::NotResponse
+            TerminalResponseDecode::PaneBound { size: 8 }
         );
     }
 

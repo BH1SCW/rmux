@@ -303,20 +303,45 @@ impl RequestHandler {
 
         #[cfg(windows)]
         self.wait_for_windows_deferred_all_pane_pids().await;
-        let selected_size = self
-            .selected_attached_session_size_for_new_client(session_name, client_size, client_flags)
-            .await?;
-        let mut state = self.state.lock().await;
-        if !client_flags.contains(ClientFlags::IGNORESIZE) {
-            state.set_attached_terminal_pixels(session_name, client_geometry.pixels);
-        }
-        state.mutate_session_and_resize_terminals(session_name, |session| {
-            session.touch_attached();
-            if let Some(selected_size) = selected_size {
-                session.resize_terminal(selected_size);
+        for _ in 0..4 {
+            let selection = self
+                .selected_attached_session_size_for_new_client(
+                    session_name,
+                    client_size,
+                    client_flags,
+                )
+                .await?;
+            let mut state = self.state.lock().await;
+            if state.sessions.session(session_name).is_none() {
+                return Err(crate::pane_terminals::session_not_found(session_name));
             }
-            Ok(())
-        })
+            let active_attach = self.active_attach.lock().await;
+            if !self.attached_size_selection_is_current(
+                &state,
+                &active_attach,
+                session_name,
+                &selection,
+                true,
+            ) {
+                continue;
+            }
+            if !client_flags.contains(ClientFlags::IGNORESIZE) {
+                state.set_attached_terminal_pixels(session_name, client_geometry.pixels);
+            }
+            let result =
+                state.mutate_session_and_resize_active_window_terminal(session_name, |session| {
+                    session.touch_attached();
+                    if let Some(selected_size) = selection.selected_size {
+                        session.resize_active_window_terminal(selected_size);
+                    }
+                    Ok(())
+                });
+            drop(active_attach);
+            return result;
+        }
+        Err(RmuxError::Server(format!(
+            "session {session_name} active window changed during attached-size selection"
+        )))
     }
 
     pub(in crate::handler) async fn handle_list_clients(

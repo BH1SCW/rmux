@@ -209,29 +209,10 @@ impl HandleOutcome {
         }
     }
 
-    pub(crate) fn attach(
-        response: rmux_proto::Response,
-        target: AttachTarget,
-        control_tx: mpsc::UnboundedSender<AttachControl>,
-        control_rx: mpsc::UnboundedReceiver<AttachControl>,
-        flags: ClientFlags,
-        client_size: Option<TerminalSize>,
-        render_stream: bool,
-    ) -> Self {
-        let control_backlog = Arc::new(AtomicUsize::new(0));
+    pub(crate) fn attach(response: rmux_proto::Response, attach: AttachSessionUpgrade) -> Self {
         Self {
             response,
-            attach: Some(AttachSessionUpgrade {
-                target,
-                control_tx,
-                control_rx,
-                control_backlog,
-                closing: Arc::new(AtomicBool::new(false)),
-                persistent_overlay_epoch: Arc::new(AtomicU64::new(0)),
-                flags,
-                client_size,
-                render_stream,
-            }),
+            attach: Some(attach),
             control: None,
         }
     }
@@ -246,6 +227,7 @@ impl HandleOutcome {
 }
 
 pub(crate) struct AttachSessionUpgrade {
+    pub(crate) session_id: rmux_proto::SessionId,
     pub(crate) target: AttachTarget,
     pub(crate) control_tx: mpsc::UnboundedSender<AttachControl>,
     pub(crate) control_rx: mpsc::UnboundedReceiver<AttachControl>,
@@ -255,6 +237,32 @@ pub(crate) struct AttachSessionUpgrade {
     pub(crate) flags: ClientFlags,
     pub(crate) client_size: Option<TerminalSize>,
     pub(crate) render_stream: bool,
+}
+
+impl AttachSessionUpgrade {
+    pub(crate) fn new(
+        session_id: rmux_proto::SessionId,
+        target: AttachTarget,
+        control_tx: mpsc::UnboundedSender<AttachControl>,
+        control_rx: mpsc::UnboundedReceiver<AttachControl>,
+        flags: ClientFlags,
+        client_size: Option<TerminalSize>,
+        render_stream: bool,
+    ) -> Self {
+        let control_backlog = Arc::new(AtomicUsize::new(0));
+        Self {
+            session_id,
+            target,
+            control_tx,
+            control_rx,
+            control_backlog,
+            closing: Arc::new(AtomicBool::new(false)),
+            persistent_overlay_epoch: Arc::new(AtomicU64::new(0)),
+            flags,
+            client_size,
+            render_stream,
+        }
+    }
 }
 
 pub(super) struct OpenAttachTarget {
@@ -302,6 +310,12 @@ pub(crate) struct PaneOutputReceiver {
     cursor: OutputCursor,
     passthrough_floor_sequence: u64,
     fast_rx: Option<mpsc::Receiver<FastPaneOutput>>,
+}
+
+impl PaneOutputReceiver {
+    pub(super) fn shares_pane_source_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
 }
 
 #[derive(Debug, Clone)]

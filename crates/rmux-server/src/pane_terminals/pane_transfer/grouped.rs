@@ -286,9 +286,10 @@ impl HandlerState {
                 } else {
                     BTreeMap::new()
                 };
-                state.synchronize_session_group_from_with_window_selection_map(
+                state.synchronize_session_group_from_with_window_selection_and_winlink_alert_maps(
                     &session_name,
                     &selection_map,
+                    &index_map,
                 )?;
                 state.sync_pane_lifecycle_dimensions_for_session(&session_name);
                 let mut affected_window_indexes = index_map.values().copied().collect::<Vec<_>>();

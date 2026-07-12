@@ -1,13 +1,180 @@
 use std::collections::HashMap;
 
-use rmux_core::{HookStore, LifecycleEvent, WindowId};
-use rmux_proto::{PaneTarget, SessionName, WindowTarget};
+use rmux_core::{HookStore, LifecycleEvent, SessionStore, WindowId};
+use rmux_proto::{PaneTarget, SessionName, Target, WindowTarget};
 
 use super::super::{
     defer_lifecycle_event, prepare_deferred_lifecycle_event, DeferredLifecycleEvent,
     QueuedLifecycleEvent,
 };
+use crate::hook_runtime::ExactPaneHookTarget;
 use crate::pane_terminals::HandlerState;
+use crate::pane_terminals::KilledPaneHookContext;
+
+pub(super) struct AfterKillPaneHookTarget {
+    pub(super) target: PaneTarget,
+    pub(super) identity: ExactPaneHookTarget,
+}
+
+pub(super) fn after_kill_pane_target(
+    state: &HandlerState,
+    context: &KilledPaneHookContext,
+    affected_sessions: &[SessionName],
+) -> Option<AfterKillPaneHookTarget> {
+    let target = pane_id_target_after_kill(
+        &state.sessions,
+        context.pane_id,
+        context.window_id,
+        context.target.session_name(),
+        context.target.window_index(),
+    )
+    .or_else(|| {
+        active_window_id_target_after_kill(
+            &state.sessions,
+            context.window_id,
+            context.target.session_name(),
+            context.target.window_index(),
+        )
+    })
+    .or_else(|| super::super::active_session_target(&state.sessions, context.target.session_name()))
+    .or_else(|| {
+        affected_sessions
+            .iter()
+            .filter(|session_name| *session_name != context.target.session_name())
+            .find_map(|session_name| {
+                super::super::active_session_target(&state.sessions, session_name)
+            })
+    })?;
+    let Target::Pane(target) = target else {
+        return None;
+    };
+    let session = state.sessions.session(target.session_name())?;
+    let window = session.window_at(target.window_index())?;
+    let pane = window.pane(target.pane_index())?;
+    let preferred_window_index = target.window_index();
+    let window_occurrence_id =
+        state.window_link_occurrence_id(target.session_name(), preferred_window_index);
+    Some(AfterKillPaneHookTarget {
+        target,
+        identity: ExactPaneHookTarget {
+            session_id: session.id(),
+            window_id: window.id(),
+            pane_id: pane.id(),
+            preferred_window_index,
+            window_occurrence_id,
+        },
+    })
+}
+
+fn pane_id_target_after_kill(
+    sessions: &SessionStore,
+    pane_id: u32,
+    preferred_window_id: u32,
+    preferred_session: &SessionName,
+    preferred_window_index: u32,
+) -> Option<Target> {
+    let mut candidates = sessions
+        .iter()
+        .flat_map(|(session_name, session)| {
+            session
+                .windows()
+                .iter()
+                .flat_map(move |(window_index, window)| {
+                    window
+                        .panes()
+                        .iter()
+                        .filter(move |pane| pane.id().as_u32() == pane_id)
+                        .map(move |pane| {
+                            PaneTarget::with_window(
+                                session_name.clone(),
+                                *window_index,
+                                pane.index(),
+                            )
+                        })
+                })
+        })
+        .collect::<Vec<_>>();
+    sort_stable_pane_targets(
+        &mut candidates,
+        sessions,
+        preferred_session,
+        preferred_window_id,
+        preferred_window_index,
+    );
+    candidates.into_iter().next().map(Target::Pane)
+}
+
+fn active_window_id_target_after_kill(
+    sessions: &SessionStore,
+    window_id: u32,
+    preferred_session: &SessionName,
+    preferred_window_index: u32,
+) -> Option<Target> {
+    let mut candidates = sessions
+        .iter()
+        .flat_map(|(session_name, session)| {
+            session
+                .windows()
+                .iter()
+                .filter(move |(_, window)| window.id().as_u32() == window_id)
+                .filter_map(move |(window_index, window)| {
+                    let pane = window.active_pane()?;
+                    Some(PaneTarget::with_window(
+                        session_name.clone(),
+                        *window_index,
+                        pane.index(),
+                    ))
+                })
+        })
+        .collect::<Vec<_>>();
+    sort_stable_pane_targets(
+        &mut candidates,
+        sessions,
+        preferred_session,
+        window_id,
+        preferred_window_index,
+    );
+    candidates.into_iter().next().map(Target::Pane)
+}
+
+fn sort_stable_pane_targets(
+    targets: &mut [PaneTarget],
+    sessions: &SessionStore,
+    preferred_session: &SessionName,
+    preferred_window_id: u32,
+    preferred_window_index: u32,
+) {
+    targets.sort_by(|left, right| {
+        (left.session_name() != preferred_session)
+            .cmp(&(right.session_name() != preferred_session))
+            .then_with(|| {
+                pane_target_window_id(sessions, left)
+                    .is_none_or(|window_id| window_id != preferred_window_id)
+                    .cmp(
+                        &pane_target_window_id(sessions, right)
+                            .is_none_or(|window_id| window_id != preferred_window_id),
+                    )
+            })
+            .then_with(|| {
+                (left.window_index() != preferred_window_index)
+                    .cmp(&(right.window_index() != preferred_window_index))
+            })
+            .then_with(|| {
+                left.session_name()
+                    .as_str()
+                    .cmp(right.session_name().as_str())
+            })
+            .then_with(|| left.window_index().cmp(&right.window_index()))
+            .then_with(|| left.pane_index().cmp(&right.pane_index()))
+    });
+}
+
+fn pane_target_window_id(sessions: &SessionStore, target: &PaneTarget) -> Option<u32> {
+    sessions
+        .session(target.session_name())?
+        .window_at(target.window_index())
+        .map(|window| window.id().as_u32())
+}
 
 pub(super) struct KillPaneLifecycleBatch {
     hook_snapshot: HookStore,

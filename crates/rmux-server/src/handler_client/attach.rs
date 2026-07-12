@@ -178,8 +178,17 @@ impl RequestHandler {
             );
         }
         let attached_count = self.attached_count(&session_name).await.saturating_add(1);
-        let target = {
+        let (session_id, target) = {
             let state = self.state.lock().await;
+            let Some(session_id) = state
+                .sessions
+                .session(&session_name)
+                .map(rmux_core::Session::id)
+            else {
+                return HandleOutcome::response(Response::Error(ErrorResponse {
+                    error: RmuxError::SessionNotFound(session_name.to_string()),
+                }));
+            };
             match attach_target_for_session(
                 &state,
                 &session_name,
@@ -187,7 +196,7 @@ impl RequestHandler {
                 &terminal_context,
                 &self.socket_path(),
             ) {
-                Ok(target) => target,
+                Ok(target) => (session_id, target),
                 Err(error) => {
                     return HandleOutcome::response(Response::Error(ErrorResponse { error }));
                 }
@@ -196,14 +205,18 @@ impl RequestHandler {
 
         let (control_tx, control_rx) = mpsc::unbounded_channel();
 
-        HandleOutcome::attach(
-            Response::AttachSession(AttachSessionResponse { session_name }),
+        let upgrade = crate::pane_io::AttachSessionUpgrade::new(
+            session_id,
             target,
             control_tx,
             control_rx,
             flags,
             request.client_size,
             render_stream,
+        );
+        HandleOutcome::attach(
+            Response::AttachSession(AttachSessionResponse { session_name }),
+            upgrade,
         )
     }
 }

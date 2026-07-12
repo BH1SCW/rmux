@@ -9,7 +9,7 @@ use rmux_proto::{
 use rmux_pty::PtyMaster;
 
 use crate::pane_io::{PaneAlertCallback, PaneExitCallback};
-use crate::pane_terminal_lookup::initial_pane;
+use crate::pane_terminal_lookup::{initial_pane, SessionPane};
 use crate::pane_terminal_process::{open_pane_terminal, PaneTerminal};
 use crate::terminal::{validate_process_command, SessionBaseEnvironment, TerminalProfile};
 
@@ -262,6 +262,52 @@ impl HandlerState {
         Ok(())
     }
 
+    pub(crate) fn resize_window_terminal_runtime(
+        &mut self,
+        session_name: &SessionName,
+        window_index: u32,
+    ) -> Result<(), RmuxError> {
+        let (runtime_session_name, window_size, pane_geometries) = {
+            let session = self
+                .sessions
+                .session(session_name)
+                .ok_or_else(|| session_not_found(session_name))?;
+            let window = session.window_at(window_index).ok_or_else(|| {
+                RmuxError::invalid_target(
+                    format!("{session_name}:{window_index}"),
+                    "window index does not exist in session",
+                )
+            })?;
+            let runtime_session_name =
+                self.runtime_session_name_for_window(session_name, window_index);
+            let pane_geometries = window
+                .panes()
+                .iter()
+                .map(|pane| SessionPane {
+                    id: pane.id(),
+                    window_index,
+                    index: pane.index(),
+                    geometry: pane_terminal_geometry_for_session(
+                        session,
+                        &self.options,
+                        window_index,
+                        pane.geometry(),
+                    ),
+                })
+                .collect::<Vec<_>>();
+            (runtime_session_name, window.size(), pane_geometries)
+        };
+        let terminal_pixels = self.attached_terminal_pixels.get(session_name).copied();
+        self.terminals.resize_session(
+            &runtime_session_name,
+            &pane_geometries,
+            window_size,
+            terminal_pixels,
+        )?;
+        self.resize_transcripts(&runtime_session_name, &pane_geometries);
+        Ok(())
+    }
+
     pub(crate) fn resize_terminals(&mut self, session_name: &SessionName) -> Result<(), RmuxError> {
         let session_size = self
             .sessions
@@ -447,7 +493,7 @@ impl HandlerState {
             .cloned()
             .ok_or_else(|| session_not_found(&session_name))?;
         let before_pane_options = self.pane_option_slots_for_session(&session_name)?;
-        let (hook_context, pane_id, remove_session) = {
+        let (hook_context, pane_id, addressed_last_pane, remove_session) = {
             let window = previous_session
                 .window_at(target.window_index())
                 .ok_or_else(|| {
@@ -469,29 +515,31 @@ impl HandlerState {
                 window_id: window.id().as_u32(),
                 window_name: window.name().unwrap_or_default().to_owned(),
             };
+            let addressed_last_pane = !kill_all_except && window.pane_count() == 1;
             (
                 hook_context,
                 pane_id,
-                !kill_all_except
-                    && previous_session.windows().len() == 1
-                    && window.pane_count() == 1,
+                addressed_last_pane,
+                addressed_last_pane && previous_session.windows().len() == 1,
             )
         };
         let linked_window_family = self.window_link_count(&session_name, target.window_index()) > 1;
         let grouped_session_family =
             self.window_linked_session_count(&session_name, target.window_index()) > 1;
-        let remove_complete_family = linked_window_family
-            || (grouped_session_family
-                && grouped_last_pane_action == GroupedLastPaneAction::KillSharedPane);
-        if !kill_all_except
-            && remove_complete_family
-            && previous_session
-                .window_at(target.window_index())
-                .is_some_and(|window| window.pane_count() == 1)
-        {
+        let remove_complete_family = grouped_last_pane_action
+            == GroupedLastPaneAction::KillSharedPane
+            && (linked_window_family || grouped_session_family);
+        if addressed_last_pane && remove_complete_family {
             return self.kill_last_linked_pane(target, hook_context, pane_id);
         }
         if remove_session {
+            let mut affected_sessions =
+                self.window_linked_session_family_list(&session_name, target.window_index());
+            if affected_sessions.is_empty() {
+                affected_sessions.push(session_name.clone());
+            }
+            affected_sessions.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+            affected_sessions.dedup();
             self.ensure_panes_exist(&session_name, &[pane_id])?;
             let current_runtime_owner = self.sessions.runtime_owner(&session_name);
             let next_runtime_owner = self.sessions.runtime_owner_transfer_target(&session_name);
@@ -514,9 +562,15 @@ impl HandlerState {
                 session_destroyed: true,
                 removed_session_id: Some(removed_session.id().as_u32()),
                 removed_pane_ids,
-                affected_sessions: vec![session_name.clone()],
+                affected_sessions,
                 destroyed_sessions: vec![(session_name, removed_session.id().as_u32())],
             });
+        }
+        if addressed_last_pane
+            && grouped_last_pane_action == GroupedLastPaneAction::RemoveAddressedAlias
+            && linked_window_family
+        {
+            return self.remove_last_pane_addressed_window_alias(target, hook_context);
         }
 
         let window_index = target.window_index();
@@ -559,7 +613,7 @@ impl HandlerState {
         };
         debug_assert_eq!(committed_outcome, preview_outcome);
         let removed_pane_ids = committed_outcome.removed_pane_ids().to_vec();
-        let affected_sessions = if committed_outcome.window_destroyed() {
+        let mut affected_sessions = if committed_outcome.window_destroyed() {
             vec![session_name.clone()]
         } else {
             let synchronize_result = (|| {
@@ -644,7 +698,11 @@ impl HandlerState {
         self.remove_pane_lifecycles(committed_outcome.removed_pane_ids());
 
         if committed_outcome.window_destroyed() {
-            self.synchronize_session_group_from(&session_name)?;
+            for synchronized_session in self.synchronize_session_group_from(&session_name)? {
+                if !affected_sessions.contains(&synchronized_session) {
+                    affected_sessions.push(synchronized_session);
+                }
+            }
         }
         self.sync_pane_lifecycle_dimensions_for_session(&session_name);
         for (affected_session, before) in before_pane_options {
@@ -652,6 +710,7 @@ impl HandlerState {
         }
 
         if committed_outcome.window_destroyed() {
+            let _ = self.detach_window_link_slot(&session_name, target.window_index());
             let _ = self
                 .options
                 .remove_window(&rmux_proto::WindowTarget::with_window(
@@ -670,6 +729,38 @@ impl HandlerState {
             session_destroyed: false,
             removed_session_id: None,
             removed_pane_ids,
+            affected_sessions,
+            destroyed_sessions: Vec::new(),
+        })
+    }
+
+    fn remove_last_pane_addressed_window_alias(
+        &mut self,
+        target: PaneTarget,
+        hook_context: KilledPaneHookContext,
+    ) -> Result<KilledPaneResult, RmuxError> {
+        let session_name = target.session_name().clone();
+        let mut affected_sessions =
+            self.window_linked_session_family_list(&session_name, target.window_index());
+        affected_sessions.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        affected_sessions.dedup();
+        let result = self.unlink_window(
+            rmux_proto::WindowTarget::with_window(session_name.clone(), target.window_index()),
+            false,
+        )?;
+        debug_assert!(
+            result.removed_pane_ids.is_empty(),
+            "removing one surviving window alias must preserve its shared pane runtime"
+        );
+        Ok(KilledPaneResult {
+            response: KillPaneResponse {
+                target,
+                window_destroyed: true,
+            },
+            hook_context,
+            session_destroyed: false,
+            removed_session_id: None,
+            removed_pane_ids: result.removed_pane_ids,
             affected_sessions,
             destroyed_sessions: Vec::new(),
         })

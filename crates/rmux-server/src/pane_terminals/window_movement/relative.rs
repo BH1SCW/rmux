@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rmux_core::{HookStore, OptionStore, Session};
 use rmux_proto::{
@@ -80,6 +80,7 @@ impl HandlerState {
             auto_named_windows: self.auto_named_windows.clone(),
             window_link_slots: self.window_link_slots.clone(),
             window_link_groups: self.window_link_groups.clone(),
+            window_link_occurrences: self.window_link_occurrences.clone(),
         };
 
         ensure_session_panes_exist(self, &source_session_name, &previous_source_session)?;
@@ -111,7 +112,13 @@ impl HandlerState {
         }
 
         let destination = WindowTarget::with_window(target_session_name.clone(), destination_index);
-        match self.move_window_across_sessions(source, destination, false, detached) {
+        match self.move_window_across_sessions(
+            source,
+            destination,
+            false,
+            detached,
+            Some(&index_map),
+        ) {
             Ok(response) => Ok(response),
             Err(error) => {
                 self.restore_move_window_relative_cross_session_state(
@@ -145,6 +152,7 @@ impl HandlerState {
             auto_named_windows: self.auto_named_windows.clone(),
             window_link_slots: self.window_link_slots.clone(),
             window_link_groups: self.window_link_groups.clone(),
+            window_link_occurrences: self.window_link_occurrences.clone(),
         };
 
         ensure_session_panes_exist(self, &session_name, &previous_session)?;
@@ -172,8 +180,19 @@ impl HandlerState {
 
         let adjusted_source =
             WindowTarget::with_window(session_name.clone(), adjusted_source_index);
-        let response =
-            self.move_window_within_session(adjusted_source, destination_index, false, detached);
+        let winlink_alert_map = relative_move_winlink_alert_map(
+            &previous_session,
+            &index_map,
+            adjusted_source_index,
+            destination_index,
+        );
+        let response = self.move_window_within_session(
+            adjusted_source,
+            destination_index,
+            false,
+            detached,
+            &winlink_alert_map,
+        );
         if let Err(error) = response {
             self.restore_move_window_relative_state(&session_name, rollback_state)?;
             return Err(error);
@@ -195,6 +214,7 @@ impl HandlerState {
         self.auto_named_windows = rollback_state.auto_named_windows;
         self.window_link_slots = rollback_state.window_link_slots;
         self.window_link_groups = rollback_state.window_link_groups;
+        self.window_link_occurrences = rollback_state.window_link_occurrences;
         Ok(())
     }
 
@@ -209,8 +229,33 @@ impl HandlerState {
         self.auto_named_windows = rollback_state.auto_named_windows;
         self.window_link_slots = rollback_state.window_link_slots;
         self.window_link_groups = rollback_state.window_link_groups;
+        self.window_link_occurrences = rollback_state.window_link_occurrences;
         Ok(())
     }
+}
+
+fn relative_move_winlink_alert_map(
+    previous_session: &Session,
+    insertion_map: &BTreeMap<u32, u32>,
+    adjusted_source_index: u32,
+    destination_index: u32,
+) -> BTreeMap<u32, u32> {
+    previous_session
+        .windows()
+        .keys()
+        .map(|&previous_index| {
+            let shifted_index = insertion_map
+                .get(&previous_index)
+                .copied()
+                .unwrap_or(previous_index);
+            let final_index = if shifted_index == adjusted_source_index {
+                destination_index
+            } else {
+                shifted_index
+            };
+            (previous_index, final_index)
+        })
+        .collect()
 }
 
 struct MoveWindowRelativeRollbackState {
@@ -220,6 +265,10 @@ struct MoveWindowRelativeRollbackState {
     auto_named_windows: HashSet<(SessionName, u32)>,
     window_link_slots: HashMap<crate::pane_terminals::WindowLinkSlot, u64>,
     window_link_groups: HashMap<u64, crate::pane_terminals::WindowLinkGroup>,
+    window_link_occurrences: HashMap<
+        crate::pane_terminals::WindowLinkSlot,
+        crate::pane_terminals::WindowLinkOccurrenceId,
+    >,
 }
 
 struct MoveWindowRelativeCrossSessionRollbackState {
@@ -230,4 +279,8 @@ struct MoveWindowRelativeCrossSessionRollbackState {
     auto_named_windows: HashSet<(SessionName, u32)>,
     window_link_slots: HashMap<crate::pane_terminals::WindowLinkSlot, u64>,
     window_link_groups: HashMap<u64, crate::pane_terminals::WindowLinkGroup>,
+    window_link_occurrences: HashMap<
+        crate::pane_terminals::WindowLinkSlot,
+        crate::pane_terminals::WindowLinkOccurrenceId,
+    >,
 }

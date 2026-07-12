@@ -1059,14 +1059,23 @@ impl RequestHandler {
                         "attach-session upgrade requires an attach-session response".to_owned(),
                     ));
                 };
-                {
+                let session_id = {
                     let mut state = self.state.lock().await;
-                    if let Some(session) = state.sessions.session_mut(&response.session_name) {
-                        session.touch_attached();
-                    }
-                }
+                    let session = state
+                        .sessions
+                        .session_mut(&response.session_name)
+                        .ok_or_else(|| {
+                            RmuxError::SessionNotFound(response.session_name.to_string())
+                        })?;
+                    session.touch_attached();
+                    session.id()
+                };
                 let _ = self
-                    .set_control_session(requester_pid, Some(response.session_name.clone()))
+                    .set_control_session_identity(
+                        requester_pid,
+                        response.session_name.clone(),
+                        session_id,
+                    )
                     .await?;
                 self.emit_client_attached(requester_pid, response.session_name.clone())
                     .await;

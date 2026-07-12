@@ -19,7 +19,7 @@ pub(super) fn is_pending_escape(input: &[u8]) -> bool {
 /// one of the consumed OSC responses (`\x1b]5` could become `\x1b]52;` or be
 /// M-] followed by a typed `5`).
 fn is_ambiguous_escape_prefix(input: &[u8]) -> bool {
-    matches!(input, b"\x1b" | b"\x1b[" | b"\x1bO")
+    matches!(input, b"\x1b" | b"\x1b[" | b"\x1bO" | b"\x1b_")
         || CONSUMED_OSC_PREFIXES.iter().any(|prefix| {
             !input.is_empty() && input.len() < prefix.len() && prefix.starts_with(input)
         })
@@ -90,6 +90,10 @@ mod tests {
         assert!(flush.deadline().is_some());
         flush.sync(b"\x1bO", Duration::from_millis(500));
         assert!(flush.deadline().is_some());
+        flush.sync(b"\x1b_", Duration::from_millis(500));
+        assert!(flush.deadline().is_some());
+        flush.sync(b"\x1b_G", Duration::from_millis(500));
+        assert!(flush.deadline().is_none());
         flush.sync(b"\x1b]52", Duration::from_millis(500));
         assert!(flush.deadline().is_some());
         flush.sync(b"\x1b[12", Duration::from_millis(500));

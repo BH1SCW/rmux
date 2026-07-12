@@ -28,7 +28,7 @@ impl RequestHandler {
             AttachControl::Detach
         };
         let session_name = self
-            .send_attach_control(attach_pid, control, command_name, None)
+            .send_attach_control(attach_pid, control, command_name)
             .await?;
         self.reconcile_attached_session_size_and_emit(&session_name)
             .await?;

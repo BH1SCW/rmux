@@ -407,6 +407,148 @@ async fn move_window_kill_duplicate_alias_preserves_source_silence_deadline() {
 }
 
 #[tokio::test]
+async fn move_window_kill_duplicate_alias_moves_group_peer_alerts_by_occurrence() {
+    let handler = RequestHandler::new();
+    let owner = session_name("move-alert-duplicate-owner");
+    let peer = session_name("move-alert-duplicate-peer");
+    create_session(&handler, owner.as_str()).await;
+    link_duplicate_window(&handler, &owner, 0, 2).await;
+    create_grouped_session(&handler, peer.as_str(), &owner).await;
+    {
+        let mut state = handler.state.lock().await;
+        let peer_session = state
+            .sessions
+            .session_mut(&peer)
+            .expect("group peer exists");
+        assert!(peer_session.add_winlink_alert_flags(0, rmux_core::WINLINK_BELL));
+        assert!(peer_session.add_winlink_alert_flags(2, rmux_core::WINLINK_ACTIVITY));
+    }
+
+    let response = handler
+        .handle(Request::MoveWindow(MoveWindowRequest {
+            source: Some(WindowTarget::with_window(owner.clone(), 0)),
+            target: MoveWindowTarget::Window(WindowTarget::with_window(owner, 2)),
+            renumber: false,
+            kill_destination: true,
+            detached: true,
+            after: false,
+            before: false,
+        }))
+        .await;
+    assert!(matches!(response, Response::MoveWindow(_)), "{response:?}");
+
+    let state = handler.state.lock().await;
+    let peer_session = state.sessions.session(&peer).expect("group peer survives");
+    assert!(peer_session.window_at(0).is_none());
+    assert_eq!(
+        peer_session.winlink_alert_flags(2),
+        rmux_core::WINLINK_BELL,
+        "the moved source occurrence must replace the killed destination occurrence"
+    );
+}
+
+#[tokio::test]
+async fn move_window_reindex_remaps_group_peer_duplicate_alias_alerts_by_occurrence() {
+    let handler = RequestHandler::new();
+    let owner = session_name("reindex-alert-duplicate-owner");
+    let peer = session_name("reindex-alert-duplicate-peer");
+    create_session(&handler, owner.as_str()).await;
+    let moved = handler
+        .handle(Request::MoveWindow(MoveWindowRequest {
+            source: Some(WindowTarget::with_window(owner.clone(), 0)),
+            target: MoveWindowTarget::Window(WindowTarget::with_window(owner.clone(), 1)),
+            renumber: false,
+            kill_destination: false,
+            detached: true,
+            after: false,
+            before: false,
+        }))
+        .await;
+    assert!(matches!(moved, Response::MoveWindow(_)), "{moved:?}");
+    link_duplicate_window(&handler, &owner, 1, 2).await;
+    create_grouped_session(&handler, peer.as_str(), &owner).await;
+    {
+        let mut state = handler.state.lock().await;
+        let peer_session = state
+            .sessions
+            .session_mut(&peer)
+            .expect("group peer exists");
+        assert!(peer_session.add_winlink_alert_flags(1, rmux_core::WINLINK_ACTIVITY));
+        assert!(peer_session.add_winlink_alert_flags(2, rmux_core::WINLINK_BELL));
+    }
+
+    let response = handler
+        .handle(Request::MoveWindow(MoveWindowRequest {
+            source: None,
+            target: MoveWindowTarget::Session(owner),
+            renumber: true,
+            kill_destination: false,
+            detached: true,
+            after: false,
+            before: false,
+        }))
+        .await;
+    assert!(matches!(response, Response::MoveWindow(_)), "{response:?}");
+
+    let state = handler.state.lock().await;
+    let peer_session = state.sessions.session(&peer).expect("group peer survives");
+    assert_eq!(
+        peer_session.winlink_alert_flags(0),
+        rmux_core::WINLINK_ACTIVITY
+    );
+    assert_eq!(peer_session.winlink_alert_flags(1), rmux_core::WINLINK_BELL);
+    assert!(peer_session.window_at(2).is_none());
+}
+
+#[tokio::test]
+async fn move_window_relative_remaps_group_peer_duplicate_alias_alerts_by_occurrence() {
+    let handler = RequestHandler::new();
+    let owner = session_name("relative-alert-duplicate-owner");
+    let peer = session_name("relative-alert-duplicate-peer");
+    create_session(&handler, owner.as_str()).await;
+    link_duplicate_window(&handler, &owner, 0, 1).await;
+    create_grouped_session(&handler, peer.as_str(), &owner).await;
+    {
+        let mut state = handler.state.lock().await;
+        let peer_session = state
+            .sessions
+            .session_mut(&peer)
+            .expect("group peer exists");
+        peer_session
+            .select_window(1)
+            .expect("peer selects the second winlink");
+        peer_session
+            .select_window(0)
+            .expect("peer returns to the first winlink");
+        assert!(peer_session.add_winlink_alert_flags(0, rmux_core::WINLINK_ACTIVITY));
+        assert!(peer_session.add_winlink_alert_flags(1, rmux_core::WINLINK_BELL));
+    }
+
+    let response = handler
+        .handle(Request::MoveWindow(MoveWindowRequest {
+            source: Some(WindowTarget::with_window(owner.clone(), 1)),
+            target: MoveWindowTarget::Window(WindowTarget::with_window(owner, 0)),
+            renumber: false,
+            kill_destination: false,
+            detached: true,
+            after: false,
+            before: true,
+        }))
+        .await;
+    assert!(matches!(response, Response::MoveWindow(_)), "{response:?}");
+
+    let state = handler.state.lock().await;
+    let peer_session = state.sessions.session(&peer).expect("group peer survives");
+    assert_eq!(peer_session.active_window_index(), 0);
+    assert_eq!(peer_session.last_window_index(), Some(1));
+    assert_eq!(peer_session.winlink_alert_flags(0), rmux_core::WINLINK_BELL);
+    assert_eq!(
+        peer_session.winlink_alert_flags(1),
+        rmux_core::WINLINK_ACTIVITY
+    );
+}
+
+#[tokio::test]
 async fn move_window_kill_duplicate_alias_emits_only_source_unlinked() {
     let handler = RequestHandler::new();
     let alpha = session_name("move-kill-duplicate-lifecycle");

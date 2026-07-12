@@ -35,7 +35,9 @@ struct LinkedKillSnapshot {
     auto_named_windows: HashSet<(SessionName, u32)>,
     window_link_groups: HashMap<u64, WindowLinkGroup>,
     window_link_slots: HashMap<WindowLinkSlot, u64>,
+    window_link_occurrences: HashMap<WindowLinkSlot, super::super::WindowLinkOccurrenceId>,
     next_window_link_group_id: u64,
+    next_window_link_occurrence_id: u64,
 }
 
 impl LinkedKillSnapshot {
@@ -48,7 +50,9 @@ impl LinkedKillSnapshot {
             auto_named_windows: state.auto_named_windows.clone(),
             window_link_groups: state.window_link_groups.clone(),
             window_link_slots: state.window_link_slots.clone(),
+            window_link_occurrences: state.window_link_occurrences.clone(),
             next_window_link_group_id: state.next_window_link_group_id,
+            next_window_link_occurrence_id: state.next_window_link_occurrence_id,
         }
     }
 
@@ -60,7 +64,9 @@ impl LinkedKillSnapshot {
         state.auto_named_windows = self.auto_named_windows;
         state.window_link_groups = self.window_link_groups;
         state.window_link_slots = self.window_link_slots;
+        state.window_link_occurrences = self.window_link_occurrences;
         state.next_window_link_group_id = self.next_window_link_group_id;
+        state.next_window_link_occurrence_id = self.next_window_link_occurrence_id;
     }
 }
 
