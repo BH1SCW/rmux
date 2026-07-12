@@ -4,8 +4,8 @@ use super::inactive_winlink_resize::{
 };
 use super::RequestHandler;
 use rmux_proto::{
-    KillWindowRequest, NewWindowRequest, OptionScopeSelector, Request, Response,
-    SetOptionByNameRequest, SetOptionMode, SwapWindowRequest, WindowTarget,
+    KillWindowRequest, NewWindowRequest, OptionScopeSelector, RenameSessionRequest, Request,
+    Response, SetOptionByNameRequest, SetOptionMode, SwapWindowRequest, WindowTarget,
 };
 
 async fn create_detached_window(
@@ -231,5 +231,114 @@ async fn resize_mutation_window_options_reconcile_the_exact_linked_family() {
 
     assert_window_and_pty_size(&handler, &source, 0, SMALL_SIZE).await;
     assert_window_and_pty_size(&handler, &source, 1, LARGE_SIZE).await;
+    assert_window_and_pty_size(&handler, &alias, 1, LARGE_SIZE).await;
+}
+
+#[tokio::test]
+async fn resize_option_reconciliation_follows_a_renamed_session_identity() {
+    let (handler, source, alias, _source_rx, _alias_rx) =
+        create_linked_inactive_window_fixture("resize-option-rename", 8_351).await;
+
+    set_window_size_policy(&handler, &source, 1, "smallest").await;
+    assert_window_and_pty_size(&handler, &source, 1, SMALL_SIZE).await;
+    assert_window_and_pty_size(&handler, &alias, 1, SMALL_SIZE).await;
+
+    let renamed = rmux_proto::SessionName::new("resize-option-rename-renamed")
+        .expect("valid renamed session name");
+    let state_guard = handler.state.lock().await;
+    let mut option_future = Box::pin(handler.handle(Request::SetOptionByName(Box::new(
+        SetOptionByNameRequest {
+            scope: OptionScopeSelector::Window(WindowTarget::with_window(source.clone(), 1)),
+            name: "aggressive-resize".to_owned(),
+            value: Some("on".to_owned()),
+            mode: SetOptionMode::Replace,
+            only_if_unset: false,
+            unset: false,
+            unset_pane_overrides: false,
+            format: false,
+            format_target: None,
+        },
+    ))));
+    tokio::select! {
+        biased;
+        response = &mut option_future => {
+            panic!("set-option bypassed the held state lock: {response:?}");
+        }
+        () = tokio::task::yield_now() => {}
+    }
+
+    let mut rename_future =
+        Box::pin(handler.handle(Request::RenameSession(RenameSessionRequest {
+            target: source.clone(),
+            new_name: renamed.clone(),
+        })));
+    tokio::select! {
+        biased;
+        response = &mut rename_future => {
+            panic!("rename-session bypassed the held state lock: {response:?}");
+        }
+        () = tokio::task::yield_now() => {}
+    }
+
+    drop(state_guard);
+    let (option_response, rename_response) = tokio::join!(option_future, rename_future);
+    assert!(
+        matches!(option_response, Response::SetOptionByName(_)),
+        "{option_response:?}"
+    );
+    assert!(
+        matches!(rename_response, Response::RenameSession(_)),
+        "{rename_response:?}"
+    );
+
+    assert_window_and_pty_size(&handler, &renamed, 1, LARGE_SIZE).await;
+    assert_window_and_pty_size(&handler, &alias, 1, LARGE_SIZE).await;
+}
+
+#[tokio::test]
+async fn resize_option_reconciliation_retries_a_rename_after_stable_selection() {
+    let (handler, source, alias, _source_rx, _alias_rx) =
+        create_linked_inactive_window_fixture("resize-option-selected-rename", 8_401).await;
+
+    set_window_size_policy(&handler, &source, 1, "smallest").await;
+    assert_window_and_pty_size(&handler, &source, 1, SMALL_SIZE).await;
+    assert_window_and_pty_size(&handler, &alias, 1, SMALL_SIZE).await;
+
+    let renamed = rmux_proto::SessionName::new("resize-option-selected-rename-renamed")
+        .expect("valid renamed session name");
+    let pause = handler.install_attached_size_selection_pause();
+    let set_option = handler.handle(Request::SetOptionByName(Box::new(SetOptionByNameRequest {
+        scope: OptionScopeSelector::Window(WindowTarget::with_window(source.clone(), 1)),
+        name: "aggressive-resize".to_owned(),
+        value: Some("on".to_owned()),
+        mode: SetOptionMode::Replace,
+        only_if_unset: false,
+        unset: false,
+        unset_pane_overrides: false,
+        format: false,
+        format_target: None,
+    })));
+    let rename_after_selection = async {
+        pause.reached.notified().await;
+        let response = handler
+            .handle(Request::RenameSession(RenameSessionRequest {
+                target: source.clone(),
+                new_name: renamed.clone(),
+            }))
+            .await;
+        pause.release.notify_one();
+        response
+    };
+    let (option_response, rename_response) = tokio::join!(set_option, rename_after_selection);
+    assert!(
+        matches!(option_response, Response::SetOptionByName(_)),
+        "{option_response:?}"
+    );
+    assert!(
+        matches!(rename_response, Response::RenameSession(_)),
+        "{rename_response:?}"
+    );
+
+    assert_window_and_pty_size(&handler, &renamed, 1, LARGE_SIZE).await;
     assert_window_and_pty_size(&handler, &alias, 1, LARGE_SIZE).await;
 }

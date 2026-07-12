@@ -16,10 +16,13 @@ use super::{attach_support::option_affects_attached_rendering, RequestHandler};
 mod pane_sdk;
 #[path = "handler_options/pane_state_events.rs"]
 mod pane_state_events;
+#[path = "handler_options/resize_reconciliation.rs"]
+mod resize_reconciliation;
 
 use pane_state_events::{
     pane_option_events_for_outcome, synchronize_pane_option_aliases_for_outcome,
 };
+use resize_reconciliation::ResizePolicyReconcileScope;
 
 impl RequestHandler {
     pub(super) async fn handle_set_option(
@@ -37,11 +40,11 @@ impl RequestHandler {
 
         let refresh_scope = option_affects_attached_rendering(request.option)
             .then(|| legacy_scope_to_refresh_scope(&request.scope));
-        let resize_policy_scope = matches!(
+        let resize_policy_requested = matches!(
             request.option,
             OptionName::WindowSize | OptionName::AggressiveResize
-        )
-        .then(|| legacy_scope_to_refresh_scope(&request.scope));
+        );
+        let mut resize_policy_scope = None;
         let destroy_unattached_scope = (request.option == OptionName::DestroyUnattached)
             .then(|| legacy_scope_to_refresh_scope(&request.scope));
         let alert_scope = legacy_scope_to_refresh_scope(&request.scope);
@@ -53,6 +56,15 @@ impl RequestHandler {
 
             if let Err(error) = ensure_scope_session_exists(&state, &request.scope) {
                 return Response::Error(ErrorResponse { error });
+            }
+            if resize_policy_requested {
+                resize_policy_scope = match ResizePolicyReconcileScope::capture(
+                    &state,
+                    &legacy_scope_to_refresh_scope(&request.scope),
+                ) {
+                    Ok(scope) => Some(scope),
+                    Err(error) => return Response::Error(ErrorResponse { error }),
+                };
             }
 
             match state.options.set(
@@ -104,11 +116,16 @@ impl RequestHandler {
         };
 
         if matches!(response, Response::SetOption(_)) {
+            let exact_resize_policy_scope = resize_policy_scope
+                .as_ref()
+                .is_some_and(ResizePolicyReconcileScope::is_exact_window);
             let resize_family_refreshes = match resize_policy_scope.as_ref() {
                 Some(scope) => self.reconcile_attached_sizes_for_option_scope(scope).await,
                 None => Vec::new(),
             };
             match &refresh_scope {
+                Some(OptionScopeSelector::Window(_) | OptionScopeSelector::Pane(_))
+                    if exact_resize_policy_scope => {}
                 Some(OptionScopeSelector::Session(session_name)) => {
                     self.refresh_attached_session(session_name).await;
                 }
@@ -169,6 +186,11 @@ impl RequestHandler {
             if let Err(error) = ensure_option_scope_exists(&state, &request.scope) {
                 return Response::Error(ErrorResponse { error });
             }
+            let candidate_resize_policy_scope =
+                match ResizePolicyReconcileScope::capture(&state, &request.scope) {
+                    Ok(scope) => scope,
+                    Err(error) => return Response::Error(ErrorResponse { error }),
+                };
             let socket_path = self.socket_path();
             let value = match request.value.as_deref() {
                 Some(value)
@@ -228,7 +250,7 @@ impl RequestHandler {
                             option,
                             OptionName::WindowSize | OptionName::AggressiveResize
                         ) {
-                            resize_policy_scope = Some(request.scope.clone());
+                            resize_policy_scope = Some(candidate_resize_policy_scope.clone());
                         }
                         if let Some(scope) = option_scope_to_legacy_scope(&request.scope) {
                             state.refresh_transcript_limits_for_scope(&scope, option);
@@ -279,11 +301,16 @@ impl RequestHandler {
         };
 
         if matches!(response, Response::SetOptionByName(_)) {
+            let exact_resize_policy_scope = resize_policy_scope
+                .as_ref()
+                .is_some_and(ResizePolicyReconcileScope::is_exact_window);
             let resize_family_refreshes = match resize_policy_scope.as_ref() {
                 Some(scope) => self.reconcile_attached_sizes_for_option_scope(scope).await,
                 None => Vec::new(),
             };
             match &refresh_scope {
+                OptionScopeSelector::Window(_) | OptionScopeSelector::Pane(_)
+                    if exact_resize_policy_scope => {}
                 OptionScopeSelector::Session(session_name) => {
                     self.refresh_attached_session(session_name).await;
                 }
@@ -317,58 +344,6 @@ impl RequestHandler {
         }
 
         response
-    }
-
-    async fn reconcile_attached_sizes_for_option_scope(
-        &self,
-        scope: &OptionScopeSelector,
-    ) -> Vec<SessionName> {
-        let exact_window = match scope {
-            OptionScopeSelector::Window(target) => Some(target.clone()),
-            OptionScopeSelector::Pane(target) => Some(WindowTarget::with_window(
-                target.session_name().clone(),
-                target.window_index(),
-            )),
-            OptionScopeSelector::ServerGlobal
-            | OptionScopeSelector::SessionGlobal
-            | OptionScopeSelector::WindowGlobal
-            | OptionScopeSelector::Session(_) => None,
-        };
-        if let Some(target) = exact_window {
-            let _ = self.reconcile_attached_window_size_and_emit(&target).await;
-            let state = self.state.lock().await;
-            let mut family = state
-                .window_linked_session_family_list(target.session_name(), target.window_index());
-            family.retain(|session_name| session_name != target.session_name());
-            family.sort_by(|left, right| left.as_str().cmp(right.as_str()));
-            family.dedup();
-            return family;
-        }
-
-        let session_names = match scope {
-            OptionScopeSelector::ServerGlobal
-            | OptionScopeSelector::SessionGlobal
-            | OptionScopeSelector::WindowGlobal => {
-                let state = self.state.lock().await;
-                state
-                    .sessions
-                    .iter()
-                    .map(|(session_name, _)| session_name.clone())
-                    .collect::<Vec<_>>()
-            }
-            OptionScopeSelector::Session(session_name) => vec![session_name.clone()],
-            OptionScopeSelector::Window(_) | OptionScopeSelector::Pane(_) => unreachable!(
-                "exact window and pane resize scopes return before session reconciliation"
-            ),
-        };
-
-        for session_name in session_names {
-            if let Ok(Some(target)) = self.reconcile_attached_session_size(&session_name).await {
-                self.emit(rmux_core::LifecycleEvent::WindowResized { target })
-                    .await;
-            }
-        }
-        Vec::new()
     }
 
     async fn refresh_automatic_names_after_option_change(&self, scope: OptionScopeSelector) {

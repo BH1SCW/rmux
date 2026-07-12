@@ -10,6 +10,9 @@ use crate::pane_io::AttachControl;
 
 use super::super::RequestHandler;
 
+#[path = "resize_policy/identity.rs"]
+mod identity;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::handler) enum AttachedWindowSizePolicy {
     Latest,
