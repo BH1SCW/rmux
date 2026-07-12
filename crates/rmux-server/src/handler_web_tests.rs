@@ -4,9 +4,10 @@ use rmux_proto::WebShareCreatedResponse;
 use rmux_proto::{encode_attach_message, AttachMessage};
 use rmux_proto::{
     CreateWebShareRequest, HookLifecycle, HookName, KillPaneRequest, KillSessionRequest,
-    ListWebSharesRequest, NewSessionRequest, PaneTarget, RenameSessionRequest, Request, Response,
-    ScopeSelector, SessionName, SetHookRequest, SplitDirection, SplitWindowRequest,
-    SplitWindowTarget, StopWebShareRequest, TerminalSize, WebShareScope,
+    LinkWindowRequest, ListWebSharesRequest, NewSessionRequest, PaneTarget, RenameSessionRequest,
+    Request, Response, ScopeSelector, SessionName, SetHookRequest, SplitDirection,
+    SplitWindowRequest, SplitWindowTarget, StopWebShareRequest, TerminalSize, WebShareScope,
+    WindowTarget,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::time::{sleep, timeout, Duration, Instant};
@@ -453,14 +454,16 @@ async fn kill_session_prunes_web_session_share_before_name_reuse() {
 async fn kill_session_pane_prune_preserves_recreated_name_share() {
     let handler = RequestHandler::new();
     let session_name = new_session(&handler, "web-pane-session-aba").await;
-    let original_pane_id = {
+    let (original_session_id, original_pane_id) = {
         let state = handler.state.lock().await;
-        state
+        let session = state
             .sessions
             .session(&session_name)
-            .expect("original session exists")
-            .active_pane_id()
-            .expect("original pane exists")
+            .expect("original session exists");
+        (
+            session.id(),
+            session.active_pane_id().expect("original pane exists"),
+        )
     };
     let original = create_share(
         &handler,
@@ -487,15 +490,18 @@ async fn kill_session_pane_prune_preserves_recreated_name_share() {
     pause.reached.notified().await;
 
     let _ = new_session(&handler, session_name.as_str()).await;
-    let replacement_pane_id = {
+    let (replacement_session_id, replacement_pane_id) = {
         let state = handler.state.lock().await;
-        state
+        let session = state
             .sessions
             .session(&session_name)
-            .expect("replacement session exists")
-            .active_pane_id()
-            .expect("replacement pane exists")
+            .expect("replacement session exists");
+        (
+            session.id(),
+            session.active_pane_id().expect("replacement pane exists"),
+        )
     };
+    assert_ne!(replacement_session_id, original_session_id);
     assert_ne!(replacement_pane_id, original_pane_id);
     let replacement = create_share(
         &handler,
@@ -523,6 +529,69 @@ async fn kill_session_pane_prune_preserves_recreated_name_share() {
         .await
         .expect("replacement pane share survives stale session cleanup");
     assert!(matches!(replacement_stream, WebShareStream::Pane(_)));
+}
+
+#[tokio::test]
+async fn kill_session_revokes_origin_pane_share_when_real_winlink_survives() {
+    let handler = RequestHandler::new();
+    let owner = new_session(&handler, "web-pane-linked-owner").await;
+    let survivor = new_session(&handler, "web-pane-linked-survivor").await;
+    let pane_id = {
+        let state = handler.state.lock().await;
+        state
+            .sessions
+            .session(&owner)
+            .expect("owner session exists")
+            .active_pane_id()
+            .expect("owner pane exists")
+    };
+    let created = create_share(
+        &handler,
+        share_request(WebShareScope::Pane(PaneTargetRef::by_id(
+            owner.clone(),
+            pane_id,
+        ))),
+    )
+    .await;
+    let token = token_from_url(created.spectator_url.as_deref().expect("spectator URL"));
+
+    let linked = handler
+        .handle(Request::LinkWindow(LinkWindowRequest {
+            source: WindowTarget::with_window(owner.clone(), 0),
+            target: WindowTarget::with_window(survivor.clone(), 1),
+            after: false,
+            before: false,
+            kill_destination: false,
+            detached: true,
+        }))
+        .await;
+    assert!(matches!(linked, Response::LinkWindow(_)), "{linked:?}");
+
+    let killed = handler
+        .handle(Request::KillSession(KillSessionRequest {
+            target: owner,
+            kill_all_except_target: false,
+            clear_alerts: false,
+            kill_group: false,
+        }))
+        .await;
+    assert!(matches!(killed, Response::KillSession(_)), "{killed:?}");
+
+    {
+        let state = handler.state.lock().await;
+        assert_eq!(
+            state
+                .sessions
+                .session(&survivor)
+                .and_then(|session| session.window_at(1))
+                .and_then(|window| window.pane(0))
+                .map(|pane| pane.id()),
+            Some(pane_id),
+            "the true winlink must keep the pane alive independently of the share"
+        );
+    }
+    assert!(list_shares(&handler).await.is_empty());
+    assert!(handler.open_web_share(&token, None).await.is_err());
 }
 
 #[tokio::test]

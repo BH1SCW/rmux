@@ -137,7 +137,10 @@ impl WebShareState {
                 matches!(
                     &record.target,
                     WebShareTarget::Pane(target)
-                        if target.pane_id().is_some_and(|pane_id| pane_ids.contains(&pane_id))
+                        if target
+                            .target()
+                            .pane_id()
+                            .is_some_and(|pane_id| pane_ids.contains(&pane_id))
                 )
             })
             .map(|(share_id, _)| share_id.clone())
@@ -250,7 +253,9 @@ fn target_matches_removed_session(
     sessions: &[(SessionName, SessionId)],
 ) -> bool {
     match target {
-        WebShareTarget::Pane(_) => false,
+        WebShareTarget::Pane(target) => sessions
+            .iter()
+            .any(|(_, session_id)| target.session_id() == *session_id),
         WebShareTarget::Session(target) => sessions
             .iter()
             .any(|(_, session_id)| target.id() == *session_id),

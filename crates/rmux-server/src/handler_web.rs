@@ -25,8 +25,8 @@ use crate::pane_io::{self, AttachControl, LiveAttachInputContext, PaneOutputRece
 use crate::pane_terminal_lookup::pane_id_for_target;
 use crate::server_access::current_owner_uid;
 use crate::web::{
-    ResolvedCreateWebShareRequest, WebSessionTarget, WebShareAccess, WebShareExpiryPoll,
-    WebShareTarget,
+    ResolvedCreateWebShareRequest, WebPaneTarget, WebSessionTarget, WebShareAccess,
+    WebShareExpiryPoll, WebShareTarget,
 };
 use rmux_core::{input::mode, PaneId};
 
@@ -913,13 +913,20 @@ impl RequestHandler {
         let target = match &request.scope {
             WebShareScope::Pane(raw_target) => {
                 let target = resolve_pane_target_ref(&state, raw_target)?;
+                let session = state
+                    .sessions
+                    .session(target.session_name())
+                    .ok_or_else(|| session_not_found_web(target.session_name()))?;
                 let pane_id = pane_id_for_target(
                     &state.sessions,
                     target.session_name(),
                     target.window_index(),
                     target.pane_index(),
                 )?;
-                WebShareTarget::pane(PaneTargetRef::by_id(target.session_name().clone(), pane_id))
+                WebShareTarget::pane(
+                    PaneTargetRef::by_id(target.session_name().clone(), pane_id),
+                    session.id(),
+                )
             }
             WebShareScope::Session(session_name) => {
                 let session = state
@@ -950,9 +957,14 @@ impl RequestHandler {
         Ok(request.with_tunnel(tunnel))
     }
 
-    async fn stable_web_target(&self, target: &PaneTargetRef) -> Result<PaneTargetRef, RmuxError> {
+    async fn stable_web_target(&self, target: &WebPaneTarget) -> Result<PaneTargetRef, RmuxError> {
         let state = self.state.lock().await;
-        let target = resolve_pane_target_ref(&state, target)?;
+        state
+            .sessions
+            .session_by_id(target.session_id())
+            .filter(|session| session.name() == target.target().session_name())
+            .ok_or_else(|| session_not_found_web(target.target().session_name()))?;
+        let target = resolve_pane_target_ref(&state, target.target())?;
         let pane_id = pane_id_for_target(
             &state.sessions,
             target.session_name(),
@@ -1047,7 +1059,12 @@ fn validate_resolved_web_target(
     target: &WebShareTarget,
 ) -> Result<(), RmuxError> {
     match target {
-        WebShareTarget::Pane(target) => resolve_pane_target_ref(state, target).map(|_| ()),
+        WebShareTarget::Pane(target) => state
+            .sessions
+            .session_by_id(target.session_id())
+            .filter(|session| session.name() == target.target().session_name())
+            .ok_or_else(|| session_not_found_web(target.target().session_name()))
+            .and_then(|_| resolve_pane_target_ref(state, target.target()).map(|_| ())),
         WebShareTarget::Session(target) => state
             .sessions
             .session_by_id(target.id())

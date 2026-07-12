@@ -1046,7 +1046,7 @@ impl RequestHandler {
         request: Request,
         outcome: crate::pane_io::HandleOutcome,
     ) -> Result<QueueCommandAction, RmuxError> {
-        if let Some(_attach) = outcome.attach {
+        if let Some(attach) = outcome.attach {
             if matches!(
                 request,
                 Request::AttachSession(_)
@@ -1059,17 +1059,18 @@ impl RequestHandler {
                         "attach-session upgrade requires an attach-session response".to_owned(),
                     ));
                 };
-                let session_id = {
+                let session_id = attach.session_id;
+                {
                     let mut state = self.state.lock().await;
                     let session = state
                         .sessions
                         .session_mut(&response.session_name)
+                        .filter(|session| session.id() == session_id)
                         .ok_or_else(|| {
                             RmuxError::SessionNotFound(response.session_name.to_string())
                         })?;
                     session.touch_attached();
-                    session.id()
-                };
+                }
                 let _ = self
                     .set_control_session_identity(
                         requester_pid,
@@ -1109,3 +1110,7 @@ fn command_parse_error_to_rmux(error: CommandParseError) -> RmuxError {
 #[cfg(test)]
 #[path = "handler_scripting/config_path_tests.rs"]
 mod config_path_tests;
+
+#[cfg(test)]
+#[path = "handler_scripting/control_queue_identity_tests.rs"]
+mod control_queue_identity_tests;
