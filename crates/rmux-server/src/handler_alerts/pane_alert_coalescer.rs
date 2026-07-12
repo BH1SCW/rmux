@@ -43,6 +43,7 @@ impl PaneAlertCoalescer {
                 pending
                     .clipboard_writes
                     .extend(event.clipboard_writes.iter().cloned());
+                pending.mouse_mode_changed |= event.mouse_mode_changed;
                 pending.queue_activity_alert |= event.queue_activity_alert;
             })
             .or_insert(event);
@@ -84,6 +85,7 @@ mod tests {
             title_change: None,
             clipboard_set: false,
             clipboard_writes: Vec::new(),
+            mouse_mode_changed: false,
             queue_activity_alert: true,
             generation,
         }
@@ -101,6 +103,14 @@ mod tests {
     fn clipboard_event(pane_id: u32, generation: Option<u64>) -> PaneAlertEvent {
         PaneAlertEvent {
             clipboard_set: true,
+            queue_activity_alert: false,
+            ..alert_event(pane_id, generation, 0)
+        }
+    }
+
+    fn mouse_mode_event(pane_id: u32, generation: Option<u64>) -> PaneAlertEvent {
+        PaneAlertEvent {
+            mouse_mode_changed: true,
             queue_activity_alert: false,
             ..alert_event(pane_id, generation, 0)
         }
@@ -159,6 +169,22 @@ mod tests {
             .find(|event| event.pane_id == PaneId::new(1))
             .expect("first pane event");
         assert!(first.clipboard_set);
+        assert!(first.queue_activity_alert);
+    }
+
+    #[test]
+    fn pane_alert_callback_state_preserves_coalesced_mouse_mode_changes() {
+        let mut state = PaneAlertCoalescer::default();
+
+        assert!(state.push(alert_event(1, Some(7), 0)));
+        assert!(!state.push(mouse_mode_event(1, Some(7))));
+
+        let events = state.take_pending();
+        let first = events
+            .iter()
+            .find(|event| event.pane_id == PaneId::new(1))
+            .expect("first pane event");
+        assert!(first.mouse_mode_changed);
         assert!(first.queue_activity_alert);
     }
 

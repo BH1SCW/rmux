@@ -141,6 +141,70 @@ async fn live_attach_meta_underscore_dispatches_root_binding_after_escape_timeou
 }
 
 #[tokio::test]
+async fn meta_underscore_then_typed_g_flushes_binding_and_unblocks_input() {
+    // Alt+_ followed by a typed 'G' within escape-time accumulates the kitty
+    // APC opener \x1b_G, whose payload scan only ends on ST; the flush
+    // deadline must stay armed and resolve it as keyboard input (M-_ through
+    // the key tables, body bytes rerouted) instead of swallowing every
+    // subsequent keystroke — the same class as the fixed consumed-OSC
+    // M-] 5 2 ; swallow.
+    let handler = RequestHandler::new();
+    let alpha = session_name("meta-underscore-typed-g");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    let rebound = handler
+        .handle(Request::BindKey(Box::new(BindKeyRequest {
+            table_name: "root".to_owned(),
+            key: "M-_".to_owned(),
+            note: None,
+            repeat: false,
+            command: Some(vec![
+                "set-buffer".to_owned(),
+                "-b".to_owned(),
+                "apc-flushed".to_owned(),
+                "ok".to_owned(),
+            ]),
+        })))
+        .await;
+    assert!(matches!(rebound, Response::BindKey(_)), "{rebound:?}");
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+    let capture = RawPaneInputProbe::start(&handler, &alpha, "meta-underscore-typed-g", 0).await;
+
+    let mut pending_input = Vec::new();
+    handler
+        .handle_attached_live_input(requester_pid, &mut pending_input, b"\x1b_")
+        .await
+        .expect("ambiguous meta underscore waits for escape timeout");
+    handler
+        .handle_attached_live_input(requester_pid, &mut pending_input, b"G")
+        .await
+        .expect("typed G stays retained as a possible kitty APC");
+    assert_eq!(pending_input, b"\x1b_G");
+    handler
+        .flush_attached_pending_escape_input(requester_pid, &mut pending_input)
+        .await
+        .expect("timed-out M-_ input dispatches the binding");
+    assert!(pending_input.is_empty());
+    handler
+        .handle_attached_live_input(requester_pid, &mut pending_input, b"x")
+        .await
+        .expect("input after the flush is not swallowed");
+
+    capture.finish(&handler, &alpha).await;
+    capture.assert_contents(&handler, b"Gx").await;
+    let state = handler.state.lock().await;
+    let (_, contents) = state
+        .buffers
+        .show(Some("apc-flushed"))
+        .expect("M-_ binding fired from the escape-time flush");
+    assert_eq!(contents, b"ok");
+}
+
+#[tokio::test]
 async fn live_attach_meta_underscore_timeout_respects_read_only_transition() {
     let handler = RequestHandler::new();
     let alpha = session_name("meta-underscore-read-only");

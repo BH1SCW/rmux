@@ -951,12 +951,23 @@ fn attach_target_for_session_with_prompt(
     let pane_state = session
         .active_pane_id()
         .and_then(|pane_id| state.pane_screen_state(session_name, pane_id));
+    // A kept-dead pane retains its transcript for capture and rendering, but
+    // no live application remains to consume outer mouse reports. Do not let
+    // stale DECSET 1000/1002/1003 bits from that transcript keep the client's
+    // terminal in mouse-tracking mode after remain-on-exit refreshes it.
+    let active_pane_mouse_mode = active_pane.as_ref().map_or(0, |pane| {
+        if state.pane_is_dead(session_name, pane.id()) {
+            0
+        } else {
+            pane_state.as_ref().map_or(0, |pane_state| pane_state.mode)
+        }
+    });
     let outer_terminal = OuterTerminal::resolve_for_session(
         &state.options,
         Some(session_name),
         options.terminal_context.clone(),
     )
-    .with_active_pane_mouse_mode(pane_state.as_ref().map_or(0, |pane_state| pane_state.mode));
+    .with_active_pane_mouse_mode(active_pane_mouse_mode);
     let cursor_scope = match options.prompt {
         Some(prompt) if prompt.command_prompt => CursorScope::CommandPrompt,
         Some(_) => CursorScope::Prompt,

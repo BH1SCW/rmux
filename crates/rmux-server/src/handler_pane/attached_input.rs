@@ -626,6 +626,15 @@ impl RequestHandler {
             return Ok(false);
         }
 
+        // Match the live input path: a read-only client's retained input is
+        // discarded before any mode handling, so a client switched to
+        // read-only mid-retention cannot exit clock mode or cancel copy mode
+        // through the flush.
+        if self.attached_client_input_is_read_only(attach_pid).await? {
+            pending_input.clear();
+            return Ok(false);
+        }
+
         if pending_input.first() == Some(&b'\x1b') && self.overlay_active(attach_pid).await {
             return match self
                 .flush_attached_overlay_escape_input(attach_pid, pending_input)
@@ -658,13 +667,13 @@ impl RequestHandler {
             };
         }
 
-        if pending_input.starts_with(b"\x1b]") {
-            // Ambiguous between a fragmented consumed terminal response and
-            // the M-] keystroke; the expired deadline resolves it as keyboard
-            // input. Dispatch through the live key path (key tables, copy
-            // mode, per-pane encoding) instead of the raw ESC handling below,
-            // which would treat the retained bytes as a bare Escape plus
-            // literal text.
+        if pending_input.starts_with(b"\x1b]") || pending_input.starts_with(b"\x1b_") {
+            // Ambiguous between a fragmented consumed terminal response or
+            // kitty graphics APC and the M-] / M-_ keystroke; the expired
+            // deadline resolves it as keyboard input. Dispatch through the
+            // live key path (key tables, copy mode, per-pane encoding)
+            // instead of the raw ESC handling below, which would treat the
+            // retained bytes as a bare Escape plus literal text.
             return self
                 .flush_attached_consumed_osc_prefix(attach_pid, pending_input)
                 .await;
@@ -699,9 +708,6 @@ impl RequestHandler {
                     Ok(false)
                 };
             }
-        }
-        if self.attached_client_input_is_read_only(attach_pid).await? {
-            return Ok(false);
         }
         if let AttachedKeyDecode::Matched { size, key } = decode_attached_key(&bytes, None) {
             if size == bytes.len() {

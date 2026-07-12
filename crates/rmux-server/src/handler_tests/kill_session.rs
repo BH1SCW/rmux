@@ -54,6 +54,37 @@ async fn create_quiet_kill_session(handler: &RequestHandler, name: &str) -> Sess
     session
 }
 
+async fn create_grouped_kill_session(
+    handler: &RequestHandler,
+    name: &str,
+    group_target: &SessionName,
+) -> SessionName {
+    let session = session_name(name);
+    let response = handler
+        .handle(Request::NewSessionExt(Box::new(NewSessionExtRequest {
+            session_name: Some(session.clone()),
+            working_directory: None,
+            detached: true,
+            size: None,
+            environment: None,
+            group_target: Some(group_target.clone()),
+            attach_if_exists: false,
+            detach_other_clients: false,
+            kill_other_clients: false,
+            flags: None,
+            window_name: None,
+            print_session_info: false,
+            print_format: None,
+            command: None,
+            process_command: None,
+            client_environment: None,
+            skip_environment_update: false,
+        })))
+        .await;
+    assert!(matches!(response, Response::NewSession(_)), "{response:?}");
+    session
+}
+
 #[tokio::test]
 async fn kill_session_is_idempotent_for_missing_sessions() {
     let handler = RequestHandler::new();
@@ -143,6 +174,83 @@ async fn kill_session_all_except_target_preserves_only_the_resolved_target() {
             Response::HasSession(rmux_proto::HasSessionResponse { exists })
         );
     }
+}
+
+#[tokio::test]
+async fn concurrent_group_owner_kills_rekey_live_subscription_to_final_owner() {
+    let handler = RequestHandler::new();
+    let owner = create_quiet_kill_session(&handler, "subscription-rekey-a").await;
+    let peer = create_grouped_kill_session(&handler, "subscription-rekey-b", &owner).await;
+    let survivor = create_grouped_kill_session(&handler, "subscription-rekey-c", &owner).await;
+    let pane_id = {
+        let state = handler.state.lock().await;
+        state
+            .sessions
+            .session(&owner)
+            .and_then(rmux_core::Session::active_pane_id)
+            .expect("group owner has an active pane")
+    };
+    let subscribed = handler
+        .handle_subscribe_pane_output_ref(
+            4244,
+            rmux_proto::SubscribePaneOutputRefRequest {
+                target: rmux_proto::PaneTargetRef::by_id(owner.clone(), pane_id),
+                start: rmux_proto::PaneOutputSubscriptionStart::Now,
+            },
+        )
+        .await;
+    let Response::SubscribePaneOutput(subscribed) = subscribed else {
+        panic!("live grouped pane should accept subscription: {subscribed:?}");
+    };
+
+    let pause = handler.install_kill_session_subscription_rekey_pause(owner.clone());
+    let first_handler = handler.clone();
+    let first_owner = owner.clone();
+    let first = tokio::spawn(async move {
+        first_handler
+            .handle(Request::KillSession(KillSessionRequest {
+                target: first_owner,
+                kill_all_except_target: false,
+                clear_alerts: false,
+                kill_group: false,
+            }))
+            .await
+    });
+    pause.reached.notified().await;
+
+    let second_handler = handler.clone();
+    let second_peer = peer.clone();
+    let second = tokio::spawn(async move {
+        second_handler
+            .handle(Request::KillSession(KillSessionRequest {
+                target: second_peer,
+                kill_all_except_target: false,
+                clear_alerts: false,
+                kill_group: false,
+            }))
+            .await
+    });
+    tokio::task::yield_now().await;
+    assert!(
+        !second.is_finished(),
+        "the next owner transfer must wait until the first subscription rekey commits"
+    );
+
+    pause.release.notify_one();
+    let first_response = first.await.expect("first kill-session task joins");
+    let second_response = second.await.expect("second kill-session task joins");
+    assert!(
+        matches!(first_response, Response::KillSession(_)),
+        "{first_response:?}"
+    );
+    assert!(
+        matches!(second_response, Response::KillSession(_)),
+        "{second_response:?}"
+    );
+    let subscription_key = handler
+        .pane_output_subscription_key_for_test(subscribed.subscription_id)
+        .expect("live subscription remains registered");
+    assert_eq!(subscription_key.runtime_session_name(), &survivor);
 }
 
 #[tokio::test]

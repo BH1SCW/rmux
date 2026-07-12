@@ -1,6 +1,7 @@
 use std::sync::atomic::Ordering;
 
 use super::*;
+use crate::handler::prompt_support::PromptInputEvent;
 
 use super::super::mode_tree_order::client_item_id;
 
@@ -184,6 +185,69 @@ async fn choose_client_stale_tag_does_not_detach_reconnected_pid() {
         &mut replacement_rx,
     )
     .await;
+    assert!(
+        handler
+            .active_attach
+            .lock()
+            .await
+            .by_pid
+            .get(&fixture.host_pid)
+            .and_then(|active| active.mode_tree.as_ref())
+            .expect("host choose-client remains active")
+            .tagged
+            .is_empty(),
+        "the stale tag is pruned so it cannot block a later fallback"
+    );
+}
+
+#[tokio::test]
+async fn choose_client_stale_tag_key_action_is_a_no_op_before_fallback() {
+    let handler = RequestHandler::new();
+    let fixture = client_identity_fixture(&handler, "choose-client-stale-tag-key", 625).await;
+    tag_stale_client(&handler, &fixture).await;
+    let (replacement_attach_id, mut replacement_rx) = reconnect_victim(&handler, &fixture).await;
+
+    assert!(handler
+        .handle_mode_tree_key_event(fixture.host_pid, PromptInputEvent::Char('d'))
+        .await
+        .expect("stale tagged key action succeeds"));
+    assert_reconnected_client_survives(
+        &handler,
+        &fixture,
+        replacement_attach_id,
+        &mut replacement_rx,
+    )
+    .await;
+    assert!(
+        handler
+            .active_attach
+            .lock()
+            .await
+            .by_pid
+            .get(&fixture.host_pid)
+            .and_then(|active| active.mode_tree.as_ref())
+            .expect("host choose-client remains active")
+            .tagged
+            .is_empty(),
+        "the stale tag is pruned for the next explicit action"
+    );
+
+    assert!(handler
+        .handle_mode_tree_key_event(fixture.host_pid, PromptInputEvent::Char('d'))
+        .await
+        .expect("the next untagged action uses the current selection"));
+    assert!(
+        handler
+            .active_attach
+            .lock()
+            .await
+            .by_pid
+            .get(&fixture.host_pid)
+            .expect("host remains registered until detach is observed")
+            .closing
+            .load(Ordering::SeqCst),
+        "the stale tag must not disable current-selection fallback indefinitely"
+    );
 }
 
 #[tokio::test]

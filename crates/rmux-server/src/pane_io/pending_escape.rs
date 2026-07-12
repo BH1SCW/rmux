@@ -11,7 +11,9 @@ const CONSUMED_OSC_PREFIXES: &[&[u8]] = &[
 ];
 
 pub(super) fn is_pending_escape(input: &[u8]) -> bool {
-    is_ambiguous_escape_prefix(input) || is_unterminated_consumed_osc(input)
+    is_ambiguous_escape_prefix(input)
+        || is_unterminated_consumed_osc(input)
+        || is_unterminated_kitty_apc(input)
 }
 
 /// Retained input that is still ambiguous between a keystroke and the start
@@ -36,6 +38,15 @@ fn is_unterminated_consumed_osc(input: &[u8]) -> bool {
         .any(|prefix| input.starts_with(prefix))
 }
 
+/// Retained input that reached the kitty-graphics APC opener (`\x1b_G`) with
+/// no ST yet. Like the consumed-OSC body, the APC scan only ends on `ESC \`,
+/// which ordinary typing never produces, so this state must keep a flush
+/// deadline armed or a typed `M-_ G` would swallow every subsequent
+/// keystroke.
+fn is_unterminated_kitty_apc(input: &[u8]) -> bool {
+    input.starts_with(b"\x1b_G")
+}
+
 #[derive(Debug, Default)]
 pub(super) struct PendingEscapeFlush {
     deadline: Option<Instant>,
@@ -53,10 +64,11 @@ impl PendingEscapeFlush {
     }
 
     pub(super) fn sync(&mut self, pending_input: &[u8], escape_time: Duration) {
-        if is_unterminated_consumed_osc(pending_input) {
-            // Most likely a streaming terminal response: re-arm only when a
-            // new fragment extends the retained input. Output-only wakeups
-            // must not postpone an abandoned prefix indefinitely.
+        if is_unterminated_consumed_osc(pending_input) || is_unterminated_kitty_apc(pending_input) {
+            // Most likely a streaming terminal response or kitty graphics
+            // payload: re-arm only when a new fragment extends the retained
+            // input. Output-only wakeups must not postpone an abandoned
+            // prefix indefinitely.
             if self.unterminated_len != Some(pending_input.len()) {
                 self.deadline = Some(Instant::now() + escape_time);
                 self.unterminated_len = Some(pending_input.len());
@@ -98,8 +110,6 @@ mod tests {
         assert!(flush.deadline().is_some());
         flush.sync(b"\x1b_", Duration::from_millis(500));
         assert!(flush.deadline().is_some());
-        flush.sync(b"\x1b_G", Duration::from_millis(500));
-        assert!(flush.deadline().is_none());
         flush.sync(b"\x1b]52", Duration::from_millis(500));
         assert!(flush.deadline().is_some());
         flush.sync(b"\x1b[12", Duration::from_millis(500));
@@ -134,6 +144,42 @@ mod tests {
             flush.deadline(),
             Some(rearmed),
             "output-only wakeups must not postpone an unchanged pending OSC"
+        );
+
+        flush.sync(b"", Duration::from_millis(500));
+        assert!(flush.deadline().is_none());
+    }
+
+    #[test]
+    fn unterminated_kitty_apc_keeps_the_deadline_armed_and_rearms_per_fragment() {
+        // A retained `\x1b_G` prefix previously cleared the deadline while
+        // the kitty APC decoder kept holding the buffer (its scan only ends
+        // on ST, which typing never produces), so a typed `M-_ G` swallowed
+        // every subsequent attach keystroke — the same class as the fixed
+        // consumed-OSC `M-] 5 2 ;` swallow. The deadline must stay armed and
+        // push forward as payload fragments stream in, so a live kitty
+        // graphics transfer is never flushed mid-body.
+        let mut flush = PendingEscapeFlush::default();
+
+        flush.sync(b"\x1b_G", Duration::from_millis(500));
+        let armed = flush
+            .deadline()
+            .expect("unterminated kitty APC must keep a flush deadline");
+
+        flush.sync(b"\x1b_Gi=7;AAAA", Duration::from_millis(500));
+        let rearmed = flush
+            .deadline()
+            .expect("payload fragments must keep the deadline armed");
+        assert!(
+            rearmed >= armed,
+            "new payload fragments must push the deadline forward"
+        );
+
+        flush.sync(b"\x1b_Gi=7;AAAA", Duration::from_millis(1));
+        assert_eq!(
+            flush.deadline(),
+            Some(rearmed),
+            "output-only wakeups must not postpone an unchanged pending APC"
         );
 
         flush.sync(b"", Duration::from_millis(500));

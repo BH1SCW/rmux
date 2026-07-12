@@ -322,11 +322,16 @@ fn report_unrequested_direct_launch() {
         );
         return;
     }
-    eprintln!(
-        "rmux claude: stdin is not a terminal, so the interactive UI is skipped \
-         and claude is launched directly; run from a terminal, or set \
-         {DIRECT_LAUNCH_ENV}=1 to make the direct launch explicit."
-    );
+    // Only address a human: scripted pipelines redirect stderr too, and a
+    // deliberate scripted direct launch should stay quiet without requiring
+    // the opt-in variable.
+    if io::stderr().is_terminal() {
+        eprintln!(
+            "rmux claude: stdin is not a terminal, so the interactive UI is skipped \
+             and claude is launched directly; run from a terminal, or set \
+             {DIRECT_LAUNCH_ENV}=1 to make the direct launch explicit."
+        );
+    }
 }
 
 /// Recognizes MSYS/Cygwin pseudo-terminals (the stdin Git Bash and mintty

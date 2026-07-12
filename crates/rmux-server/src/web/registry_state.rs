@@ -253,6 +253,10 @@ fn target_matches_removed_session(
     sessions: &[(SessionName, SessionId)],
 ) -> bool {
     match target {
+        // WebPaneTarget carries the stable session identity captured when the
+        // share was created. Revoke every pane share owned by a removed
+        // session (including slot refs), without touching a same-name share
+        // created later for a replacement SessionId.
         WebShareTarget::Pane(target) => sessions
             .iter()
             .any(|(_, session_id)| target.session_id() == *session_id),

@@ -20,8 +20,12 @@ impl RequestHandler {
                 .clone()
                 .ok_or_else(|| RmuxError::Server("mode-tree is not active".to_owned()))?
         };
+        let had_tagged_items_before_rebuild = !mode.tagged.is_empty();
         let selected_id_before_rebuild = mode.selected_id.clone();
         let build = self.build_mode_tree(&mut mode, attach_pid).await?;
+        if had_tagged_items_before_rebuild && mode.tagged.is_empty() {
+            return self.refresh_mode_tree_overlay_if_active(attach_pid).await;
+        }
         if mode.tagged.is_empty() {
             if let Some(selected_id) = selected_id_before_rebuild {
                 if !build.items.contains_key(&selected_id) {

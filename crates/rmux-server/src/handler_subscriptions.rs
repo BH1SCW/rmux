@@ -132,6 +132,19 @@ impl OutputSubscriptionState {
 }
 
 impl RequestHandler {
+    #[cfg(test)]
+    pub(in crate::handler) fn pane_output_subscription_key_for_test(
+        &self,
+        subscription_id: PaneOutputSubscriptionId,
+    ) -> Option<PaneOutputSubscriptionKey> {
+        self.subscriptions
+            .lock()
+            .expect("subscription registry mutex must not be poisoned")
+            .registry
+            .get(subscription_id)
+            .map(|record| record.pane().clone())
+    }
+
     pub(in crate::handler) async fn handle_subscribe_pane_output(
         &self,
         connection_id: u64,

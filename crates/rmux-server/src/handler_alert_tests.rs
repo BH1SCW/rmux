@@ -754,6 +754,7 @@ async fn pane_alert_event_sets_bell_and_activity_flags_and_emits_alert_hooks() {
         title_change: None,
         clipboard_set: false,
         clipboard_writes: Vec::new(),
+        mouse_mode_changed: false,
         queue_activity_alert: true,
         generation: None,
     });
@@ -827,6 +828,7 @@ async fn pane_alert_batch_coalesces_bell_across_two_panes_in_one_window() {
             title_change: None,
             clipboard_set: false,
             clipboard_writes: Vec::new(),
+            mouse_mode_changed: false,
             queue_activity_alert: false,
             generation: None,
         });
@@ -890,6 +892,7 @@ async fn pane_alert_callback_can_be_invoked_from_reader_thread() {
             title_change: None,
             clipboard_set: false,
             clipboard_writes: Vec::new(),
+            mouse_mode_changed: false,
             queue_activity_alert: true,
             generation: None,
         });
@@ -923,6 +926,7 @@ async fn pane_title_change_output_emits_lifecycle_hook_event() {
         title_change: None,
         clipboard_set: false,
         clipboard_writes: Vec::new(),
+        mouse_mode_changed: false,
         queue_activity_alert: false,
         generation: None,
     });
@@ -971,6 +975,7 @@ async fn pane_state_title_alert_ignores_stale_generation() {
         title_change: Some(("old".to_owned(), "current".to_owned())),
         clipboard_set: false,
         clipboard_writes: Vec::new(),
+        mouse_mode_changed: false,
         queue_activity_alert: false,
         generation: Some(generation),
     });
@@ -1030,6 +1035,7 @@ async fn pane_state_title_alert_ignores_stale_generation() {
         title_change: Some(("current".to_owned(), "stale".to_owned())),
         clipboard_set: false,
         clipboard_writes: Vec::new(),
+        mouse_mode_changed: false,
         queue_activity_alert: false,
         generation: Some(generation.saturating_add(1)),
     });
@@ -1274,6 +1280,7 @@ async fn pane_output_updates_activity_for_originating_pane_only() {
             title_change: None,
             clipboard_set: false,
             clipboard_writes: Vec::new(),
+            mouse_mode_changed: false,
             queue_activity_alert: false,
             generation: None,
         })
@@ -1320,6 +1327,7 @@ async fn pane_set_clipboard_output_emits_hook_without_activity() {
             title_change: None,
             clipboard_set: true,
             clipboard_writes: Vec::new(),
+            mouse_mode_changed: false,
             queue_activity_alert: false,
             generation: None,
         })
@@ -1359,6 +1367,7 @@ async fn pane_set_clipboard_hook_requires_set_clipboard_on() {
             title_change: None,
             clipboard_set: true,
             clipboard_writes: Vec::new(),
+            mouse_mode_changed: false,
             queue_activity_alert: false,
             generation: None,
         })
@@ -1396,6 +1405,7 @@ async fn inbound_osc52_write_creates_paste_buffer_under_set_clipboard_on() {
             title_change: None,
             clipboard_set: true,
             clipboard_writes: vec![b"hello".to_vec()],
+            mouse_mode_changed: false,
             queue_activity_alert: false,
             generation: None,
         })
@@ -1476,6 +1486,7 @@ async fn inbound_osc52_before_last_pane_eof_keeps_buffer_and_hook() {
         title_change: None,
         clipboard_set: true,
         clipboard_writes: vec![b"hello-before-eof".to_vec()],
+        mouse_mode_changed: false,
         queue_activity_alert: false,
         generation: Some(generation),
     });
@@ -1528,6 +1539,7 @@ async fn inbound_osc52_write_creates_no_buffer_without_set_clipboard_on() {
             title_change: None,
             clipboard_set: true,
             clipboard_writes: vec![b"hello".to_vec()],
+            mouse_mode_changed: false,
             queue_activity_alert: false,
             generation: None,
         })
@@ -1657,6 +1669,7 @@ async fn pane_alert_callback_coalesces_inactive_pane_refreshes_by_session() {
             title_change: None,
             clipboard_set: false,
             clipboard_writes: Vec::new(),
+            mouse_mode_changed: false,
             queue_activity_alert: false,
             generation: None,
         });
@@ -1683,6 +1696,76 @@ async fn pane_alert_callback_coalesces_inactive_pane_refreshes_by_session() {
     assert_eq!(
         control_backlog.load(Ordering::Acquire),
         baseline_backlog + 1
+    );
+}
+
+#[tokio::test]
+async fn pane_mouse_mode_alert_refreshes_the_active_attached_pane() {
+    let handler = RequestHandler::new();
+    let session = create_quiet_session(&handler, "active-mouse-mode-refresh").await;
+    let pane_id = {
+        let mut state = handler.state.lock().await;
+        state
+            .append_bytes_to_pane_transcript_for_test(&session, 0, 0, b"\x1b[?1003h\x1b[?1006h")
+            .expect("active pane enables all-motion tracking");
+        state
+            .sessions
+            .session(&session)
+            .and_then(|session| session.window_at(0))
+            .and_then(|window| window.pane(0).map(|pane| pane.id()))
+            .expect("active pane exists")
+    };
+
+    let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+    let uid = current_owner_uid();
+    handler
+        .register_attach_with_access(
+            78,
+            session.clone(),
+            None,
+            AttachRegistration {
+                control_tx,
+                control_backlog: Arc::new(AtomicUsize::new(0)),
+                closing: Arc::new(AtomicBool::new(false)),
+                persistent_overlay_epoch: Arc::new(AtomicU64::new(0)),
+                terminal_context: OuterTerminalContext::from_pairs(&[("TERM", "xterm-256color")]),
+                flags: ClientFlags::default(),
+                render_stream: false,
+                uid,
+                user: rmux_os::identity::UserIdentity::Uid(uid),
+                can_write: true,
+                client_size: Some(TerminalSize { cols: 80, rows: 24 }),
+            },
+        )
+        .await
+        .expect("attach registration succeeds");
+
+    handler.pane_alert_callback()(crate::pane_io::PaneAlertEvent {
+        session_name: session,
+        pane_id,
+        bell_count: 0,
+        title_changed: false,
+        title_change: None,
+        clipboard_set: false,
+        clipboard_writes: Vec::new(),
+        mouse_mode_changed: true,
+        queue_activity_alert: false,
+        generation: None,
+    });
+
+    let control = timeout(Duration::from_secs(2), control_rx.recv())
+        .await
+        .expect("active mouse-mode change should enqueue a refresh")
+        .expect("attach control channel remains open");
+    let AttachControl::Switch(target) = control else {
+        panic!("expected active mouse-mode switch refresh, got {control:?}");
+    };
+    let start = target.outer_terminal.attach_start_sequence();
+    assert!(
+        start
+            .windows(b"\x1b[?1003h".len())
+            .any(|window| window == b"\x1b[?1003h"),
+        "active pane all-motion tracking must reach the outer terminal"
     );
 }
 
@@ -1739,6 +1822,7 @@ async fn pane_alert_event_updates_automatic_window_name_without_disabling_auto_r
         title_change: None,
         clipboard_set: false,
         clipboard_writes: Vec::new(),
+        mouse_mode_changed: false,
         queue_activity_alert: true,
         generation: None,
     });
@@ -1804,6 +1888,7 @@ async fn pane_alert_event_respects_automatic_rename_off() {
             title_change: None,
             clipboard_set: false,
             clipboard_writes: Vec::new(),
+            mouse_mode_changed: false,
             queue_activity_alert: true,
             generation: None,
         })
@@ -1872,6 +1957,7 @@ async fn pane_alert_event_updates_grouped_session_window_names() {
             title_change: None,
             clipboard_set: false,
             clipboard_writes: Vec::new(),
+            mouse_mode_changed: false,
             queue_activity_alert: true,
             generation: None,
         })
@@ -3347,6 +3433,7 @@ async fn window_alias_activity_resets_silence_timers_for_entire_family() {
             title_change: None,
             clipboard_set: false,
             clipboard_writes: Vec::new(),
+            mouse_mode_changed: false,
             queue_activity_alert: true,
             generation: None,
         })

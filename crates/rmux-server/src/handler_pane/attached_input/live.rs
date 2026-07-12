@@ -191,14 +191,15 @@ impl RequestHandler {
         .await
     }
 
-    /// Flushes retained input that starts with the ambiguous `ESC ]` bytes
-    /// once the escape deadline fires. Reaching the deadline resolves the
-    /// ambiguity between a fragmented consumed terminal response (OSC
-    /// 4/10/11/12/52) and keyboard input in favor of the keyboard: dispatch
-    /// M-] through the normal key path (key tables, copy mode, per-pane key
-    /// encoding) and reroute any accumulated body bytes as ordinary input.
-    /// Writing the raw bytes to the pane instead would start an unterminated
-    /// OSC inside the pane's own parser and swallow subsequent input there.
+    /// Flushes retained input that starts with the ambiguous `ESC ]` or
+    /// `ESC _` bytes once the escape deadline fires. Reaching the deadline
+    /// resolves the ambiguity between a fragmented consumed terminal
+    /// response (OSC 4/10/11/12/52), a kitty graphics APC (`ESC _G`), and
+    /// keyboard input in favor of the keyboard: dispatch M-] / M-_ through
+    /// the normal key path (key tables, copy mode, per-pane key encoding)
+    /// and reroute any accumulated body bytes as ordinary input. Writing the
+    /// raw bytes to the pane instead would start an unterminated OSC/APC
+    /// inside the pane's own parser and swallow subsequent input there.
     pub(super) async fn flush_attached_consumed_osc_prefix(
         &self,
         attach_pid: u32,

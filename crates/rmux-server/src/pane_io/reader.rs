@@ -543,7 +543,10 @@ fn publish_pane_bytes(context: PanePublishContext<'_>, bytes: Vec<u8>) -> Vec<u8
             let mut transcript = transcript
                 .lock()
                 .expect("pane transcript mutex must not be poisoned");
+            let mouse_mode_before = transcript.mode() & rmux_core::input::mode::ALL_MOUSE_MODES;
             let mut append_result = transcript.append_bytes_with_effects(bytes);
+            let mouse_mode_changed =
+                transcript.mode() & rmux_core::input::mode::ALL_MOUSE_MODES != mouse_mode_before;
             let passthroughs = std::mem::take(&mut append_result.passthroughs);
             let clipboard_set = passthroughs.iter().any(passthrough_is_clipboard_set);
             let clipboard_writes = passthroughs
@@ -559,6 +562,7 @@ fn publish_pane_bytes(context: PanePublishContext<'_>, bytes: Vec<u8>) -> Vec<u8
                     title_change: append_result.title_change.clone(),
                     clipboard_set,
                     clipboard_writes,
+                    mouse_mode_changed,
                     queue_activity_alert: emit_no_bell_alert || append_result.bell_count > 0,
                     generation,
                 });

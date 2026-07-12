@@ -103,6 +103,14 @@ impl RequestHandler {
             }
         };
 
+        // tmux parity: tags live on the rebuilt items, so a tag whose item no
+        // longer exists dies with the item. Without pruning, stale tagged ids
+        // make the tagged set non-empty while intersecting with no built
+        // item, which permanently disables the fallback-to-current-selection
+        // in selected_items — Enter and tree-kill silently do nothing after
+        // a tagged item is killed or its session is renamed.
+        mode.tagged.retain(|id| build.items.contains_key(id));
+
         if build.visible.is_empty() {
             mode.selected_id = None;
             mode.scroll = 0;

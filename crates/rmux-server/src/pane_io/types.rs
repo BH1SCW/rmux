@@ -109,6 +109,11 @@ pub(crate) struct PaneAlertEvent {
     /// (tmux's `paste_add` in input_osc_52); empty for a query or for panes that
     /// emitted no clipboard write.
     pub(crate) clipboard_writes: Vec<Vec<u8>>,
+    /// True when this batch toggled one of the pane's mouse-tracking modes
+    /// (?1000/?1002/?1003). Attached clients must rebuild their outer
+    /// terminal so pane-driven tracking reaches the outer terminal without
+    /// waiting for an unrelated refresh (issue #93).
+    pub(crate) mouse_mode_changed: bool,
     pub(crate) queue_activity_alert: bool,
     pub(crate) generation: Option<u64>,
 }

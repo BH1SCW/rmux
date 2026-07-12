@@ -81,6 +81,21 @@ static KILL_SESSION_WEB_PRUNE_PAUSE: std::sync::Mutex<
 
 #[cfg(test)]
 #[derive(Debug, Default)]
+pub(in crate::handler) struct KillSessionSubscriptionRekeyPause {
+    pub(in crate::handler) reached: tokio::sync::Notify,
+    pub(in crate::handler) release: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+static KILL_SESSION_SUBSCRIPTION_REKEY_PAUSE: std::sync::Mutex<
+    Option<(
+        SessionName,
+        std::sync::Arc<KillSessionSubscriptionRekeyPause>,
+    )>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+#[derive(Debug, Default)]
 pub(in crate::handler) struct KillSessionSelectionIdentityPause {
     pub(in crate::handler) reached: tokio::sync::Notify,
     pub(in crate::handler) release: tokio::sync::Notify,
@@ -185,6 +200,43 @@ impl RequestHandler {
         installed.retain(|(paused_session, current)| {
             paused_session != session_name || !std::sync::Arc::ptr_eq(current, &pause)
         });
+    }
+
+    #[cfg(test)]
+    pub(in crate::handler) fn install_kill_session_subscription_rekey_pause(
+        &self,
+        session_name: SessionName,
+    ) -> std::sync::Arc<KillSessionSubscriptionRekeyPause> {
+        let pause = std::sync::Arc::new(KillSessionSubscriptionRekeyPause::default());
+        *KILL_SESSION_SUBSCRIPTION_REKEY_PAUSE
+            .lock()
+            .expect("kill-session subscription rekey pause lock") =
+            Some((session_name, pause.clone()));
+        pause
+    }
+
+    #[cfg(test)]
+    async fn pause_before_kill_session_subscription_rekey(&self, session_name: &SessionName) {
+        let pause = KILL_SESSION_SUBSCRIPTION_REKEY_PAUSE
+            .lock()
+            .expect("kill-session subscription rekey pause lock")
+            .as_ref()
+            .filter(|(paused_session, _)| paused_session == session_name)
+            .map(|(_, pause)| pause.clone());
+        let Some(pause) = pause else {
+            return;
+        };
+        pause.reached.notify_one();
+        pause.release.notified().await;
+        let mut installed = KILL_SESSION_SUBSCRIPTION_REKEY_PAUSE
+            .lock()
+            .expect("kill-session subscription rekey pause lock");
+        if installed
+            .as_ref()
+            .is_some_and(|(_, current)| std::sync::Arc::ptr_eq(current, &pause))
+        {
+            installed.take();
+        }
     }
 
     #[cfg(test)]
@@ -1154,6 +1206,36 @@ impl RequestHandler {
             } else {
                 vec![(session_name.clone(), selected_session_id)]
             };
+            // Killing a grouped runtime-owner alias transfers the surviving
+            // pane runtimes to the next owner (remove_session_terminals
+            // renames terminals and pane outputs), which changes the
+            // (runtime owner, pane id) subscription keys. Capture every
+            // current key so the survivors can be rekeyed after the removal,
+            // like the pane-kill path does; a stale key would strand live
+            // pane-output subscriptions on a name that no longer streams.
+            let previous_subscription_keys = {
+                let mut keys = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                let pane_ids = state
+                    .sessions
+                    .iter()
+                    .flat_map(|(_, session)| {
+                        session
+                            .windows()
+                            .values()
+                            .flat_map(|window| window.panes().iter().map(rmux_core::Pane::id))
+                    })
+                    .collect::<Vec<_>>();
+                for pane_id in pane_ids {
+                    if !seen.insert(pane_id) {
+                        continue;
+                    }
+                    if let Some(key) = state.pane_output_subscription_key_for_pane_id(pane_id) {
+                        keys.push(key);
+                    }
+                }
+                keys
+            };
             let mut queued_events = Vec::new();
             let mut removed_pane_ids = Vec::new();
             let mut removed_sessions: Vec<(SessionName, SessionId)> = Vec::new();
@@ -1249,6 +1331,27 @@ impl RequestHandler {
             );
             let removed_pane_ids = state.pane_ids_no_longer_referenced(removed_pane_ids);
             self.record_panes_closed_as_killed(&removed_pane_ids);
+            let mut subscription_rekeys = Vec::new();
+            for previous_key in previous_subscription_keys {
+                if removed_pane_ids.contains(&previous_key.pane_id()) {
+                    continue;
+                }
+                if let Some(current_key) = state
+                    .pane_output_subscription_key_for_pane_id(previous_key.pane_id())
+                    .filter(|current_key| current_key != &previous_key)
+                {
+                    subscription_rekeys.push((previous_key, current_key));
+                }
+            }
+            #[cfg(test)]
+            self.pause_before_kill_session_subscription_rekey(&session_name)
+                .await;
+            // Keep the state transition and subscription-key transition in
+            // one critical section. Otherwise concurrent owner transfers can
+            // apply A -> B after B -> C and strand records on B. Apply the
+            // committed rekeys even when a later multi-session removal makes
+            // the aggregate response an error.
+            self.rekey_pane_output_subscriptions(&subscription_rekeys);
             (
                 response,
                 queued_events,
