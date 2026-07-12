@@ -2703,6 +2703,221 @@ async fn live_attach_mouse_down_selects_the_clicked_pane() {
     assert_eq!(session.window().active_pane_index(), 1);
 }
 
+/// Splits the window, keeps pane 0 active, and returns SGR mouse-down bytes
+/// aimed at pane 1 so a custom MouseDown1Pane binding can be exercised.
+async fn setup_two_pane_mouse_click(
+    handler: &RequestHandler,
+    alpha: &rmux_proto::SessionName,
+    requester_pid: u32,
+) -> String {
+    let split = handler
+        .handle(Request::SplitWindow(SplitWindowRequest {
+            target: SplitWindowTarget::Session(alpha.clone()),
+            direction: SplitDirection::Horizontal,
+            before: false,
+            environment: None,
+        }))
+        .await;
+    assert!(matches!(split, Response::SplitWindow(_)), "{split:?}");
+    let selected = handler
+        .handle(Request::SelectPane(Box::new(SelectPaneRequest {
+            target: PaneTarget::new(alpha.clone(), 0),
+            title: None,
+            style: None,
+            input_disabled: None,
+            preserve_zoom: false,
+        })))
+        .await;
+    assert!(matches!(selected, Response::SelectPane(_)), "{selected:?}");
+    enable_mouse(handler).await;
+
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+
+    let (click_x, click_y) = {
+        let state = handler.state.lock().await;
+        let session = state.sessions.session(alpha).expect("session exists");
+        let window = session.window();
+        assert_eq!(window.active_pane_index(), 0);
+        let pane = window.pane(1).expect("pane 1 exists");
+        (
+            pane.geometry().x().saturating_add(1),
+            pane.geometry().y().saturating_add(1),
+        )
+    };
+    format!("\x1b[<0;{};{}M", click_x + 1, click_y + 1)
+}
+
+#[tokio::test]
+async fn live_attach_mouse_binding_executes_every_command_in_the_sequence() {
+    // Issue #96 reports that a root mouse binding of the shape
+    // `select-pane -t = \; <command>` runs select-pane but skips the tail on
+    // a live Windows attach. Bind the exact shape and assert BOTH effects.
+    let handler = RequestHandler::new();
+    let alpha = session_name("mouse-binding-sequence");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    let rebound = handler
+        .handle(Request::BindKey(Box::new(BindKeyRequest {
+            table_name: "root".to_owned(),
+            key: "MouseDown1Pane".to_owned(),
+            note: Some("issue-96-sequence".to_owned()),
+            repeat: false,
+            command: Some(vec![
+                "select-pane".to_owned(),
+                "-t".to_owned(),
+                "=".to_owned(),
+                ";".to_owned(),
+                "set-buffer".to_owned(),
+                "-b".to_owned(),
+                "mouse-hit".to_owned(),
+                "clicked".to_owned(),
+            ]),
+        })))
+        .await;
+    assert!(matches!(rebound, Response::BindKey(_)), "{rebound:?}");
+
+    let mouse_down = setup_two_pane_mouse_click(&handler, &alpha, requester_pid).await;
+    handler
+        .handle_attached_live_input_for_test(requester_pid, mouse_down.as_bytes())
+        .await
+        .expect("live attach mouse down input");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let (active_pane, buffer) = {
+            let state = handler.state.lock().await;
+            let session = state.sessions.session(&alpha).expect("session exists");
+            (
+                session.window().active_pane_index(),
+                state
+                    .buffers
+                    .show(Some("mouse-hit"))
+                    .ok()
+                    .map(|(_, contents)| contents.to_vec()),
+            )
+        };
+        if active_pane == 1 && buffer.as_deref() == Some(b"clicked".as_slice()) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "mouse binding sequence incomplete: active_pane={active_pane}, buffer={buffer:?}"
+        );
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn live_attach_mouse_binding_run_shell_tail_writes_its_file() {
+    // Issue #96's reporter bound `select-pane -t = \; run-shell "... > file"`
+    // and saw no file. Reproduce that exact shape and require the run-shell
+    // side effect to land on disk.
+    let handler = RequestHandler::new();
+    let alpha = session_name("mouse-binding-run-shell");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    #[cfg(windows)]
+    {
+        let system_root = std::env::var_os("SystemRoot")
+            .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+        let powershell = std::path::PathBuf::from(system_root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe")
+            .to_string_lossy()
+            .into_owned();
+        let mut state = handler.state.lock().await;
+        state
+            .options
+            .set(
+                ScopeSelector::Global,
+                OptionName::DefaultShell,
+                powershell,
+                SetOptionMode::Replace,
+            )
+            .expect("Windows test default-shell is valid");
+    }
+    let root = std::env::temp_dir().join(format!(
+        "rmux-mouse-run-shell-{}-{requester_pid}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&root).expect("run-shell temp root");
+    let output_path = root.join("mouse-hit.txt");
+    let _ = std::fs::remove_file(&output_path);
+    #[cfg(unix)]
+    let shell_command = format!(
+        "printf %s hit > {}",
+        crate::test_shell::sh_quote_path(&output_path)
+    );
+    #[cfg(windows)]
+    let shell_command = format!(
+        "[IO.File]::WriteAllText({}, 'hit', [Text.UTF8Encoding]::new($false))",
+        crate::test_shell::powershell_quote_path(&output_path)
+    );
+
+    let rebound = handler
+        .handle(Request::BindKey(Box::new(BindKeyRequest {
+            table_name: "root".to_owned(),
+            key: "MouseDown1Pane".to_owned(),
+            note: Some("issue-96-run-shell".to_owned()),
+            repeat: false,
+            command: Some(vec![
+                "select-pane".to_owned(),
+                "-t".to_owned(),
+                "=".to_owned(),
+                ";".to_owned(),
+                "run-shell".to_owned(),
+                "-b".to_owned(),
+                shell_command,
+            ]),
+        })))
+        .await;
+    assert!(matches!(rebound, Response::BindKey(_)), "{rebound:?}");
+
+    let mouse_down = setup_two_pane_mouse_click(&handler, &alpha, requester_pid).await;
+    handler
+        .handle_attached_live_input_for_test(requester_pid, mouse_down.as_bytes())
+        .await
+        .expect("live attach mouse down input");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        {
+            let state = handler.state.lock().await;
+            let session = state.sessions.session(&alpha).expect("session exists");
+            if session.window().active_pane_index() == 1 {
+                // select-pane ran; keep polling for the run-shell tail below.
+            }
+        }
+        match std::fs::read_to_string(&output_path) {
+            Ok(contents) if contents == "hit" => break,
+            Ok(contents) => assert!(
+                tokio::time::Instant::now() < deadline,
+                "run-shell tail wrote unexpected contents {contents:?}"
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => assert!(
+                tokio::time::Instant::now() < deadline,
+                "run-shell tail never wrote {output_path:?}: the mouse binding skipped it"
+            ),
+            Err(error) => panic!("reading {output_path:?}: {error}"),
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    let state = handler.state.lock().await;
+    let session = state.sessions.session(&alpha).expect("session exists");
+    assert_eq!(
+        session.window().active_pane_index(),
+        1,
+        "select-pane head of the sequence must also run"
+    );
+}
+
 #[tokio::test]
 async fn live_attach_mouse_pane_transition_retargets_same_chunk_focus_tail() {
     let handler = RequestHandler::new();

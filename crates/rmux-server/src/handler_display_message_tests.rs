@@ -45,6 +45,114 @@ async fn recv_overlay_control(
     }
 }
 
+/// Kills the helper process when the test ends, pass or fail.
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Spawns a quiet, long-lived real process carrying the given environment so
+/// the daemon-side requester-environment probe reads a genuine foreign PEB —
+/// the same mechanism a client-less CLI invocation exercises.
+fn spawn_requester_with_environment(vars: &[(&str, String)]) -> ChildGuard {
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = std::process::Command::new("ping");
+        command.args(["-n", "120", "127.0.0.1"]);
+        command
+    };
+    #[cfg(unix)]
+    let mut command = {
+        let mut command = std::process::Command::new("sleep");
+        command.arg("120");
+        command
+    };
+    for (key, value) in vars {
+        command.env(key, value);
+    }
+    command
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    ChildGuard(command.spawn().expect("spawn quiet requester process"))
+}
+
+#[tokio::test]
+async fn client_less_display_message_prefers_requester_tmux_pane_over_attached_client() {
+    // Issue #83: a client-less `display-message -p '#S'` run from inside a
+    // pane of detached session B must resolve #S to B via the requester's
+    // TMUX_PANE environment, not to the session of some other attached
+    // client. The requester is a real child process so the daemon reads its
+    // environment exactly as it would for a CLI invocation.
+    let handler = RequestHandler::new();
+    let socket_path =
+        std::env::temp_dir().join(format!("rmux-issue83-{}.sock", std::process::id()));
+    handler.set_socket_path(&socket_path);
+
+    let attached = session_name("issue83-attached");
+    let detached = session_name("issue83-detached");
+    for name in [&attached, &detached] {
+        assert!(matches!(
+            handler
+                .handle(Request::NewSession(NewSessionRequest {
+                    session_name: name.clone(),
+                    detached: true,
+                    size: Some(TerminalSize { cols: 80, rows: 24 }),
+                    environment: None,
+                }))
+                .await,
+            Response::NewSession(_)
+        ));
+    }
+    let pane_id = {
+        let state = handler.state.lock().await;
+        state
+            .sessions
+            .session(&detached)
+            .and_then(|session| session.window_at(0))
+            .and_then(|window| window.pane(0))
+            .map(|pane| pane.id().as_u32())
+            .expect("detached session pane exists")
+    };
+
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(std::process::id(), attached.clone(), control_tx)
+        .await;
+
+    let requester = spawn_requester_with_environment(&[
+        ("RMUX", format!("{},1,0", socket_path.display())),
+        ("TMUX_PANE", format!("%{pane_id}")),
+    ]);
+    let requester_pid = requester.0.id();
+
+    let outcome = handler
+        .dispatch(
+            requester_pid,
+            Request::DisplayMessage(DisplayMessageRequest {
+                target: None,
+                print: true,
+                message: Some("#S".to_owned()),
+                empty_target_context: false,
+            }),
+        )
+        .await;
+    let Response::DisplayMessage(response) = outcome.response else {
+        panic!("expected display-message response: {:?}", outcome.response);
+    };
+    let output = response
+        .command_output()
+        .expect("display-message -p returns output");
+    assert_eq!(
+        String::from_utf8_lossy(output.stdout()),
+        format!("{detached}\n"),
+        "client-less #S must follow the requester's TMUX_PANE, not the attached client"
+    );
+}
+
 #[tokio::test]
 async fn display_message_print_expands_shared_formats_without_attached_client() {
     let handler = RequestHandler::new();

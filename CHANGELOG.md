@@ -4,6 +4,35 @@
 
 ### Compatibility
 
+- Enables outer mouse reporting when the active pane's application requests a
+  tracking mode (`?1000`/`?1002`/`?1003`), matching tmux: vim or htop over SSH
+  now receive mouse events with the `mouse` option off, and the outer enable
+  is dropped again when the pane resets its mode, backed by
+  [outer terminal mouse tests](crates/rmux-server/src/outer_terminal/tests.rs).
+- Resolves client-less `display-message` targets through the requester's
+  `TMUX_PANE`/`RMUX_PANE` environment ahead of any attached client's session,
+  pinned end to end (a real child process carrying the environment) by
+  [display-message requester tests](crates/rmux-server/src/handler_display_message_tests.rs).
+- Executes every command of a root mouse binding sequence
+  (`select-pane -t = \; run-shell ...`) from a live attach, including the
+  `run-shell` tail, backed by
+  [mouse binding sequence tests](crates/rmux-server/src/handler_send_keys_tests/live_attach.rs).
+  Note that `run-shell` executes in the daemon's working directory, so
+  relative redirection targets land there.
+- Adds `Pane::foreground_state_with_revision` to the Rust SDK so best-effort
+  foreground snapshots can be ordered against a `state_events` stream, and
+  pins the foreground event flow end to end with
+  [Unix stream tests](crates/rmux-sdk/tests/pane_queries.rs) and the
+  [Windows root-process contract test](crates/rmux-sdk/tests/pane_foreground_events_windows.rs).
+  Foreground detection is a periodic probe (about one second) and reports the
+  pane root process on Windows, labeled through the per-field sources.
+- Explains itself when `rmux claude` cannot attach interactively instead of
+  launching silently: a Git Bash/MSYS pty stdin gets a dedicated hint (the
+  Windows attach client needs a Win32 console), any other non-terminal stdin
+  reports the direct-launch fallback, and `RMUX_CLAUDE_DIRECT=1` keeps the
+  explicit direct launch quiet, backed by
+  [launcher detection tests](src/cli/claude_launcher.rs).
+
 - Matches tmux 3.7b format expansion, target resolution, and command parser
   precedence for the 0.9.0 compatibility surface, backed by
   [format oracle tests](tests/formats.rs),

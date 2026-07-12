@@ -405,6 +405,17 @@ impl OuterTerminal {
             .flatten()
     }
 
+    /// Folds the active pane's own mouse-tracking request into the outer
+    /// mouse decision. tmux parity (server_client_reset_state /
+    /// tty_update_mode): the outer terminal reports mouse when the `mouse`
+    /// option is on OR the active pane's application enabled a tracking mode
+    /// (?1000/?1002/?1003), so pane-driven tracking works with `mouse off` —
+    /// e.g. vim or htop over SSH without any rmux mouse configuration.
+    pub(crate) fn with_active_pane_mouse_tracking(mut self, pane_tracks_mouse: bool) -> Self {
+        self.mouse_reporting_enabled = self.mouse_reporting_enabled || pane_tracks_mouse;
+        self
+    }
+
     fn mouse_sequence(&self) -> Option<String> {
         // Enable in the same order tmux uses in tty_mouse_mode():
         //   ?1006h  SGR extended coordinates

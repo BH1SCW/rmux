@@ -754,11 +754,6 @@ fn attach_target_for_session_with_prompt(
     let session =
         attach_render_session(canonical_session, options.render_size, options.window_index);
     let session = session.as_ref();
-    let outer_terminal = OuterTerminal::resolve_for_session(
-        &state.options,
-        Some(session_name),
-        options.terminal_context.clone(),
-    );
     let pane_output_sender = state.pane_output_for_target(
         session_name,
         session.active_window_index(),
@@ -772,6 +767,15 @@ fn attach_target_for_session_with_prompt(
     let pane_state = session
         .active_pane_id()
         .and_then(|pane_id| state.pane_screen_state(session_name, pane_id));
+    let outer_terminal =
+        OuterTerminal::resolve_for_session(
+            &state.options,
+            Some(session_name),
+            options.terminal_context.clone(),
+        )
+        .with_active_pane_mouse_tracking(pane_state.as_ref().is_some_and(|pane_state| {
+            pane_state.mode & rmux_core::input::mode::ALL_MOUSE_MODES != 0
+        }));
     let cursor_scope = match options.prompt {
         Some(prompt) if prompt.command_prompt => CursorScope::CommandPrompt,
         Some(_) => CursorScope::Prompt,
