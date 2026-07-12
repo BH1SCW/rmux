@@ -106,7 +106,7 @@ impl RequestHandler {
                 )
                 .await
             {
-                Ok(next_session_name) => session_name = next_session_name,
+                Ok(next_session) => session_name = next_session.session_name,
                 Err(error) => {
                     return HandleOutcome::response(Response::Error(ErrorResponse { error }));
                 }

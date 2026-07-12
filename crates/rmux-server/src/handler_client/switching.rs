@@ -5,7 +5,8 @@ use rmux_core::{
 };
 use rmux_proto::request::{SwitchClientExt2Request, SwitchClientExt3Request};
 use rmux_proto::{
-    ErrorResponse, OptionName, Response, RmuxError, SessionName, SwitchClientResponse, Target,
+    ErrorResponse, OptionName, Response, RmuxError, SessionId, SessionName, SwitchClientResponse,
+    Target,
 };
 
 use crate::handler_support::attached_client_required;
@@ -20,6 +21,58 @@ use super::super::{
     switch_target_selector_count, update_environment_from_client, with_visible_pane_bases,
     RequestHandler, SessionSortOrder,
 };
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct SwitchSessionIdentity {
+    pub(super) session_name: SessionName,
+    pub(super) session_id: SessionId,
+}
+
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct SwitchTargetIdentityPause {
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+static SWITCH_TARGET_IDENTITY_PAUSE: std::sync::Mutex<
+    Option<(SessionName, std::sync::Arc<SwitchTargetIdentityPause>)>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn install_switch_target_identity_pause(
+    session_name: SessionName,
+) -> std::sync::Arc<SwitchTargetIdentityPause> {
+    let pause = std::sync::Arc::new(SwitchTargetIdentityPause::default());
+    *SWITCH_TARGET_IDENTITY_PAUSE
+        .lock()
+        .expect("switch target identity pause lock") = Some((session_name, pause.clone()));
+    pause
+}
+
+#[cfg(test)]
+async fn pause_after_switch_target_identity_capture(session_name: &SessionName) {
+    let pause = SWITCH_TARGET_IDENTITY_PAUSE
+        .lock()
+        .expect("switch target identity pause lock")
+        .as_ref()
+        .filter(|(paused_session, _)| paused_session == session_name)
+        .map(|(_, pause)| pause.clone());
+    let Some(pause) = pause else {
+        return;
+    };
+    pause.reached.notify_one();
+    pause.release.notified().await;
+    let mut installed = SWITCH_TARGET_IDENTITY_PAUSE
+        .lock()
+        .expect("switch target identity pause lock");
+    if installed.as_ref().is_some_and(|(paused_session, current)| {
+        paused_session == session_name && std::sync::Arc::ptr_eq(current, &pause)
+    }) {
+        *installed = None;
+    }
+}
 
 impl RequestHandler {
     pub(in crate::handler) async fn handle_switch_client(
@@ -177,11 +230,30 @@ impl RequestHandler {
                 ManagedClient::Attach(attach_pid) => {
                     let active_attach = self.active_attach.lock().await;
                     match active_attach.last_session_for_client(attach_pid) {
-                        Ok(session_name) => session_name,
+                        Ok(Some(session_name)) => {
+                            drop(active_attach);
+                            match self.switch_session_identity(session_name).await {
+                                Ok(identity) => Some(identity),
+                                Err(error) => {
+                                    return Response::Error(ErrorResponse { error });
+                                }
+                            }
+                        }
+                        Ok(None) => None,
                         Err(error) => return Response::Error(ErrorResponse { error }),
                     }
                 }
-                ManagedClient::Control(control_pid) => self.control_last_session(control_pid).await,
+                ManagedClient::Control(control_pid) => {
+                    match self.control_last_session(control_pid).await {
+                        Some(session_name) => {
+                            match self.switch_session_identity(session_name).await {
+                                Ok(identity) => Some(identity),
+                                Err(error) => return Response::Error(ErrorResponse { error }),
+                            }
+                        }
+                        None => None,
+                    }
+                }
             }
         } else if request.next_session || request.previous_session {
             match self
@@ -200,18 +272,21 @@ impl RequestHandler {
         };
 
         if let Some(target_session) = switch_target {
+            #[cfg(test)]
+            pause_after_switch_target_identity_capture(&target_session.session_name).await;
+            let target_session_name = target_session.session_name.clone();
             let response = self
-                .switch_managed_client_to_session(
+                .switch_managed_client_to_session_identity(
                     requester_pid,
                     client,
-                    target_session.clone(),
+                    target_session,
                     request.skip_environment_update,
                 )
                 .await;
             let Response::SwitchClient(_) = &response else {
                 return response;
             };
-            session_name = Some(target_session);
+            session_name = Some(target_session_name);
         }
 
         let Some(session_name) = session_name else {
@@ -280,9 +355,42 @@ impl RequestHandler {
         session_name: rmux_proto::SessionName,
         skip_environment_update: bool,
     ) -> Response {
+        let target_session = match self.switch_session_identity(session_name).await {
+            Ok(identity) => identity,
+            Err(error) => return Response::Error(ErrorResponse { error }),
+        };
+        self.switch_managed_client_to_session_identity(
+            requester_pid,
+            client,
+            target_session,
+            skip_environment_update,
+        )
+        .await
+    }
+
+    async fn switch_managed_client_to_session_identity(
+        &self,
+        requester_pid: u32,
+        client: ManagedClient,
+        target_session: SwitchSessionIdentity,
+        skip_environment_update: bool,
+    ) -> Response {
+        let SwitchSessionIdentity {
+            session_name,
+            session_id,
+        } = target_session;
         if !skip_environment_update {
             if let Some(client_environment) = client_environment_snapshot(requester_pid) {
                 let mut state = self.state.lock().await;
+                if state
+                    .sessions
+                    .session(&session_name)
+                    .is_none_or(|session| session.id() != session_id)
+                {
+                    return Response::Error(ErrorResponse {
+                        error: session_not_found(&session_name),
+                    });
+                }
                 update_environment_from_client(&mut state, &session_name, &client_environment);
             }
         }
@@ -314,22 +422,23 @@ impl RequestHandler {
                             pixels: client_pixels,
                         }),
                         client_flags,
+                        Some(session_id),
                     )
                     .await
                 {
                     return Response::Error(ErrorResponse { error });
                 }
-                let (target, target_session_id) = {
+                let target = {
                     let state = self.state.lock().await;
-                    let Some(target_session_id) = state
+                    if state
                         .sessions
                         .session(&session_name)
-                        .map(rmux_core::Session::id)
-                    else {
+                        .is_none_or(|session| session.id() != session_id)
+                    {
                         return Response::Error(ErrorResponse {
                             error: RmuxError::SessionNotFound(session_name.to_string()),
                         });
-                    };
+                    }
                     #[cfg(feature = "web")]
                     let result = if render_stream {
                         attach_render_target_for_session(
@@ -360,7 +469,7 @@ impl RequestHandler {
                         )
                     };
                     match result {
-                        Ok(target) => (target, target_session_id),
+                        Ok(target) => target,
                         Err(error) => return Response::Error(ErrorResponse { error }),
                     }
                 };
@@ -371,15 +480,23 @@ impl RequestHandler {
                         AttachControl::switch(target),
                         "switch-client",
                         session_name.clone(),
-                        target_session_id,
+                        session_id,
                     )
                     .await
                 {
                     Ok(_previous_session_name) => {
                         let mut state = self.state.lock().await;
-                        if let Some(session) = state.sessions.session_mut(&session_name) {
-                            session.touch_attached();
+                        let Some(session) = state.sessions.session_mut(&session_name) else {
+                            return Response::Error(ErrorResponse {
+                                error: session_not_found(&session_name),
+                            });
+                        };
+                        if session.id() != session_id {
+                            return Response::Error(ErrorResponse {
+                                error: session_not_found(&session_name),
+                            });
                         }
+                        session.touch_attached();
                         drop(state);
                         self.emit(LifecycleEvent::ClientSessionChanged {
                             session_name: session_name.clone(),
@@ -392,16 +509,20 @@ impl RequestHandler {
                 }
             }
             ManagedClient::Control(control_pid) => {
-                let session_id = {
+                {
                     let mut state = self.state.lock().await;
                     let Some(session) = state.sessions.session_mut(&session_name) else {
                         return Response::Error(ErrorResponse {
                             error: RmuxError::SessionNotFound(session_name.to_string()),
                         });
                     };
+                    if session.id() != session_id {
+                        return Response::Error(ErrorResponse {
+                            error: session_not_found(&session_name),
+                        });
+                    }
                     session.touch_attached();
-                    session.id()
-                };
+                }
 
                 match self
                     .set_control_session_identity(control_pid, session_name.clone(), session_id)
@@ -466,31 +587,31 @@ impl RequestHandler {
         current_session: Option<&rmux_proto::SessionName>,
         flags: TargetFindFlags,
         zoom: bool,
-    ) -> Result<rmux_proto::SessionName, RmuxError> {
+    ) -> Result<SwitchSessionIdentity, RmuxError> {
         let find_type = switch_client_target_find_type(target);
-        let resolved = {
-            let state = self.state.lock().await;
-            let current_target = current_session
-                .and_then(|session_name| active_session_target(&state.sessions, session_name));
-            let context = with_visible_pane_bases(
-                TargetFindContext::new(current_target),
-                &state.sessions,
-                &state.options,
-            );
-            state.sessions.resolve_unresolved_target(
+        let mut state = self.state.lock().await;
+        let current_target = current_session
+            .and_then(|session_name| active_session_target(&state.sessions, session_name));
+        let context = with_visible_pane_bases(
+            TargetFindContext::new(current_target),
+            &state.sessions,
+            &state.options,
+        );
+        let resolved = state
+            .sessions
+            .resolve_unresolved_target(
                 &UnresolvedTarget::new(target.to_owned()),
                 find_type,
                 flags,
                 &context,
             )
-        }
-        .map_err(|error| {
-            if find_type == TargetFindType::Session {
-                normalize_switch_session_lookup_error(target, error)
-            } else {
-                error
-            }
-        })?;
+            .map_err(|error| {
+                if find_type == TargetFindType::Session {
+                    normalize_switch_session_lookup_error(target, error)
+                } else {
+                    error
+                }
+            })?;
 
         if find_type == TargetFindType::Session && !matches!(resolved, Target::Session(_)) {
             return Err(RmuxError::Server(format!(
@@ -499,19 +620,17 @@ impl RequestHandler {
             )));
         }
 
-        match resolved {
-            Target::Session(session_name) => Ok(session_name),
+        let session_name = match resolved {
+            Target::Session(session_name) => session_name,
             Target::Window(target) => {
-                let mut state = self.state.lock().await;
                 let session = state
                     .sessions
                     .session_mut(target.session_name())
                     .ok_or_else(|| session_not_found(target.session_name()))?;
                 session.select_window(target.window_index())?;
-                Ok(target.session_name().clone())
+                target.session_name().clone()
             }
             Target::Pane(target) => {
-                let mut state = self.state.lock().await;
                 let session = state
                     .sessions
                     .session_mut(target.session_name())
@@ -533,9 +652,18 @@ impl RequestHandler {
                 if was_zoomed && zoom {
                     session.toggle_zoom_in_window(target.window_index(), target.pane_index())?;
                 }
-                Ok(target.session_name().clone())
+                target.session_name().clone()
             }
-        }
+        };
+        let session_id = state
+            .sessions
+            .session(&session_name)
+            .ok_or_else(|| session_not_found(&session_name))?
+            .id();
+        Ok(SwitchSessionIdentity {
+            session_name,
+            session_id,
+        })
     }
 
     async fn adjacent_session_name(
@@ -543,7 +671,7 @@ impl RequestHandler {
         current_session: Option<&rmux_proto::SessionName>,
         forward: bool,
         sort_order: Option<&str>,
-    ) -> Result<Option<rmux_proto::SessionName>, RmuxError> {
+    ) -> Result<Option<SwitchSessionIdentity>, RmuxError> {
         let session_names = {
             let state = self.state.lock().await;
             let mut sessions = state
@@ -580,7 +708,12 @@ impl RequestHandler {
             });
             sessions
                 .into_iter()
-                .map(|(session_name, ..)| session_name)
+                .map(
+                    |(session_name, _, _, _, session_id)| SwitchSessionIdentity {
+                        session_name,
+                        session_id,
+                    },
+                )
                 .collect::<Vec<_>>()
         };
         if session_names.is_empty() {
@@ -591,7 +724,7 @@ impl RequestHandler {
             .and_then(|current| {
                 session_names
                     .iter()
-                    .position(|candidate| candidate == current)
+                    .position(|candidate| &candidate.session_name == current)
             })
             .unwrap_or(0);
         let next_index = if forward {
@@ -602,6 +735,22 @@ impl RequestHandler {
             index - 1
         };
         Ok(session_names.get(next_index).cloned())
+    }
+
+    async fn switch_session_identity(
+        &self,
+        session_name: SessionName,
+    ) -> Result<SwitchSessionIdentity, RmuxError> {
+        let state = self.state.lock().await;
+        let session_id = state
+            .sessions
+            .session(&session_name)
+            .ok_or_else(|| session_not_found(&session_name))?
+            .id();
+        Ok(SwitchSessionIdentity {
+            session_name,
+            session_id,
+        })
     }
 }
 
@@ -629,7 +778,9 @@ fn switch_target_response_name(target: &Target) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rmux_proto::{NewSessionRequest, NewWindowRequest, Request, Response, TerminalSize};
+    use rmux_proto::{
+        KillSessionRequest, NewSessionRequest, NewWindowRequest, Request, Response, TerminalSize,
+    };
     use tokio::sync::mpsc;
 
     fn session_name(value: &str) -> SessionName {
@@ -668,6 +819,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn switch_client_fails_closed_when_resolved_session_name_is_recreated() {
+        let handler = RequestHandler::new();
+        let alpha = session_name("switch-target-identity-alpha");
+        let beta = session_name("switch-target-identity-beta");
+        create_session(&handler, alpha.clone()).await;
+        create_session(&handler, beta.clone()).await;
+
+        let attach_pid = 91_341;
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+        handler
+            .register_attach(attach_pid, alpha.clone(), control_tx)
+            .await;
+        let original_attach_id = handler
+            .active_attach
+            .lock()
+            .await
+            .by_pid
+            .get(&attach_pid)
+            .expect("attach exists")
+            .id;
+        let pause = install_switch_target_identity_pause(beta.clone());
+
+        let switch_handler = handler.clone();
+        let switch_beta = beta.clone();
+        let switch = tokio::spawn(async move {
+            switch_handler
+                .handle_switch_client_ext3(
+                    attach_pid,
+                    SwitchClientExt3Request {
+                        target_client: None,
+                        target: Some(switch_beta.to_string()),
+                        key_table: None,
+                        last_session: false,
+                        next_session: false,
+                        previous_session: false,
+                        toggle_read_only: false,
+                        sort_order: None,
+                        skip_environment_update: true,
+                        zoom: false,
+                    },
+                )
+                .await
+        });
+
+        pause.reached.notified().await;
+        let killed = handler
+            .handle(Request::KillSession(KillSessionRequest {
+                target: beta.clone(),
+                kill_all_except_target: false,
+                clear_alerts: false,
+                kill_group: false,
+            }))
+            .await;
+        assert!(matches!(killed, Response::KillSession(_)), "{killed:?}");
+        create_session(&handler, beta.clone()).await;
+        pause.release.notify_one();
+
+        assert_eq!(
+            switch.await.expect("switch task joins"),
+            Response::Error(ErrorResponse {
+                error: RmuxError::SessionNotFound(beta.to_string()),
+            })
+        );
+        assert!(matches!(
+            control_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let active_attach = handler.active_attach.lock().await;
+        let active = active_attach
+            .by_pid
+            .get(&attach_pid)
+            .expect("original attach survives");
+        assert_eq!(active.id, original_attach_id);
+        assert_eq!(active.session_name, alpha);
+    }
+
+    #[tokio::test]
     async fn apply_switch_target_resolves_window_id_target() {
         let handler = RequestHandler::new();
         let alpha = session_name("switch-window-id-alpha");
@@ -700,7 +928,7 @@ mod tests {
             .apply_switch_target(&window_id, Some(&alpha), TargetFindFlags::NONE, false)
             .await
             .expect("window id target resolves");
-        assert_eq!(switched, alpha);
+        assert_eq!(switched.session_name, alpha);
         let state = handler.state.lock().await;
         assert_eq!(
             state
@@ -726,7 +954,7 @@ mod tests {
             .await
             .expect("bare session name resolves before colliding window name");
 
-        assert_eq!(switched, editor);
+        assert_eq!(switched.session_name, editor);
         let state = handler.state.lock().await;
         assert_eq!(
             state

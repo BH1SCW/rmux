@@ -284,6 +284,7 @@ impl RequestHandler {
             session_name,
             client_size.map(TerminalGeometry::from_size),
             client_flags,
+            None,
         )
         .await
     }
@@ -293,6 +294,7 @@ impl RequestHandler {
         session_name: &rmux_proto::SessionName,
         client_geometry: Option<TerminalGeometry>,
         client_flags: ClientFlags,
+        expected_session_id: Option<rmux_proto::SessionId>,
     ) -> Result<(), RmuxError> {
         let Some(client_geometry) =
             client_geometry.filter(|geometry| geometry.size.cols > 0 && geometry.size.rows > 0)
@@ -311,6 +313,9 @@ impl RequestHandler {
                     client_flags,
                 )
                 .await?;
+            if expected_session_id.is_some_and(|expected| selection.session_id != expected) {
+                return Err(crate::pane_terminals::session_not_found(session_name));
+            }
             let mut state = self.state.lock().await;
             if state.sessions.session(session_name).is_none() {
                 return Err(crate::pane_terminals::session_not_found(session_name));

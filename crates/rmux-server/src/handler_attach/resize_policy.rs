@@ -27,7 +27,7 @@ struct AttachedSizeCandidate {
 #[derive(Debug, Clone)]
 pub(in crate::handler) struct AttachedSizeSelection {
     pub(in crate::handler) selected_size: Option<TerminalSize>,
-    session_id: SessionId,
+    pub(in crate::handler) session_id: SessionId,
     active_window_index: u32,
     active_window_id: WindowId,
     policy: AttachedWindowSizePolicy,

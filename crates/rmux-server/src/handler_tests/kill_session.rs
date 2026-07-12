@@ -534,6 +534,140 @@ async fn kill_session_all_except_target_does_not_request_shutdown_while_target_s
 }
 
 #[tokio::test]
+async fn kill_session_group_selectors_fail_closed_when_target_name_is_recreated() {
+    let handler = RequestHandler::new();
+    let alpha = create_quiet_kill_session(&handler, "kill-all-identity-alpha").await;
+    let beta = create_quiet_kill_session(&handler, "kill-all-identity-beta").await;
+    let gamma = create_quiet_kill_session(&handler, "kill-all-identity-gamma").await;
+    let pause = handler.install_kill_session_selection_identity_pause(alpha.clone());
+
+    let kill_handler = handler.clone();
+    let kill_alpha = alpha.clone();
+    let kill_all_except = tokio::spawn(async move {
+        kill_handler
+            .handle(Request::KillSession(KillSessionRequest {
+                target: kill_alpha,
+                kill_all_except_target: true,
+                clear_alerts: false,
+                kill_group: false,
+            }))
+            .await
+    });
+
+    pause.reached.notified().await;
+    let killed = handler
+        .handle(Request::KillSession(KillSessionRequest {
+            target: alpha.clone(),
+            kill_all_except_target: false,
+            clear_alerts: false,
+            kill_group: false,
+        }))
+        .await;
+    assert!(matches!(killed, Response::KillSession(_)), "{killed:?}");
+    let recreated = create_quiet_kill_session(&handler, alpha.as_str()).await;
+    pause.release.notify_one();
+
+    let response = kill_all_except.await.expect("kill task joins");
+    assert_eq!(
+        response,
+        Response::Error(ErrorResponse {
+            error: RmuxError::SessionNotFound(alpha.to_string()),
+        })
+    );
+    for session in [recreated, beta, gamma] {
+        wait_for_session_state(&handler, session, true).await;
+    }
+
+    let handler = RequestHandler::new();
+    let alpha = create_quiet_kill_session(&handler, "kill-group-identity-alpha").await;
+    let beta = session_name("kill-group-identity-beta");
+    let grouped = handler
+        .handle(Request::NewSessionExt(Box::new(NewSessionExtRequest {
+            session_name: Some(beta.clone()),
+            working_directory: None,
+            detached: true,
+            size: None,
+            environment: None,
+            group_target: Some(alpha.clone()),
+            attach_if_exists: false,
+            detach_other_clients: false,
+            kill_other_clients: false,
+            flags: None,
+            window_name: None,
+            print_session_info: false,
+            print_format: None,
+            command: None,
+            process_command: None,
+            client_environment: None,
+            skip_environment_update: false,
+        })))
+        .await;
+    assert!(matches!(grouped, Response::NewSession(_)), "{grouped:?}");
+    let keeper = create_quiet_kill_session(&handler, "kill-group-identity-keeper").await;
+    let pause = handler.install_kill_session_selection_identity_pause(alpha.clone());
+
+    let kill_handler = handler.clone();
+    let kill_alpha = alpha.clone();
+    let kill_group = tokio::spawn(async move {
+        kill_handler
+            .handle(Request::KillSession(KillSessionRequest {
+                target: kill_alpha,
+                kill_all_except_target: false,
+                clear_alerts: false,
+                kill_group: true,
+            }))
+            .await
+    });
+
+    pause.reached.notified().await;
+    let killed = handler
+        .handle(Request::KillSession(KillSessionRequest {
+            target: alpha.clone(),
+            kill_all_except_target: false,
+            clear_alerts: false,
+            kill_group: false,
+        }))
+        .await;
+    assert!(matches!(killed, Response::KillSession(_)), "{killed:?}");
+    let recreated = create_quiet_kill_session(&handler, alpha.as_str()).await;
+    pause.release.notify_one();
+
+    let response = kill_group.await.expect("kill task joins");
+    assert_eq!(
+        response,
+        Response::Error(ErrorResponse {
+            error: RmuxError::SessionNotFound(alpha.to_string()),
+        })
+    );
+    for session in [recreated, beta, keeper] {
+        wait_for_session_state(&handler, session, true).await;
+    }
+}
+
+async fn wait_for_session_state(
+    handler: &RequestHandler,
+    session_name: SessionName,
+    expected: bool,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let exists = handler
+            .handle(Request::HasSession(HasSessionRequest {
+                target: session_name.clone(),
+            }))
+            .await;
+        if exists == Response::HasSession(rmux_proto::HasSessionResponse { exists: expected }) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "session {session_name} did not reach exists={expected}; last response: {exists:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
 async fn kill_session_clear_alerts_does_not_request_shutdown() {
     let handler = RequestHandler::new();
     let (shutdown_handle, shutdown_rx) = ShutdownHandle::new();

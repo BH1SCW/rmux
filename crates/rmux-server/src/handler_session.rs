@@ -66,6 +66,21 @@ static KILL_SESSION_WEB_PRUNE_PAUSE: std::sync::Mutex<
     Option<(SessionName, std::sync::Arc<KillSessionWebPrunePause>)>,
 > = std::sync::Mutex::new(None);
 
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(in crate::handler) struct KillSessionSelectionIdentityPause {
+    pub(in crate::handler) reached: tokio::sync::Notify,
+    pub(in crate::handler) release: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+static KILL_SESSION_SELECTION_IDENTITY_PAUSE: std::sync::Mutex<
+    Option<(
+        SessionName,
+        std::sync::Arc<KillSessionSelectionIdentityPause>,
+    )>,
+> = std::sync::Mutex::new(None);
+
 use client_environment::{
     new_session_client_environment, new_session_raw_client_environment,
     raw_environment_from_assignments,
@@ -85,6 +100,45 @@ use super::{
 };
 
 impl RequestHandler {
+    #[cfg(test)]
+    pub(in crate::handler) fn install_kill_session_selection_identity_pause(
+        &self,
+        session_name: SessionName,
+    ) -> std::sync::Arc<KillSessionSelectionIdentityPause> {
+        let pause = std::sync::Arc::new(KillSessionSelectionIdentityPause::default());
+        *KILL_SESSION_SELECTION_IDENTITY_PAUSE
+            .lock()
+            .expect("kill-session selection identity pause lock") =
+            Some((session_name, pause.clone()));
+        pause
+    }
+
+    #[cfg(test)]
+    async fn pause_after_kill_session_selection_identity_capture(
+        &self,
+        session_name: &SessionName,
+    ) {
+        let pause = KILL_SESSION_SELECTION_IDENTITY_PAUSE
+            .lock()
+            .expect("kill-session selection identity pause lock")
+            .as_ref()
+            .filter(|(paused_session, _)| paused_session == session_name)
+            .map(|(_, pause)| pause.clone());
+        let Some(pause) = pause else {
+            return;
+        };
+        pause.reached.notify_one();
+        pause.release.notified().await;
+        let mut installed = KILL_SESSION_SELECTION_IDENTITY_PAUSE
+            .lock()
+            .expect("kill-session selection identity pause lock");
+        if installed.as_ref().is_some_and(|(paused_session, current)| {
+            paused_session == session_name && std::sync::Arc::ptr_eq(current, &pause)
+        }) {
+            *installed = None;
+        }
+    }
+
     #[cfg(test)]
     pub(in crate::handler) fn install_kill_session_web_prune_pause(
         &self,
@@ -915,9 +969,19 @@ impl RequestHandler {
             return response;
         }
 
+        #[cfg(test)]
+        if request.kill_all_except_target || request.kill_group {
+            self.pause_after_kill_session_selection_identity_capture(&session_name)
+                .await;
+        }
+
         let sessions_to_remove = {
             let state = self.state.lock().await;
-            if !state.sessions.contains_session(&session_name) {
+            if state
+                .sessions
+                .session(&session_name)
+                .is_none_or(|session| session.id() != selected_session_id)
+            {
                 return Response::Error(ErrorResponse {
                     error: RmuxError::SessionNotFound(session_name.to_string()),
                 });
