@@ -1662,7 +1662,10 @@ async fn live_attach_default_double_click_copies_word_from_mouse_pane() {
     let alpha = session_name("alpha");
     let requester_pid = std::process::id();
 
-    create_send_keys_test_session(&handler, &alpha).await;
+    // Inert, silent pane: the login shell's own prompt must not race the test
+    // content into row 1, or the double-click copies the wrong word ("Users"
+    // from cmd.exe's `C:\Users\...`) instead of "alpha".
+    create_quiet_mouse_session(&handler, &alpha).await;
     enable_mouse(&handler).await;
 
     {
@@ -1690,15 +1693,26 @@ async fn live_attach_default_double_click_copies_word_from_mouse_pane() {
         .handle_attached_live_input_for_test(requester_pid, b"\x1b[<0;2;1M")
         .await
         .expect("second click");
-    tokio::time::sleep(Duration::from_millis(700)).await;
 
-    let copied = {
-        let state = handler.state.lock().await;
-        state
-            .buffers
-            .top_unnamed()
-            .and_then(|name| state.buffers.get(name))
-            .map(Vec::from)
+    // The second click arms the double-click timer; the yank lands once it
+    // fires. Content is now deterministic (inert pane), so poll for the copy
+    // instead of sleeping a fixed interval that jitter can outrun.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let copied = loop {
+        let current = {
+            let state = handler.state.lock().await;
+            state
+                .buffers
+                .top_unnamed()
+                .and_then(|name| state.buffers.get(name))
+                .map(Vec::from)
+        };
+        if current.as_deref() == Some(b"alpha".as_slice())
+            || tokio::time::Instant::now() >= deadline
+        {
+            break current;
+        }
+        sleep(Duration::from_millis(10)).await;
     };
     assert_eq!(copied.as_deref(), Some(b"alpha".as_slice()));
 }
