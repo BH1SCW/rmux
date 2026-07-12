@@ -687,7 +687,10 @@ impl RequestHandler {
         self.pause_before_window_lifecycle_mutation().await;
         let (response, removed_pane_ids, refresh_sessions, lifecycle_event) = {
             let mut state = self.state.lock().await;
-            let refresh_sessions = state.sessions.session_group_members(&session_name);
+            let mut refresh_sessions = state
+                .window_linked_session_family_list(&session_name, request.target.window_index());
+            refresh_sessions.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+            refresh_sessions.dedup();
             let timer_sessions = state
                 .sessions
                 .iter()
@@ -697,6 +700,7 @@ impl RequestHandler {
                 self.plan_window_mutation_silence_timers_locked(&state, timer_sessions);
             match state.unlink_window(request.target, request.kill_if_last) {
                 Ok(result) => {
+                    state.expand_with_active_window_linked_session_families(&mut refresh_sessions);
                     self.record_panes_closed_as_killed(&result.removed_pane_ids);
                     self.apply_window_mutation_silence_timers_locked(
                         &state,
@@ -741,6 +745,9 @@ impl RequestHandler {
                 self.emit_prepared(lifecycle_event).await;
             }
             for refresh_session in refresh_sessions {
+                let _ = self
+                    .reconcile_attached_session_size_and_emit(&refresh_session)
+                    .await;
                 self.refresh_attached_session(&refresh_session).await;
             }
         }

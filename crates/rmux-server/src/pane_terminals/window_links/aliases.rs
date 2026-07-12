@@ -87,6 +87,34 @@ impl HandlerState {
         sessions
     }
 
+    pub(crate) fn expand_with_active_window_linked_session_families(
+        &self,
+        session_names: &mut Vec<SessionName>,
+    ) {
+        let mut seen = session_names.iter().cloned().collect::<HashSet<_>>();
+        let mut cursor = 0;
+        while cursor < session_names.len() {
+            let session_name = session_names[cursor].clone();
+            cursor += 1;
+            let Some(active_window_index) = self
+                .sessions
+                .session(&session_name)
+                .map(rmux_core::Session::active_window_index)
+            else {
+                continue;
+            };
+            for linked_session in
+                self.window_linked_session_family_list(&session_name, active_window_index)
+            {
+                if seen.insert(linked_session.clone()) {
+                    session_names.push(linked_session);
+                }
+            }
+        }
+        session_names.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        session_names.dedup();
+    }
+
     pub(crate) fn window_linked_window_targets(
         &self,
         session_name: &SessionName,

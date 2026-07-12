@@ -693,7 +693,10 @@ impl HandlerState {
         hook_context: KilledPaneHookContext,
     ) -> Result<KilledPaneResult, RmuxError> {
         let session_name = target.session_name().clone();
-        let affected_sessions = self.sessions.session_group_members(&session_name);
+        let mut affected_sessions =
+            self.window_linked_session_family_list(&session_name, target.window_index());
+        affected_sessions.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        affected_sessions.dedup();
         let result = self.unlink_window(
             rmux_proto::WindowTarget::with_window(session_name.clone(), target.window_index()),
             false,

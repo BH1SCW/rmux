@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::warn;
 
 use crate::hook_runtime::{
-    hooks_disabled, queue_inline_hook, with_hook_execution, PendingInlineHook,
+    hooks_disabled, queue_inline_hook, with_hook_execution, ExactPaneHookTarget, PendingInlineHook,
     PendingInlineHookFormat,
 };
 
@@ -70,6 +70,7 @@ enum StableWindowLoss {
 enum HookDispatchCurrentTarget {
     Dynamic(Option<Target>),
     Stable(StableLifecycleTargetIdentity),
+    ExactPane(ExactPaneHookTarget),
     MissingStable,
 }
 
@@ -187,6 +188,41 @@ impl StableLifecycleTargetIdentity {
             _ => None,
         }
     }
+}
+
+fn exact_pane_hook_target(
+    state: &crate::pane_terminals::HandlerState,
+    identity: ExactPaneHookTarget,
+) -> Option<Target> {
+    let (session_name, session) = state
+        .sessions
+        .iter()
+        .find(|(_, session)| session.id() == identity.session_id)?;
+    session
+        .windows()
+        .iter()
+        .filter(|(_, window)| window.id() == identity.window_id)
+        .flat_map(|(window_index, window)| {
+            window
+                .panes()
+                .iter()
+                .filter(|pane| pane.id() == identity.pane_id)
+                .map(move |pane| (*window_index, pane.index()))
+        })
+        .min_by_key(|(window_index, pane_index)| {
+            (
+                *window_index != identity.preferred_window_index,
+                *window_index,
+                *pane_index,
+            )
+        })
+        .map(|(window_index, pane_index)| {
+            Target::Pane(PaneTarget::with_window(
+                session_name.clone(),
+                window_index,
+                pane_index,
+            ))
+        })
 }
 
 fn resolve_stable_window_loss(
@@ -571,6 +607,40 @@ impl RequestHandler {
             hook,
             scope,
             current_target,
+            exact_pane_target: None,
+            skip_dispatch: false,
+            format_mode,
+        });
+    }
+
+    pub(in crate::handler) fn queue_exact_pane_inline_hook(
+        &self,
+        hook: HookName,
+        target: PaneTarget,
+        identity: ExactPaneHookTarget,
+        format_mode: PendingInlineHookFormat,
+    ) {
+        queue_inline_hook(PendingInlineHook {
+            hook,
+            scope: ScopeSelector::Pane(target.clone()),
+            current_target: Some(Target::Pane(target)),
+            exact_pane_target: Some(identity),
+            skip_dispatch: false,
+            format_mode,
+        });
+    }
+
+    pub(in crate::handler) fn queue_missing_target_inline_hook(
+        &self,
+        hook: HookName,
+        format_mode: PendingInlineHookFormat,
+    ) {
+        queue_inline_hook(PendingInlineHook {
+            hook,
+            scope: ScopeSelector::Global,
+            current_target: None,
+            exact_pane_target: None,
+            skip_dispatch: true,
             format_mode,
         });
     }
@@ -582,17 +652,24 @@ impl RequestHandler {
         parsed_command: Option<&ParsedCommand>,
     ) {
         for pending in inline_hooks {
+            if pending.skip_dispatch {
+                continue;
+            }
             let formats = match pending.format_mode {
                 PendingInlineHookFormat::HookOnly => hook_only_format_values(pending.hook),
                 PendingInlineHookFormat::AfterCommand => {
                     after_hook_format_values(pending.hook, parsed_command)
                 }
             };
-            self.run_built_in_hook_dispatch(
+            let current_target = pending.exact_pane_target.map_or_else(
+                || HookDispatchCurrentTarget::Dynamic(pending.current_target),
+                HookDispatchCurrentTarget::ExactPane,
+            );
+            self.run_built_in_hook_dispatch_with_target(
                 requester_pid,
                 pending.hook,
                 pending.scope,
-                pending.current_target,
+                current_target,
                 formats,
                 "inline",
             )
@@ -692,12 +769,41 @@ impl RequestHandler {
         formats: Vec<(String, String)>,
         source: &'static str,
     ) {
+        self.run_built_in_hook_dispatch_with_target(
+            requester_pid,
+            hook_name,
+            scope,
+            HookDispatchCurrentTarget::Dynamic(current_target),
+            formats,
+            source,
+        )
+        .await;
+    }
+
+    async fn run_built_in_hook_dispatch_with_target(
+        &self,
+        requester_pid: u32,
+        hook_name: HookName,
+        scope: ScopeSelector,
+        current_target: HookDispatchCurrentTarget,
+        formats: Vec<(String, String)>,
+        source: &'static str,
+    ) {
         if hooks_disabled() {
             return;
         }
 
         let hooks = {
             let mut state = self.state.lock().await;
+            let scope = match &current_target {
+                HookDispatchCurrentTarget::ExactPane(identity) => {
+                    let Some(target) = exact_pane_hook_target(&state, *identity) else {
+                        return;
+                    };
+                    target_to_scope(&target)
+                }
+                _ => scope,
+            };
             match super::resolve_hook_scope_identity(&state, &scope) {
                 Ok(identity) => state
                     .hooks
@@ -712,7 +818,7 @@ impl RequestHandler {
         self.execute_hook_dispatches(
             requester_pid,
             hooks,
-            HookDispatchCurrentTarget::Dynamic(current_target),
+            current_target,
             formats,
             hook_name,
             source,
@@ -740,6 +846,18 @@ impl RequestHandler {
                                     hook = ?hook_name,
                                     source,
                                     "stopping lifecycle hook dispatch because its stable target no longer exists"
+                                );
+                                break;
+                            };
+                            Some(target)
+                        }
+                        HookDispatchCurrentTarget::ExactPane(identity) => {
+                            let state = self.state.lock().await;
+                            let Some(target) = exact_pane_hook_target(&state, *identity) else {
+                                warn!(
+                                    hook = ?hook_name,
+                                    source,
+                                    "stopping inline hook dispatch because its exact pane target no longer exists"
                                 );
                                 break;
                             };
@@ -1072,7 +1190,19 @@ fn lifecycle_hook_formats(
             formats.push(("hook_session_name".to_owned(), session_name.to_string()));
         }
     }
-    if let Some(window_target) = event.window_target() {
+    if let LifecycleEvent::WindowUnlinked {
+        window_id,
+        window_name,
+        ..
+    } = event
+    {
+        if let Some(window_id) = window_id {
+            formats.push(("hook_window".to_owned(), format!("@{window_id}")));
+        }
+        if let Some(window_name) = window_name {
+            formats.push(("hook_window_name".to_owned(), window_name.clone()));
+        }
+    } else if let Some(window_target) = event.window_target() {
         let mut resolved_window = false;
         if let Some(session) = state.sessions.session(window_target.session_name()) {
             if let Some(window) = session.window_at(window_target.window_index()) {

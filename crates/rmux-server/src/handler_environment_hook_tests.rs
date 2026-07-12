@@ -770,7 +770,7 @@ async fn window_unlinked_hooks_keep_removed_window_name_and_id() {
 }
 
 #[tokio::test]
-async fn kill_window_renumbered_unlinked_hook_targets_the_active_surviving_window() {
+async fn kill_window_renumbered_unlinked_hook_keeps_removed_formats_and_active_target() {
     let handler = RequestHandler::new();
     let alpha = session_name("kill-window-unlinked-target");
     create_session(&handler, alpha.as_str()).await;
@@ -791,11 +791,12 @@ async fn kill_window_renumbered_unlinked_hook_targets_the_active_surviving_windo
         assert!(matches!(response, Response::NewWindow(_)), "{response:?}");
     }
 
-    let (active_window_id, renumbered_window_id) = {
+    let (active_window_id, removed_window_id, renumbered_window_id) = {
         let state = handler.state.lock().await;
         let session = state.sessions.session(&alpha).expect("alpha exists");
         (
             session.window_at(0).expect("active window exists").id(),
+            session.window_at(1).expect("removed window exists").id(),
             session.window_at(2).expect("renumbered window exists").id(),
         )
     };
@@ -814,7 +815,7 @@ async fn kill_window_renumbered_unlinked_hook_targets_the_active_surviving_windo
         &handler,
         HookName::WindowUnlinked,
         &format!(
-            "if-shell -F '#{{==:#{{window_id}},{active_window_id}}}' 'set-buffer -b kill-window-unlinked-target active' 'set-buffer -b kill-window-unlinked-target wrong'"
+            "if-shell -F '#{{==:#{{window_id}} #{{hook_window}} #{{hook_window_name}},{active_window_id} {removed_window_id} removed}}' 'set-buffer -b kill-window-unlinked-target active-removed' 'set-buffer -b kill-window-unlinked-target wrong'"
         ),
     )
     .await;
@@ -829,8 +830,8 @@ async fn kill_window_renumbered_unlinked_hook_targets_the_active_surviving_windo
 
     assert_eq!(
         buffer_text(&handler, "kill-window-unlinked-target").await,
-        Some("active".to_owned()),
-        "window-unlinked must use the active survivor, not the new occupant of the removed slot"
+        Some("active-removed".to_owned()),
+        "window-unlinked must target the active survivor while preserving the removed window formats"
     );
     let state = handler.state.lock().await;
     let session = state.sessions.session(&alpha).expect("alpha survives");
@@ -928,7 +929,7 @@ async fn unlink_window_unlinked_hook_targets_the_surviving_window_alias() {
 }
 
 #[tokio::test]
-async fn unlink_window_kill_if_last_renumbered_hook_targets_the_active_survivor() {
+async fn unlink_window_kill_if_last_renumbered_hook_keeps_removed_formats_and_active_target() {
     let handler = RequestHandler::new();
     let alpha = session_name("unlink-kill-unlinked-target");
     create_session(&handler, alpha.as_str()).await;
@@ -948,14 +949,13 @@ async fn unlink_window_kill_if_last_renumbered_hook_targets_the_active_survivor(
             .await;
         assert!(matches!(response, Response::NewWindow(_)), "{response:?}");
     }
-    let active_window_id = {
+    let (active_window_id, removed_window_id) = {
         let state = handler.state.lock().await;
-        state
-            .sessions
-            .session(&alpha)
-            .and_then(|session| session.window_at(0))
-            .expect("active window exists")
-            .id()
+        let session = state.sessions.session(&alpha).expect("alpha exists");
+        (
+            session.window_at(0).expect("active window exists").id(),
+            session.window_at(1).expect("removed window exists").id(),
+        )
     };
     assert!(matches!(
         handler
@@ -972,7 +972,7 @@ async fn unlink_window_kill_if_last_renumbered_hook_targets_the_active_survivor(
         &handler,
         HookName::WindowUnlinked,
         &format!(
-            "if-shell -F '#{{==:#{{window_id}},{active_window_id}}}' 'set-buffer -b unlink-kill-unlinked-target active' 'set-buffer -b unlink-kill-unlinked-target wrong'"
+            "if-shell -F '#{{==:#{{window_id}} #{{hook_window}} #{{hook_window_name}},{active_window_id} {removed_window_id} window-1}}' 'set-buffer -b unlink-kill-unlinked-target active-removed' 'set-buffer -b unlink-kill-unlinked-target wrong'"
         ),
     )
     .await;
@@ -990,8 +990,8 @@ async fn unlink_window_kill_if_last_renumbered_hook_targets_the_active_survivor(
 
     assert_eq!(
         buffer_text(&handler, "unlink-kill-unlinked-target").await,
-        Some("active".to_owned()),
-        "destructive unlink must not retarget the hook to a renumbered slot occupant"
+        Some("active-removed".to_owned()),
+        "destructive unlink must target the active survivor while preserving the removed window formats"
     );
 }
 

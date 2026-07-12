@@ -12,7 +12,7 @@ use super::pane_io_encoding::{
     tokens_route_windows_control_as_pty_bytes, windows_console_input_for_target_tokens,
     write_windows_console_input_action_to_target_io,
 };
-use super::pane_kill_effects::KillPaneLifecycleBatch;
+use super::pane_kill_effects::{after_kill_pane_target, KillPaneLifecycleBatch};
 #[cfg(windows)]
 use super::pane_windows_console_sequence::prepare_single_pane_windows_console_input_sequence;
 use super::{
@@ -220,6 +220,7 @@ impl RequestHandler {
             subscription_rekeys,
             removed_pane_ids,
             layout_window,
+            after_hook_target,
         ) = {
             let mut state = self.state.lock().await;
             let target = match resolve_pane_target_ref(&state, &request.target) {
@@ -243,10 +244,12 @@ impl RequestHandler {
                         Vec::new(),
                         &[],
                     );
-                    let affected_sessions = result.affected_sessions.clone();
+                    let mut affected_sessions = result.affected_sessions.clone();
+                    state.expand_with_active_window_linked_session_families(&mut affected_sessions);
                     let destroyed_sessions = result.destroyed_sessions.clone();
                     let lifecycle_events =
                         hook_batch.prepare_committed(&mut state, &destroyed_sessions);
+                    let after_hook_target = after_kill_pane_target(&state, &result.hook_context);
                     if !result.session_destroyed && result.response.window_destroyed {
                         let _ = state.hooks.remove_window(&WindowTarget::with_window(
                             session_name.clone(),
@@ -279,6 +282,7 @@ impl RequestHandler {
                         subscription_rekeys,
                         result.removed_pane_ids,
                         layout_window,
+                        after_hook_target,
                     )
                 }
                 Err(error) => (
@@ -290,12 +294,25 @@ impl RequestHandler {
                     Vec::new(),
                     Vec::new(),
                     layout_window,
+                    None,
                 ),
             }
         };
 
         if matches!(response, Response::KillPane(_)) {
             self.rekey_pane_output_subscriptions(&subscription_rekeys);
+            match after_hook_target {
+                Some(target) => self.queue_exact_pane_inline_hook(
+                    HookName::AfterKillPane,
+                    target.target,
+                    target.identity,
+                    PendingInlineHookFormat::AfterCommand,
+                ),
+                None => self.queue_missing_target_inline_hook(
+                    HookName::AfterKillPane,
+                    PendingInlineHookFormat::AfterCommand,
+                ),
+            }
         }
 
         for (destroyed_session, session_id) in &destroyed_sessions {
