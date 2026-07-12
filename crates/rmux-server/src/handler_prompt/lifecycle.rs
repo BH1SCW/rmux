@@ -272,11 +272,30 @@ impl RequestHandler {
     }
 
     pub(in crate::handler) async fn clear_prompt_for_attach(&self, attach_pid: u32) {
+        self.clear_prompt_for_attach_with_expected_identity(attach_pid, None)
+            .await;
+    }
+
+    pub(in crate::handler) async fn clear_prompt_for_attach_identity(
+        &self,
+        attach_pid: u32,
+        expected_attach_id: u64,
+    ) {
+        self.clear_prompt_for_attach_with_expected_identity(attach_pid, Some(expected_attach_id))
+            .await;
+    }
+
+    async fn clear_prompt_for_attach_with_expected_identity(
+        &self,
+        attach_pid: u32,
+        expected_attach_id: Option<u64>,
+    ) {
         let finished = {
             let mut active_attach = self.active_attach.lock().await;
             active_attach
                 .by_pid
                 .get_mut(&attach_pid)
+                .filter(|active| expected_attach_id.is_none_or(|expected| active.id == expected))
                 .and_then(|active| active.prompt.take())
                 .map(|prompt| prompt.into_finished(PromptFinalizeKind::Cancel))
         };

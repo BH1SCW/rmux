@@ -42,7 +42,7 @@ pub(super) struct ActiveControl {
     pub(super) can_write: bool,
     pub(super) terminal_context: OuterTerminalContext,
     event_tx: mpsc::Sender<ControlServerEvent>,
-    closing: Arc<AtomicBool>,
+    pub(super) closing: Arc<AtomicBool>,
 }
 
 pub(crate) struct ControlRegistration {
@@ -473,29 +473,6 @@ impl RequestHandler {
             .is_some_and(|active| active.can_write)
     }
 
-    pub(crate) async fn control_session_identity(
-        &self,
-        requester_pid: u32,
-    ) -> Option<(rmux_proto::SessionName, SessionId)> {
-        let expected_control_id =
-            current_control_queue_identity(requester_pid).map(ControlClientIdentity::control_id);
-        let state = self.state.lock().await;
-        let active_control = self.active_control.lock().await;
-        let active = active_control.by_pid.get(&requester_pid)?;
-        if expected_control_id.is_some_and(|expected| active.id != expected)
-            || active.closing.load(Ordering::SeqCst)
-        {
-            return None;
-        }
-        let session_name = active.session_name.clone()?;
-        let session_id = active.session_id?;
-        state
-            .sessions
-            .session(&session_name)
-            .is_some_and(|session| session.id() == session_id)
-            .then_some((session_name, session_id))
-    }
-
     pub(crate) async fn is_control_client(&self, requester_pid: u32) -> bool {
         let expected_control_id =
             current_control_queue_identity(requester_pid).map(ControlClientIdentity::control_id);
@@ -515,8 +492,15 @@ impl RequestHandler {
         requester_pid: u32,
         next_session_name: Option<rmux_proto::SessionName>,
     ) -> Result<Option<rmux_proto::SessionName>, rmux_proto::RmuxError> {
-        self.set_control_session_with_expected_identity(requester_pid, next_session_name, None)
-            .await
+        self.set_control_session_with_expected_identity(
+            requester_pid,
+            next_session_name,
+            None,
+            None,
+            false,
+            "control session",
+        )
+        .await
     }
 
     pub(super) async fn set_control_session_identity(
@@ -529,6 +513,27 @@ impl RequestHandler {
             requester_pid,
             Some(next_session_name),
             Some(expected_session_id),
+            None,
+            false,
+            "control session",
+        )
+        .await
+    }
+
+    pub(super) async fn set_control_session_for_client_identity(
+        &self,
+        requester_pid: u32,
+        expected_control_id: u64,
+        next_session_name: rmux_proto::SessionName,
+        expected_session_id: SessionId,
+    ) -> Result<Option<rmux_proto::SessionName>, rmux_proto::RmuxError> {
+        self.set_control_session_with_expected_identity(
+            requester_pid,
+            Some(next_session_name),
+            Some(expected_session_id),
+            Some(expected_control_id),
+            true,
+            "switch-client",
         )
         .await
     }
@@ -538,10 +543,20 @@ impl RequestHandler {
         requester_pid: u32,
         next_session_name: Option<rmux_proto::SessionName>,
         expected_session_id: Option<SessionId>,
+        expected_control_id: Option<u64>,
+        touch_attached: bool,
+        command_name: &str,
     ) -> Result<Option<rmux_proto::SessionName>, rmux_proto::RmuxError> {
-        let expected_control_id =
+        let queued_control_id =
             current_control_queue_identity(requester_pid).map(ControlClientIdentity::control_id);
-        let state = self.state.lock().await;
+        if expected_control_id
+            .zip(queued_control_id)
+            .is_some_and(|(explicit, queued)| explicit != queued)
+        {
+            return Err(attached_client_required(command_name));
+        }
+        let expected_control_id = expected_control_id.or(queued_control_id);
+        let mut state = self.state.lock().await;
         let next_session_id = match next_session_name.as_ref() {
             Some(session_name) => {
                 let session_id = state
@@ -562,18 +577,28 @@ impl RequestHandler {
         };
         let mut active_control = self.active_control.lock().await;
         let Some(active) = active_control.by_pid.get_mut(&requester_pid) else {
-            return Err(attached_client_required("control session"));
+            return Err(attached_client_required(command_name));
         };
         if expected_control_id.is_some_and(|expected| active.id != expected)
             || active.closing.load(Ordering::SeqCst)
         {
-            return Err(attached_client_required("control session"));
+            return Err(attached_client_required(command_name));
         }
         let (previous, delivered) =
-            update_control_session(active, next_session_name, next_session_id);
+            update_control_session(active, next_session_name.clone(), next_session_id);
         if !delivered {
             active_control.by_pid.remove(&requester_pid);
-            return Err(attached_client_required("control session"));
+            return Err(attached_client_required(command_name));
+        }
+        if touch_attached {
+            let session_name = next_session_name
+                .as_ref()
+                .expect("switch-client always carries a target session");
+            state
+                .sessions
+                .session_mut(session_name)
+                .expect("target session stayed locked across the control update")
+                .touch_attached();
         }
         Ok(previous)
     }
@@ -897,29 +922,6 @@ impl RequestHandler {
                 })
             })
             .map(|active| active.flags)
-    }
-
-    pub(crate) async fn control_last_session_identity(
-        &self,
-        requester_pid: u32,
-    ) -> Option<(rmux_proto::SessionName, SessionId)> {
-        let expected_control_id =
-            current_control_queue_identity(requester_pid).map(ControlClientIdentity::control_id);
-        let state = self.state.lock().await;
-        let active_control = self.active_control.lock().await;
-        let active = active_control.by_pid.get(&requester_pid)?;
-        if expected_control_id.is_some_and(|expected| active.id != expected)
-            || active.closing.load(Ordering::SeqCst)
-        {
-            return None;
-        }
-        let session_name = active.last_session.clone()?;
-        let session_id = active.last_session_id?;
-        state
-            .sessions
-            .session(&session_name)
-            .is_some_and(|session| session.id() == session_id)
-            .then_some((session_name, session_id))
     }
 
     pub(crate) async fn control_session_panes(

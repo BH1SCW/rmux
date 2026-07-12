@@ -292,6 +292,7 @@ impl RequestHandler {
             client_size.map(TerminalGeometry::from_size),
             client_flags,
             None,
+            None,
         )
         .await
     }
@@ -302,7 +303,18 @@ impl RequestHandler {
         client_geometry: Option<TerminalGeometry>,
         client_flags: ClientFlags,
         expected_session_id: Option<rmux_proto::SessionId>,
+        expected_attach_identity: Option<(u32, u64)>,
     ) -> Result<(), RmuxError> {
+        if let Some((attach_pid, attach_id)) = expected_attach_identity {
+            let active_attach = self.active_attach.lock().await;
+            if active_attach
+                .by_pid
+                .get(&attach_pid)
+                .is_none_or(|active| active.id != attach_id)
+            {
+                return Err(attached_client_required("switch-client"));
+            }
+        }
         let Some(client_geometry) =
             client_geometry.filter(|geometry| geometry.size.cols > 0 && geometry.size.rows > 0)
         else {
@@ -313,6 +325,16 @@ impl RequestHandler {
         #[cfg(windows)]
         self.wait_for_windows_deferred_all_pane_pids().await;
         for _ in 0..4 {
+            if let Some((attach_pid, attach_id)) = expected_attach_identity {
+                let active_attach = self.active_attach.lock().await;
+                if active_attach
+                    .by_pid
+                    .get(&attach_pid)
+                    .is_none_or(|active| active.id != attach_id)
+                {
+                    return Err(attached_client_required("switch-client"));
+                }
+            }
             let selection = self
                 .selected_attached_session_size_for_new_client(
                     session_name,
@@ -328,6 +350,15 @@ impl RequestHandler {
                 return Err(crate::pane_terminals::session_not_found(session_name));
             }
             let active_attach = self.active_attach.lock().await;
+            if let Some((attach_pid, attach_id)) = expected_attach_identity {
+                if active_attach
+                    .by_pid
+                    .get(&attach_pid)
+                    .is_none_or(|active| active.id != attach_id)
+                {
+                    return Err(attached_client_required("switch-client"));
+                }
+            }
             if !self.attached_size_selection_is_current(
                 &state,
                 &active_attach,

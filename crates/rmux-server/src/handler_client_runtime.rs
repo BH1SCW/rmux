@@ -170,12 +170,40 @@ impl RequestHandler {
         attach_pid: u32,
         session_name: &rmux_proto::SessionName,
     ) -> Result<(), RmuxError> {
+        self.refresh_attached_client_status_with_expected_identity(attach_pid, None, session_name)
+            .await
+    }
+
+    pub(crate) async fn refresh_attached_client_status_for_identity(
+        &self,
+        attach_pid: u32,
+        expected_attach_id: u64,
+        session_name: &rmux_proto::SessionName,
+    ) -> Result<(), RmuxError> {
+        self.refresh_attached_client_status_with_expected_identity(
+            attach_pid,
+            Some(expected_attach_id),
+            session_name,
+        )
+        .await
+    }
+
+    async fn refresh_attached_client_status_with_expected_identity(
+        &self,
+        attach_pid: u32,
+        expected_attach_id: Option<u64>,
+        session_name: &rmux_proto::SessionName,
+    ) -> Result<(), RmuxError> {
         let attached_count = self.attached_count(session_name).await;
         let (prompt, terminal_context, client_size, key_table) = {
             let active_attach = self.active_attach.lock().await;
             let active = active_attach
                 .by_pid
                 .get(&attach_pid)
+                .filter(|active| {
+                    expected_attach_id.is_none_or(|expected| active.id == expected)
+                        && &active.session_name == session_name
+                })
                 .ok_or_else(|| attached_client_required("refresh-client"))?;
             (
                 active
@@ -210,8 +238,21 @@ impl RequestHandler {
             );
             outer_terminal.wrap_render_frame(&frame)
         };
-        self.send_attach_control(attach_pid, AttachControl::Write(bytes), "refresh-client")
-            .await?;
+        match expected_attach_id {
+            Some(attach_id) => {
+                self.send_attach_control_for_client_identity(
+                    attach_pid,
+                    attach_id,
+                    AttachControl::Write(bytes),
+                    "refresh-client",
+                )
+                .await?;
+            }
+            None => {
+                self.send_attach_control(attach_pid, AttachControl::Write(bytes), "refresh-client")
+                    .await?;
+            }
+        }
         Ok(())
     }
 }

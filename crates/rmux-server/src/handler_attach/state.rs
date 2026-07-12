@@ -239,13 +239,18 @@ impl ActiveAttachState {
         }
     }
 
-    pub(in crate::handler) fn toggle_read_only(
+    pub(in crate::handler) fn toggle_read_only_for_identity(
         &mut self,
         attach_pid: u32,
+        expected_attach_id: u64,
     ) -> Result<ClientFlags, rmux_proto::RmuxError> {
-        let active = self.by_pid.get_mut(&attach_pid).ok_or_else(|| {
-            rmux_proto::RmuxError::Server("attached client disappeared".to_owned())
-        })?;
+        let active = self
+            .by_pid
+            .get_mut(&attach_pid)
+            .filter(|active| active.id == expected_attach_id)
+            .ok_or_else(|| {
+                rmux_proto::RmuxError::Server("attached client disappeared".to_owned())
+            })?;
         active.flags.toggle_read_only();
         Ok(active.flags)
     }
@@ -259,6 +264,7 @@ impl ActiveAttachState {
             .map(|identity| identity.map(|(session_name, _)| session_name))
     }
 
+    #[cfg(test)]
     pub(in crate::handler) fn last_session_identity_for_client(
         &self,
         attach_pid: u32,

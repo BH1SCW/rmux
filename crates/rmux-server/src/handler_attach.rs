@@ -128,9 +128,10 @@ impl RequestHandler {
             .map(|active| active.terminal_context.clone())
     }
 
-    pub(super) async fn terminal_context_and_size_for_attached_client(
+    pub(super) async fn terminal_context_and_size_for_attached_client_identity(
         &self,
         attach_pid: u32,
+        expected_attach_id: u64,
     ) -> Option<(
         OuterTerminalContext,
         TerminalSize,
@@ -139,15 +140,19 @@ impl RequestHandler {
         ClientFlags,
     )> {
         let active_attach = self.active_attach.lock().await;
-        active_attach.by_pid.get(&attach_pid).map(|active| {
-            (
-                active.terminal_context.clone(),
-                active.client_size,
-                active.client_pixels,
-                active.render_stream,
-                active.flags,
-            )
-        })
+        active_attach
+            .by_pid
+            .get(&attach_pid)
+            .filter(|active| active.id == expected_attach_id)
+            .map(|active| {
+                (
+                    active.terminal_context.clone(),
+                    active.client_size,
+                    active.client_pixels,
+                    active.render_stream,
+                    active.flags,
+                )
+            })
     }
 
     pub(super) async fn attached_session_name_for_command(
@@ -239,6 +244,26 @@ impl RequestHandler {
         .await
     }
 
+    pub(super) async fn send_attach_control_for_client_and_session_identity(
+        &self,
+        attach_pid: u32,
+        expected_attach_id: u64,
+        command: AttachControl,
+        command_name: &str,
+        next_session_name: rmux_proto::SessionName,
+        expected_session_id: rmux_proto::SessionId,
+    ) -> Result<rmux_proto::SessionName, rmux_proto::RmuxError> {
+        self.send_attach_control_with_expected_identity(
+            attach_pid,
+            command,
+            command_name,
+            Some(expected_attach_id),
+            Some(next_session_name),
+            Some(expected_session_id),
+        )
+        .await
+    }
+
     pub(super) async fn send_attach_control_for_client_identity(
         &self,
         attach_pid: u32,
@@ -293,6 +318,7 @@ impl RequestHandler {
         let switch_changes_session = if is_switch {
             self.attach_switch_changes_session(
                 attach_pid,
+                expected_attach_id,
                 next_session_name.as_ref(),
                 next_session_id,
                 command_name,
@@ -302,7 +328,13 @@ impl RequestHandler {
             false
         };
         let mode_tree_refresh_sessions = if switch_changes_session {
-            self.dismiss_mode_tree(attach_pid).await?
+            match expected_attach_id {
+                Some(attach_id) => {
+                    self.dismiss_mode_tree_for_client_identity(attach_pid, attach_id)
+                        .await?
+                }
+                None => self.dismiss_mode_tree(attach_pid).await?,
+            }
         } else {
             Vec::new()
         };
@@ -318,7 +350,7 @@ impl RequestHandler {
         // updated. Otherwise a kill/recreate of the same session name between
         // target construction and this assignment can bind the client to a
         // stale target while recording the replacement session's name.
-        let state = self.state.lock().await;
+        let mut state = self.state.lock().await;
         if let (Some(session_name), Some(expected_session_id)) =
             (next_session_name.as_ref(), next_session_id)
         {
@@ -379,10 +411,23 @@ impl RequestHandler {
                     return Err(attached_client_required(command_name));
                 }
             }
+            if expected_attach_id.is_some() {
+                state
+                    .sessions
+                    .session_mut(&active.session_name)
+                    .expect("switch target stayed locked across the attached client update")
+                    .touch_attached();
+            }
             drop(active_attach);
             drop(state);
             if clear_prompt {
-                self.clear_prompt_for_attach(attach_pid).await;
+                match expected_attach_id {
+                    Some(attach_id) => {
+                        self.clear_prompt_for_attach_identity(attach_pid, attach_id)
+                            .await;
+                    }
+                    None => self.clear_prompt_for_attach(attach_pid).await,
+                }
             }
             for session_name in mode_tree_refresh_sessions {
                 self.refresh_attached_session(&session_name).await;
@@ -432,11 +477,24 @@ impl RequestHandler {
             active.session_id =
                 next_session_id.expect("a session switch target must carry its stable identity");
         }
+        if is_switch && expected_attach_id.is_some() {
+            state
+                .sessions
+                .session_mut(&active.session_name)
+                .expect("switch target stayed locked across the attached client update")
+                .touch_attached();
+        }
         drop(active_attach);
         drop(state);
 
         if clear_prompt {
-            self.clear_prompt_for_attach(attach_pid).await;
+            match expected_attach_id {
+                Some(attach_id) => {
+                    self.clear_prompt_for_attach_identity(attach_pid, attach_id)
+                        .await;
+                }
+                None => self.clear_prompt_for_attach(attach_pid).await,
+            }
         }
         for session_name in mode_tree_refresh_sessions {
             self.refresh_attached_session(&session_name).await;
@@ -449,6 +507,7 @@ impl RequestHandler {
     async fn attach_switch_changes_session(
         &self,
         attach_pid: u32,
+        expected_attach_id: Option<u64>,
         next_session_name: Option<&rmux_proto::SessionName>,
         next_session_id: Option<rmux_proto::SessionId>,
         command_name: &str,
@@ -461,6 +520,9 @@ impl RequestHandler {
             .by_pid
             .get(&attach_pid)
             .ok_or_else(|| attached_client_required(command_name))?;
+        if expected_attach_id.is_some_and(|expected| active.id != expected) {
+            return Err(attached_client_required(command_name));
+        }
         Ok(next_session_name != &active.session_name
             || next_session_id.is_some_and(|session_id| session_id != active.session_id))
     }
