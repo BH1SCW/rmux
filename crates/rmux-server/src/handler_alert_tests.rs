@@ -2486,11 +2486,21 @@ async fn link_window_after_moves_silence_expiry_to_new_target_without_delay() {
         "2",
     )
     .await;
-    let original_deadline = handler
+    handler
         .silence_timer_snapshot_for_test(&shifted_target)
-        .expect("timer to shift is armed")
-        .1;
+        .expect("timer to shift is armed");
     tokio::time::sleep(Duration::from_secs(1)).await;
+    // Capture the reference deadline immediately before the link. The quiet
+    // pane's ConPTY startup output can be processed late under suite load and
+    // legally re-arm the silence timer through the activity reset (activity
+    // restarts the idle clock, tmux parity), so a deadline captured before the
+    // sleep conflates that re-arm with the rekey restart this test guards
+    // against. A rekey restart still trips the assertion: it would move the
+    // post-link deadline ~1s past this pre-link capture.
+    let pre_link_deadline = handler
+        .silence_timer_snapshot_for_test(&shifted_target)
+        .expect("timer to shift is still armed before the link")
+        .1;
 
     let response = handler
         .handle(Request::LinkWindow(LinkWindowRequest {
@@ -2515,11 +2525,11 @@ async fn link_window_after_moves_silence_expiry_to_new_target_without_delay() {
             .silence_timer_snapshot_for_test(&reindexed_target)
             .expect("shifted timer exists at the new target")
             .1,
-        original_deadline,
+        pre_link_deadline,
         "rekeying must not restart the elapsed silence interval"
     );
 
-    let deadline = original_deadline + Duration::from_secs(2);
+    let deadline = pre_link_deadline + Duration::from_secs(2);
     loop {
         let fired_at_new_target = {
             let state = handler.state.lock().await;
