@@ -2,6 +2,7 @@ use super::*;
 use rmux_proto::{OptionScopeSelector, SetOptionByNameRequest};
 
 const MARKER: &str = "@relative-group-marker";
+const PANE_MARKER: &str = "@relative-group-pane-marker";
 
 pub(super) async fn set_marker(handler: &RequestHandler, target: WindowTarget, value: &str) {
     let response = handler
@@ -38,6 +39,34 @@ pub(super) fn marker(
             MARKER,
         )
         .expect("valid window user option")
+        .1
+}
+
+async fn set_pane_marker(handler: &RequestHandler, target: PaneTarget, value: &str) {
+    let response = handler
+        .handle(Request::SetOptionByName(Box::new(SetOptionByNameRequest {
+            scope: OptionScopeSelector::Pane(target),
+            name: PANE_MARKER.to_owned(),
+            value: Some(value.to_owned()),
+            mode: SetOptionMode::Replace,
+            only_if_unset: false,
+            unset: false,
+            unset_pane_overrides: false,
+            format: false,
+            format_target: None,
+        })))
+        .await;
+    assert!(
+        matches!(response, Response::SetOptionByName(_)),
+        "{response:?}"
+    );
+}
+
+fn pane_marker(state: &crate::pane_terminals::HandlerState, target: PaneTarget) -> Option<String> {
+    state
+        .options
+        .explicit_value_by_name(&OptionScopeSelector::Pane(target), PANE_MARKER)
+        .expect("valid pane user option")
         .1
 }
 
@@ -235,6 +264,89 @@ async fn grouped_relative_link_via_peer_rekeys_canonical_window_metadata() {
     assert_eq!(state.window_link_count(&source, 0), 2);
     assert_eq!(state.window_link_count(&external, 1), 2);
     assert!(state.tracks_auto_named_window(&owner, 3));
+}
+
+#[tokio::test]
+async fn grouped_relative_link_after_sparse_last_window_via_peer_succeeds() {
+    let handler = RequestHandler::new();
+    let owner = session_name("sparse-group-link-owner");
+    let peer = session_name("sparse-group-link-peer");
+    let source = session_name("sparse-group-link-source");
+    create_session(&handler, owner.as_str()).await;
+    insert_window(&handler, &owner, 10).await;
+    create_grouped_session(&handler, peer.as_str(), &owner).await;
+    create_session(&handler, source.as_str()).await;
+    set_marker(
+        &handler,
+        WindowTarget::with_window(source.clone(), 0),
+        "incoming",
+    )
+    .await;
+    set_pane_marker(
+        &handler,
+        PaneTarget::with_window(source.clone(), 0, 0),
+        "incoming-pane",
+    )
+    .await;
+    mark_auto_named(&handler, &source, 0).await;
+    {
+        let state = handler.state.lock().await;
+        assert_eq!(
+            pane_marker(&state, PaneTarget::with_window(source.clone(), 0, 0),),
+            Some("incoming-pane".to_owned())
+        );
+    }
+
+    let response = handler
+        .handle(Request::LinkWindow(LinkWindowRequest {
+            source: WindowTarget::with_window(source.clone(), 0),
+            target: WindowTarget::with_window(peer.clone(), 10),
+            after: true,
+            before: false,
+            kill_destination: false,
+            detached: true,
+        }))
+        .await;
+    assert!(matches!(response, Response::LinkWindow(_)), "{response:?}");
+
+    let state = handler.state.lock().await;
+    let source_window_id = state
+        .sessions
+        .session(&source)
+        .and_then(|session| session.window_at(0))
+        .map(rmux_core::Window::id)
+        .expect("source window exists");
+    for session_name in [&owner, &peer] {
+        let session = state
+            .sessions
+            .session(session_name)
+            .expect("group member exists");
+        assert_eq!(
+            session.windows().keys().copied().collect::<Vec<_>>(),
+            vec![0, 10, 11]
+        );
+        assert_eq!(
+            session.window_at(11).map(rmux_core::Window::id),
+            Some(source_window_id)
+        );
+        assert_eq!(
+            marker(&state, session_name, 11),
+            Some("incoming".to_owned())
+        );
+        assert_eq!(
+            pane_marker(&state, PaneTarget::with_window(session_name.clone(), 11, 0),),
+            Some("incoming-pane".to_owned())
+        );
+        assert_eq!(state.window_link_count(session_name, 11), 2);
+        assert!(state.tracks_auto_named_window(session_name, 11));
+    }
+    assert_eq!(marker(&state, &source, 0), Some("incoming".to_owned()));
+    assert_eq!(
+        pane_marker(&state, PaneTarget::with_window(source.clone(), 0, 0),),
+        Some("incoming-pane".to_owned())
+    );
+    assert_eq!(state.window_link_count(&source, 0), 2);
+    assert!(state.tracks_auto_named_window(&source, 0));
 }
 
 #[tokio::test]

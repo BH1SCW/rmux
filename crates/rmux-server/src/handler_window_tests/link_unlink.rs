@@ -1,5 +1,15 @@
 use super::*;
 
+async fn assert_send_keys_succeeds(handler: &RequestHandler, target: PaneTarget) {
+    let response = handler
+        .handle(Request::SendKeys(rmux_proto::SendKeysRequest {
+            target,
+            keys: vec!["x".to_owned()],
+        }))
+        .await;
+    assert!(matches!(response, Response::SendKeys(_)), "{response:?}");
+}
+
 #[tokio::test]
 async fn link_window_shares_runtime_tracks_linked_sessions_and_unlinks_cleanly() {
     let handler = RequestHandler::new();
@@ -361,6 +371,153 @@ async fn linked_windows_survive_runtime_owner_session_removal_after_rename() {
         panic!("linked list-panes should survive owner removal, got {list:?}");
     };
     assert_eq!(String::from_utf8_lossy(list.output.stdout()), "beta:1:0\n");
+}
+
+#[tokio::test]
+async fn unlink_window_runtime_owner_transfers_runtime_to_surviving_alias() {
+    let handler = RequestHandler::new();
+    let owner = session_name("unlink-runtime-owner");
+    let external = session_name("unlink-runtime-external");
+    create_session(&handler, owner.as_str()).await;
+    insert_window(&handler, &owner, 1).await;
+    create_session(&handler, external.as_str()).await;
+
+    let linked = handler
+        .handle(Request::LinkWindow(LinkWindowRequest {
+            source: WindowTarget::with_window(owner.clone(), 0),
+            target: WindowTarget::with_window(external.clone(), 1),
+            after: false,
+            before: false,
+            kill_destination: false,
+            detached: true,
+        }))
+        .await;
+    assert!(matches!(linked, Response::LinkWindow(_)), "{linked:?}");
+
+    let unlinked = handler
+        .handle(Request::UnlinkWindow(UnlinkWindowRequest {
+            target: WindowTarget::with_window(owner.clone(), 0),
+            kill_if_last: false,
+        }))
+        .await;
+    assert!(
+        matches!(unlinked, Response::UnlinkWindow(_)),
+        "{unlinked:?}"
+    );
+
+    {
+        let state = handler.state.lock().await;
+        assert_eq!(state.window_link_count(&external, 1), 1);
+        state
+            .pane_profile_in_window(&external, 1, 0)
+            .expect("surviving external alias adopts the detached owner's runtime");
+        state
+            .pane_profile_in_window(&owner, 1, 0)
+            .expect("the owner's unrelated window keeps its runtime");
+    }
+    assert_send_keys_succeeds(&handler, PaneTarget::with_window(external, 1, 0)).await;
+}
+
+#[tokio::test]
+async fn link_window_k_runtime_owner_transfers_replaced_runtime_to_surviving_alias() {
+    let handler = RequestHandler::new();
+    let owner = session_name("link-k-runtime-owner");
+    let external = session_name("link-k-runtime-external");
+    let replacement = session_name("link-k-runtime-replacement");
+    create_session(&handler, owner.as_str()).await;
+    insert_window(&handler, &owner, 1).await;
+    create_session(&handler, external.as_str()).await;
+    create_session(&handler, replacement.as_str()).await;
+
+    let linked = handler
+        .handle(Request::LinkWindow(LinkWindowRequest {
+            source: WindowTarget::with_window(owner.clone(), 0),
+            target: WindowTarget::with_window(external.clone(), 1),
+            after: false,
+            before: false,
+            kill_destination: false,
+            detached: true,
+        }))
+        .await;
+    assert!(matches!(linked, Response::LinkWindow(_)), "{linked:?}");
+
+    let replaced = handler
+        .handle(Request::LinkWindow(LinkWindowRequest {
+            source: WindowTarget::with_window(replacement.clone(), 0),
+            target: WindowTarget::with_window(owner.clone(), 0),
+            after: false,
+            before: false,
+            kill_destination: true,
+            detached: true,
+        }))
+        .await;
+    assert!(matches!(replaced, Response::LinkWindow(_)), "{replaced:?}");
+
+    {
+        let state = handler.state.lock().await;
+        assert_eq!(state.window_link_count(&external, 1), 1);
+        state
+            .pane_profile_in_window(&external, 1, 0)
+            .expect("surviving alias adopts the replaced runtime");
+        state
+            .pane_profile_in_window(&owner, 0, 0)
+            .expect("replacement target resolves its new linked runtime");
+    }
+    assert_send_keys_succeeds(&handler, PaneTarget::with_window(external, 1, 0)).await;
+    assert_send_keys_succeeds(&handler, PaneTarget::with_window(owner, 0, 0)).await;
+}
+
+#[tokio::test]
+async fn killing_grouped_runtime_owner_preserves_external_linked_alias() {
+    let handler = RequestHandler::new();
+    let owner = session_name("group-kill-runtime-owner");
+    let peer = session_name("group-kill-runtime-peer");
+    let external = session_name("group-kill-runtime-external");
+    create_session(&handler, owner.as_str()).await;
+    create_grouped_session(&handler, peer.as_str(), &owner).await;
+    create_session(&handler, external.as_str()).await;
+
+    let linked = handler
+        .handle(Request::LinkWindow(LinkWindowRequest {
+            source: WindowTarget::with_window(owner.clone(), 0),
+            target: WindowTarget::with_window(external.clone(), 1),
+            after: false,
+            before: false,
+            kill_destination: false,
+            detached: true,
+        }))
+        .await;
+    assert!(matches!(linked, Response::LinkWindow(_)), "{linked:?}");
+
+    let killed = handler
+        .handle(Request::KillSession(KillSessionRequest {
+            target: owner.clone(),
+            kill_all_except_target: false,
+            clear_alerts: false,
+            kill_group: false,
+        }))
+        .await;
+    assert!(matches!(killed, Response::KillSession(_)), "{killed:?}");
+
+    {
+        let state = handler.state.lock().await;
+        assert!(state.sessions.session(&owner).is_none());
+        assert_eq!(state.window_link_count(&peer, 0), 2);
+        assert_eq!(state.window_link_count(&external, 1), 2);
+        assert_eq!(
+            state.window_linked_sessions_list(&external, 1),
+            vec![peer.clone(), external.clone()],
+            "external alias metadata must be rekeyed from the removed owner to its peer"
+        );
+        state
+            .pane_profile_in_window(&peer, 0, 0)
+            .expect("group peer keeps the transferred runtime");
+        state
+            .pane_profile_in_window(&external, 1, 0)
+            .expect("external alias follows the transferred group runtime");
+    }
+    assert_send_keys_succeeds(&handler, PaneTarget::with_window(peer, 0, 0)).await;
+    assert_send_keys_succeeds(&handler, PaneTarget::with_window(external, 1, 0)).await;
 }
 
 #[tokio::test]

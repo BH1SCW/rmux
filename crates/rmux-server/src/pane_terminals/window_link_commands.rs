@@ -1,5 +1,6 @@
 use rmux_proto::{
-    LinkWindowRequest, LinkWindowResponse, RmuxError, UnlinkWindowResponse, WindowTarget,
+    LinkWindowRequest, LinkWindowResponse, PaneTarget, RmuxError, UnlinkWindowResponse,
+    WindowTarget,
 };
 
 use super::RemovedWindowHookContext;
@@ -59,6 +60,11 @@ impl HandlerState {
             .iter()
             .map(|pane| pane.id())
             .collect::<Vec<_>>();
+        let source_pane_indices = source_window
+            .panes()
+            .iter()
+            .map(|pane| pane.index())
+            .collect::<Vec<_>>();
         let source_runtime_session = self
             .runtime_session_name_for_window(&source_session_name, request.source.window_index());
         self.terminals
@@ -103,6 +109,20 @@ impl HandlerState {
                         ),
                     )
                 })
+        };
+        let replaced_runtime_transfer_slot = match replaced_target.as_ref() {
+            Some((_, link_count, _)) if *link_count > 1 => Some(
+                self.linked_runtime_transfer_slot_for_detached_window(
+                    &target_session_name,
+                    target_window_index,
+                )
+                .ok_or_else(|| {
+                    RmuxError::Server(format!(
+                        "linked window {target_session_name}:{target_window_index} has no surviving slot"
+                    ))
+                })?,
+            ),
+            _ => None,
         };
         let replaced_pane_ids = replaced_target
             .as_ref()
@@ -167,6 +187,12 @@ impl HandlerState {
                 }
             }
 
+            // Relative insertion can address a sparse slot that does not yet
+            // exist in the target's runtime-owning group peer. Propagate the
+            // inserted model before linked-window synchronization resolves
+            // the canonical slot in that peer.
+            self.synchronize_session_group_models_from(&target_session_name)?;
+
             self.attach_window_link_slot(
                 &source_session_name,
                 adjusted_source_window_index,
@@ -191,6 +217,13 @@ impl HandlerState {
                 &source_session_name,
                 adjusted_source_window_index,
             );
+            for pane_index in &source_pane_indices {
+                self.synchronize_pane_alias_options_from_target(&PaneTarget::with_window(
+                    source_session_name.clone(),
+                    adjusted_source_window_index,
+                    *pane_index,
+                ))?;
+            }
             self.synchronize_session_group_from(&target_session_name)?;
             if source_session_name != target_session_name {
                 self.synchronize_session_group_from(&source_session_name)?;
@@ -199,13 +232,19 @@ impl HandlerState {
                 self.synchronize_pane_alias_options_from_session(&source_session)?;
             }
 
-            // Runtime removal is the last fallible step. A failure leaves the
-            // terminal store untouched, so the model snapshot can be restored
-            // without reconstructing live terminal processes.
+            // Runtime transfer/removal is the last fallible step. Transfer
+            // rolls itself back if output-state migration fails, so restoring
+            // the model snapshot remains sufficient on error.
             if inserted.is_some() {
                 if let Some((pane_ids, link_count, runtime_session_name)) = replaced_target.as_ref()
                 {
-                    if *link_count == 1 {
+                    if let Some(survivor_slot) = replaced_runtime_transfer_slot.as_ref() {
+                        let _ = self.transfer_detached_window_link_runtime(
+                            runtime_session_name,
+                            survivor_slot,
+                            pane_ids,
+                        )?;
+                    } else if *link_count == 1 {
                         let _removed_terminals = self
                             .terminals
                             .remove_pane_batch(runtime_session_name, pane_ids)?;
@@ -282,25 +321,63 @@ impl HandlerState {
             });
         }
 
-        let active_window = {
-            let session = self
-                .sessions
-                .session_mut(&session_name)
-                .ok_or_else(|| session_not_found(&session_name))?;
-            let target_was_active = session.active_window_index() == window_index;
-            let previous_last = session.last_window_index();
-            let _removed_window = session.remove_window(window_index)?;
-            if target_was_active && previous_last == Some(session.active_window_index()) {
-                session.restore_last_window_after_active_unlink();
-            }
-            session.active_window_index()
-        };
+        let runtime_transfer_slot = self
+            .linked_runtime_transfer_slot_for_detached_window(&session_name, window_index)
+            .ok_or_else(|| {
+                RmuxError::Server(format!(
+                    "linked window {session_name}:{window_index} has no surviving slot"
+                ))
+            })?;
+        let runtime_session_name =
+            self.runtime_session_name_for_window(&session_name, window_index);
+        let pane_ids = self
+            .sessions
+            .session(&session_name)
+            .and_then(|session| session.window_at(window_index))
+            .map(|window| {
+                window
+                    .panes()
+                    .iter()
+                    .map(|pane| pane.id())
+                    .collect::<Vec<_>>()
+            })
+            .expect("unlink target was already validated");
+        let snapshot = SessionTransferSnapshot::capture(self);
 
-        let _ = self.options.remove_window(&target);
-        let _ = self.hooks.remove_window(&target);
-        self.clear_auto_named_window(&session_name, window_index);
-        let _ = self.detach_window_link_slot(&session_name, window_index);
-        self.synchronize_session_group_from(&session_name)?;
+        let transaction = (|| -> Result<u32, RmuxError> {
+            let active_window = {
+                let session = self
+                    .sessions
+                    .session_mut(&session_name)
+                    .ok_or_else(|| session_not_found(&session_name))?;
+                let target_was_active = session.active_window_index() == window_index;
+                let previous_last = session.last_window_index();
+                let _removed_window = session.remove_window(window_index)?;
+                if target_was_active && previous_last == Some(session.active_window_index()) {
+                    session.restore_last_window_after_active_unlink();
+                }
+                session.active_window_index()
+            };
+
+            let _ = self.options.remove_window(&target);
+            let _ = self.hooks.remove_window(&target);
+            self.clear_auto_named_window(&session_name, window_index);
+            let _ = self.detach_window_link_slot(&session_name, window_index);
+            self.synchronize_session_group_from(&session_name)?;
+            let _ = self.transfer_detached_window_link_runtime(
+                &runtime_session_name,
+                &runtime_transfer_slot,
+                &pane_ids,
+            )?;
+            Ok(active_window)
+        })();
+        let active_window = match transaction {
+            Ok(active_window) => active_window,
+            Err(error) => {
+                snapshot.restore(self);
+                return Err(error);
+            }
+        };
 
         Ok(UnlinkedWindowResult {
             response: UnlinkWindowResponse {

@@ -1,6 +1,7 @@
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::io;
-use std::sync::atomic::Ordering;
+use std::sync::{atomic::Ordering, Arc};
 
 use rmux_core::{input::mode, key_code_lookup_bits, LifecycleEvent};
 #[cfg(windows)]
@@ -37,9 +38,61 @@ use crate::key_table::{
 
 pub(crate) type ActiveClientEmitCache = Option<(u64, WindowTarget)>;
 
+// Rerouting must re-evaluate attach state after hooks, mouse bindings, and prefix
+// commands. Keep each reroute suffix bounded so one maximum-size local frame
+// cannot turn those necessary copies into quadratic work.
+const ATTACHED_LIVE_REROUTE_CHUNK_BYTES: usize = 1024;
+
 enum AttachedLiveInputStep {
     Complete(bool),
     Reroute { bytes: Vec<u8>, forwarded: bool },
+}
+
+enum AttachedLiveChunkResult {
+    Complete(bool),
+    Rechunk { bytes: Vec<u8>, forwarded: bool },
+}
+
+struct AttachedLiveInputWork {
+    bytes: Arc<[u8]>,
+    start: usize,
+    end: usize,
+    windows_console_key: Option<rmux_proto::AttachedWindowsConsoleKey>,
+}
+
+impl AttachedLiveInputWork {
+    fn new(
+        bytes: Arc<[u8]>,
+        windows_console_key: Option<rmux_proto::AttachedWindowsConsoleKey>,
+    ) -> Self {
+        let end = bytes.len();
+        Self {
+            bytes,
+            start: 0,
+            end,
+            windows_console_key,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.end.saturating_sub(self.start)
+    }
+
+    fn split_at(&mut self, len: usize) -> Self {
+        let split = self.start.saturating_add(len).min(self.end);
+        let remaining = Self {
+            bytes: Arc::clone(&self.bytes),
+            start: split,
+            end: self.end,
+            windows_console_key: None,
+        };
+        self.end = split;
+        remaining
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[self.start..self.end]
+    }
 }
 
 fn take_attached_remaining_input(pending_input: &mut Vec<u8>, consumed: usize) -> Option<Vec<u8>> {
@@ -160,9 +213,114 @@ impl RequestHandler {
         attach_pid: u32,
         pending_input: &mut Vec<u8>,
         bytes: &[u8],
-        mut windows_console_key: Option<rmux_proto::AttachedWindowsConsoleKey>,
+        windows_console_key: Option<rmux_proto::AttachedWindowsConsoleKey>,
         active_emit_cache: &mut ActiveClientEmitCache,
     ) -> io::Result<bool> {
+        if bytes.len() <= ATTACHED_LIVE_REROUTE_CHUNK_BYTES {
+            return match self
+                .handle_attached_live_input_chunk(
+                    attach_pid,
+                    pending_input,
+                    bytes,
+                    windows_console_key,
+                    active_emit_cache,
+                )
+                .await?
+            {
+                AttachedLiveChunkResult::Complete(forwarded) => Ok(forwarded),
+                AttachedLiveChunkResult::Rechunk { bytes, forwarded } => {
+                    self.handle_attached_live_input_work_queue(
+                        attach_pid,
+                        pending_input,
+                        AttachedLiveInputWork::new(Arc::from(bytes), None),
+                        forwarded,
+                        active_emit_cache,
+                    )
+                    .await
+                }
+            };
+        }
+
+        // Preserve one-shot fast-path semantics for a large printable line,
+        // including submitted-line tracking. Inputs that contain a prefix or
+        // terminal control fall back to bounded reroute chunks below.
+        if windows_console_key.is_none() {
+            if let Some(forwarded) = self
+                .try_forward_plain_attached_bytes_fast(
+                    attach_pid,
+                    pending_input,
+                    bytes,
+                    active_emit_cache,
+                )
+                .await?
+            {
+                return Ok(forwarded);
+            }
+        }
+
+        self.handle_attached_live_input_work_queue(
+            attach_pid,
+            pending_input,
+            AttachedLiveInputWork::new(Arc::from(bytes), windows_console_key),
+            false,
+            active_emit_cache,
+        )
+        .await
+    }
+
+    async fn handle_attached_live_input_work_queue(
+        &self,
+        attach_pid: u32,
+        pending_input: &mut Vec<u8>,
+        initial_work: AttachedLiveInputWork,
+        mut forwarded: bool,
+        active_emit_cache: &mut ActiveClientEmitCache,
+    ) -> io::Result<bool> {
+        let mut work_queue = VecDeque::from([initial_work]);
+        while let Some(mut work) = work_queue.pop_front() {
+            if work.len() > ATTACHED_LIVE_REROUTE_CHUNK_BYTES
+                && self
+                    .attached_live_input_can_use_reroute_chunks(attach_pid)
+                    .await?
+            {
+                let remaining = work.split_at(ATTACHED_LIVE_REROUTE_CHUNK_BYTES);
+                work_queue.push_front(remaining);
+            }
+
+            let windows_console_key = work.windows_console_key.take();
+            match self
+                .handle_attached_live_input_chunk(
+                    attach_pid,
+                    pending_input,
+                    work.as_bytes(),
+                    windows_console_key,
+                    active_emit_cache,
+                )
+                .await?
+            {
+                AttachedLiveChunkResult::Complete(step_forwarded) => {
+                    forwarded |= step_forwarded;
+                }
+                AttachedLiveChunkResult::Rechunk {
+                    bytes,
+                    forwarded: step_forwarded,
+                } => {
+                    forwarded |= step_forwarded;
+                    work_queue.push_front(AttachedLiveInputWork::new(Arc::from(bytes), None));
+                }
+            }
+        }
+        Ok(forwarded)
+    }
+
+    async fn handle_attached_live_input_chunk(
+        &self,
+        attach_pid: u32,
+        pending_input: &mut Vec<u8>,
+        bytes: &[u8],
+        mut windows_console_key: Option<rmux_proto::AttachedWindowsConsoleKey>,
+        active_emit_cache: &mut ActiveClientEmitCache,
+    ) -> io::Result<AttachedLiveChunkResult> {
         let mut bytes = Cow::Borrowed(bytes);
         let mut forwarded = false;
 
@@ -178,13 +336,25 @@ impl RequestHandler {
                 .await?
             {
                 AttachedLiveInputStep::Complete(step_forwarded) => {
-                    return Ok(forwarded | step_forwarded);
+                    return Ok(AttachedLiveChunkResult::Complete(
+                        forwarded | step_forwarded,
+                    ));
                 }
                 AttachedLiveInputStep::Reroute {
                     bytes: remaining,
                     forwarded: step_forwarded,
                 } => {
                     forwarded |= step_forwarded;
+                    if remaining.len() > ATTACHED_LIVE_REROUTE_CHUNK_BYTES
+                        && self
+                            .attached_live_input_can_use_reroute_chunks(attach_pid)
+                            .await?
+                    {
+                        return Ok(AttachedLiveChunkResult::Rechunk {
+                            bytes: remaining,
+                            forwarded,
+                        });
+                    }
                     bytes = Cow::Owned(remaining);
                 }
             }
@@ -778,7 +948,7 @@ impl RequestHandler {
                     return Ok(None);
                 }
             }
-            if first_byte_matches_prefix(bytes, &target, &state) {
+            if input_contains_prefix(bytes, &target, &state) {
                 return Ok(None);
             }
             if let Some(submitted) = submitted_text_before_enter(bytes) {
@@ -839,6 +1009,24 @@ impl RequestHandler {
             return Ok(None);
         }
         Ok(Some(active.session_name.clone()))
+    }
+
+    async fn attached_live_input_can_use_reroute_chunks(
+        &self,
+        attach_pid: u32,
+    ) -> io::Result<bool> {
+        let active_attach = self.active_attach.lock().await;
+        let active = active_attach.by_pid.get(&attach_pid).ok_or_else(|| {
+            io_other(rmux_proto::RmuxError::Server(
+                "attached client disappeared".to_owned(),
+            ))
+        })?;
+        Ok(active.can_write
+            && !active.flags.contains(ClientFlags::READONLY)
+            && active.prompt.is_none()
+            && active.mode_tree.is_none()
+            && active.overlay.is_none()
+            && active.display_panes.is_none())
     }
 
     async fn attached_key_table_active(&self, attach_pid: u32) -> bool {
@@ -1080,6 +1268,26 @@ fn first_byte_matches_prefix(
         rmux_proto::OptionName::Prefix2,
     );
     matches_prefix_key(key, prefix, prefix2)
+}
+
+fn input_contains_prefix(
+    bytes: &[u8],
+    target: &PaneTarget,
+    state: &crate::pane_terminals::HandlerState,
+) -> bool {
+    let prefix = session_option_key(state, target.session_name(), rmux_proto::OptionName::Prefix);
+    let prefix2 = session_option_key(
+        state,
+        target.session_name(),
+        rmux_proto::OptionName::Prefix2,
+    );
+    bytes.iter().enumerate().any(|(offset, _)| {
+        matches!(
+            decode_attached_key(&bytes[offset..], None),
+            AttachedKeyDecode::Matched { key, .. }
+                if matches_prefix_key(key, prefix, prefix2)
+        )
+    })
 }
 
 fn submitted_text_before_enter(bytes: &[u8]) -> Option<&[u8]> {

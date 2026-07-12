@@ -373,16 +373,6 @@ impl HandlerState {
         }
     }
 
-    pub(in crate::pane_terminals) fn rename_window_link_runtime_session(
-        &mut self,
-        session_name: &SessionName,
-        new_name: &SessionName,
-    ) {
-        for group in self.window_link_groups.values_mut() {
-            rename_window_link_runtime_session(group, session_name, new_name);
-        }
-    }
-
     pub(in crate::pane_terminals) fn linked_runtime_transfer_slots_for_removed_session(
         &self,
         session_name: &SessionName,

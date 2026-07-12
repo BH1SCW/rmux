@@ -196,8 +196,11 @@ impl HandlerState {
                 .rename_session(session_name, next_runtime_owner)?;
             self.rename_runtime_session_state(session_name, next_runtime_owner)?;
             let _ = self.attached_terminal_pixels.remove(session_name);
-            self.rename_window_link_runtime_session(session_name, next_runtime_owner);
-            self.remove_window_link_session_slots(session_name);
+            // Group peers share the removed owner's canonical winlink slots.
+            // Rekey those slots together with the runtime instead of
+            // detaching them, otherwise external aliases lose the surviving
+            // group's runtime mapping.
+            self.rename_window_link_session(session_name, next_runtime_owner);
             self.sync_pane_lifecycle_dimensions_for_session(next_runtime_owner);
             return Ok(true);
         }

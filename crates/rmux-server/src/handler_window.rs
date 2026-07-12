@@ -484,17 +484,26 @@ impl RequestHandler {
         let refresh_sessions =
             unique_sessions(request.source.session_name(), request.target.session_name());
         self.pause_before_window_lifecycle_mutation().await;
-        let (response, removed_destination_pane_ids) = {
+        let (response, removed_destination_pane_ids, silence_timer_sessions) = {
             let mut state = self.state.lock().await;
             match state.link_window(request.clone()) {
                 Ok(result) => {
+                    let silence_timer_sessions = state.window_linked_session_family_list(
+                        result.response.target.session_name(),
+                        result.response.target.window_index(),
+                    );
                     self.record_panes_closed_as_killed(&result.removed_pane_ids);
                     (
                         Response::LinkWindow(result.response),
                         result.removed_pane_ids,
+                        silence_timer_sessions,
                     )
                 }
-                Err(error) => (Response::Error(ErrorResponse { error }), Vec::new()),
+                Err(error) => (
+                    Response::Error(ErrorResponse { error }),
+                    Vec::new(),
+                    Vec::new(),
+                ),
             }
         };
 
@@ -505,8 +514,10 @@ impl RequestHandler {
                 target: Some(success.target.clone()),
             })
             .await;
-            for session_name in refresh_sessions {
+            for session_name in silence_timer_sessions {
                 self.sync_session_silence_timers(&session_name).await;
+            }
+            for session_name in refresh_sessions {
                 self.refresh_attached_session(&session_name).await;
             }
         }

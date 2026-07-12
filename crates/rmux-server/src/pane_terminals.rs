@@ -62,6 +62,8 @@ pub(in crate::pane_terminals) use session_mutation::SessionTransferSnapshot;
 mod session_runtime;
 #[path = "pane_terminals/window_indices.rs"]
 mod window_indices;
+#[path = "pane_terminals/window_link_runtime.rs"]
+mod window_link_runtime;
 #[path = "pane_terminals/window_links.rs"]
 mod window_links;
 #[path = "pane_terminals_window.rs"]

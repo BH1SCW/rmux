@@ -130,6 +130,37 @@ async fn create_quiet_session(handler: &RequestHandler, name: &str) -> SessionNa
     session
 }
 
+async fn create_grouped_session(
+    handler: &RequestHandler,
+    name: &str,
+    group_target: &SessionName,
+) -> SessionName {
+    let session = session_name(name);
+    let response = handler
+        .handle(Request::NewSessionExt(Box::new(NewSessionExtRequest {
+            session_name: Some(session.clone()),
+            working_directory: None,
+            detached: true,
+            size: Some(TerminalSize { cols: 80, rows: 24 }),
+            environment: None,
+            group_target: Some(group_target.clone()),
+            attach_if_exists: false,
+            detach_other_clients: false,
+            kill_other_clients: false,
+            flags: None,
+            window_name: None,
+            print_session_info: false,
+            print_format: None,
+            command: None,
+            process_command: None,
+            client_environment: None,
+            skip_environment_update: false,
+        })))
+        .await;
+    assert!(matches!(response, Response::NewSession(_)), "{response:?}");
+    session
+}
+
 async fn create_window(handler: &RequestHandler, session: &SessionName) -> WindowTarget {
     let response = handler
         .handle(Request::NewWindow(Box::new(NewWindowRequest {
@@ -1738,6 +1769,121 @@ async fn grouped_window_silence_option_synchronizes_runtime_timers_for_every_ali
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+#[tokio::test]
+async fn link_window_arms_silence_timer_for_non_syntactic_group_peer() {
+    let handler = RequestHandler::new();
+    let owner = create_quiet_session(&handler, "silence-link-owner").await;
+    let peer = create_grouped_session(&handler, "silence-link-peer", &owner).await;
+    let source = create_quiet_session(&handler, "silence-link-source").await;
+    let source_target = WindowTarget::with_window(source.clone(), 0);
+    let owner_target = WindowTarget::with_window(owner.clone(), 1);
+    let peer_target = WindowTarget::with_window(peer.clone(), 1);
+
+    set_option(
+        &handler,
+        ScopeSelector::Window(source_target.clone()),
+        OptionName::MonitorSilence,
+        "60",
+    )
+    .await;
+    assert_eq!(
+        handler.silence_timer_generation_for_test(&peer_target),
+        None,
+        "the grouped peer must not have a timer before its linked window exists"
+    );
+
+    let response = handler
+        .handle(Request::LinkWindow(LinkWindowRequest {
+            source: source_target.clone(),
+            target: owner_target.clone(),
+            after: false,
+            before: false,
+            kill_destination: false,
+            detached: true,
+        }))
+        .await;
+    assert!(matches!(response, Response::LinkWindow(_)), "{response:?}");
+
+    for target in [source_target, owner_target, peer_target] {
+        assert!(
+            handler.silence_timer_generation_for_test(&target).is_some(),
+            "link-window must arm monitor-silence for alias {target}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn link_window_rearms_existing_silence_timer_for_non_syntactic_group_peer() {
+    let handler = RequestHandler::new();
+    let owner = create_quiet_session(&handler, "silence-relink-owner").await;
+    let peer = create_grouped_session(&handler, "silence-relink-peer", &owner).await;
+    let source = create_quiet_session(&handler, "silence-relink-source").await;
+    let unrelated = create_quiet_session(&handler, "silence-relink-unrelated").await;
+    let source_target = WindowTarget::with_window(source.clone(), 0);
+    let owner_target = WindowTarget::with_window(owner.clone(), 0);
+    let peer_target = WindowTarget::with_window(peer.clone(), 0);
+    let unrelated_target = WindowTarget::with_window(unrelated, 0);
+
+    set_option(
+        &handler,
+        ScopeSelector::Window(peer_target.clone()),
+        OptionName::MonitorSilence,
+        "60",
+    )
+    .await;
+    let previous_peer_generation = handler
+        .silence_timer_generation_for_test(&peer_target)
+        .expect("group peer timer is initially armed");
+
+    set_option(
+        &handler,
+        ScopeSelector::Window(source_target.clone()),
+        OptionName::MonitorSilence,
+        "60",
+    )
+    .await;
+    set_option(
+        &handler,
+        ScopeSelector::Window(unrelated_target.clone()),
+        OptionName::MonitorSilence,
+        "60",
+    )
+    .await;
+    let unrelated_generation = handler
+        .silence_timer_generation_for_test(&unrelated_target)
+        .expect("unrelated timer is initially armed");
+    assert_eq!(
+        handler.silence_timer_generation_for_test(&peer_target),
+        Some(previous_peer_generation),
+        "source option setup must not rearm the unrelated group peer"
+    );
+
+    let response = handler
+        .handle(Request::LinkWindow(LinkWindowRequest {
+            source: source_target,
+            target: owner_target,
+            after: false,
+            before: false,
+            kill_destination: true,
+            detached: true,
+        }))
+        .await;
+    assert!(matches!(response, Response::LinkWindow(_)), "{response:?}");
+
+    let next_peer_generation = handler
+        .silence_timer_generation_for_test(&peer_target)
+        .expect("group peer timer remains armed after replacement");
+    assert!(
+        next_peer_generation > previous_peer_generation,
+        "link-window must replace the non-syntactic peer's stale timer"
+    );
+    assert_eq!(
+        handler.silence_timer_generation_for_test(&unrelated_target),
+        Some(unrelated_generation),
+        "link-window must not rearm silence timers outside the affected family"
+    );
 }
 
 #[tokio::test]

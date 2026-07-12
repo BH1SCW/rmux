@@ -60,7 +60,7 @@ impl HandlerState {
         Ok(())
     }
 
-    pub(crate) fn synchronize_session_group_from(
+    pub(crate) fn synchronize_session_group_models_from(
         &mut self,
         source_session_name: &SessionName,
     ) -> Result<Vec<SessionName>, RmuxError> {
@@ -86,6 +86,24 @@ impl HandlerState {
             })?;
             synchronized.push(member_name);
         }
+
+        Ok(synchronized)
+    }
+
+    pub(crate) fn synchronize_session_group_from(
+        &mut self,
+        source_session_name: &SessionName,
+    ) -> Result<Vec<SessionName>, RmuxError> {
+        let synchronized = self.synchronize_session_group_models_from(source_session_name)?;
+        if synchronized.len() <= 1 {
+            return Ok(synchronized);
+        }
+
+        let source_session = self
+            .sessions
+            .session(source_session_name)
+            .cloned()
+            .ok_or_else(|| session_not_found(source_session_name))?;
 
         self.synchronize_window_alias_options_from_session(&source_session);
         self.synchronize_pane_alias_options_from_session(&source_session)?;

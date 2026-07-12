@@ -162,6 +162,18 @@ impl RequestHandler {
         timers.insert(target, SilenceTimerState { generation, task });
     }
 
+    #[cfg(test)]
+    pub(in crate::handler) fn silence_timer_generation_for_test(
+        &self,
+        target: &WindowTarget,
+    ) -> Option<u64> {
+        self.silence_timers
+            .lock()
+            .expect("silence timer mutex must not be poisoned")
+            .get(target)
+            .map(|state| state.generation)
+    }
+
     fn remove_silence_timer(&self, target: &WindowTarget) {
         let mut timers = self
             .silence_timers

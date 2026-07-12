@@ -5,11 +5,17 @@ use rmux_core::LifecycleEvent;
 const LIVE_SHELL_OUTPUT_TIMEOUT: Duration = Duration::from_secs(8);
 const LIVE_SHELL_QUIESCENCE: Duration = Duration::from_millis(500);
 const LONG_PREFIX_CHAIN_REPETITIONS: usize = 8_192;
+const LARGE_FOCUS_CHAIN_REPETITIONS: usize = 4_096;
 const PROMPT_CANCEL_CHAIN_REPETITIONS: usize = 512;
 const ITERATIVE_INPUT_CHAIN_TIMEOUT: Duration = if cfg!(windows) {
     Duration::from_secs(60)
 } else {
     Duration::from_secs(30)
+};
+const BOUNDED_REROUTE_CHAIN_TIMEOUT: Duration = if cfg!(windows) {
+    Duration::from_secs(30)
+} else {
+    Duration::from_secs(10)
 };
 
 async fn set_global_hook(handler: &RequestHandler, hook: HookName, command: &str) {
@@ -488,6 +494,81 @@ async fn live_attach_csi_u_ctrl_semicolon_enters_prefix_table() {
 
     capture.finish(&handler, &alpha).await;
     capture.assert_contents(&handler, b"U").await;
+}
+
+async fn assert_printable_prefix_chunks(label: &str, chunks: &[&[u8]], expected_pane_input: &[u8]) {
+    let handler = RequestHandler::new();
+    let alpha = session_name(label);
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    let set_prefix = handler
+        .handle(Request::SetOption(SetOptionRequest {
+            scope: ScopeSelector::Session(alpha.clone()),
+            option: OptionName::Prefix,
+            value: "x".to_owned(),
+            mode: SetOptionMode::Replace,
+        }))
+        .await;
+    assert!(matches!(set_prefix, Response::SetOption(_)));
+    let rebound = handler
+        .handle(Request::BindKey(Box::new(BindKeyRequest {
+            table_name: "prefix".to_owned(),
+            key: "y".to_owned(),
+            note: Some("printable prefix chunking".to_owned()),
+            repeat: false,
+            command: Some(vec![
+                "set-buffer".to_owned(),
+                "-b".to_owned(),
+                "printable-prefix-hit".to_owned(),
+                "yes".to_owned(),
+            ]),
+        })))
+        .await;
+    assert!(matches!(rebound, Response::BindKey(_)));
+
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+    let capture =
+        RawPaneInputProbe::start(&handler, &alpha, label, expected_pane_input.len()).await;
+    for chunk in chunks {
+        handler
+            .handle_attached_live_input_for_test(requester_pid, chunk)
+            .await
+            .expect("printable prefix input succeeds");
+    }
+
+    wait_for_buffer(&handler, "printable-prefix-hit", "yes").await;
+    capture.finish(&handler, &alpha).await;
+    capture.assert_contents(&handler, expected_pane_input).await;
+}
+
+#[tokio::test]
+async fn live_attach_printable_prefix_dispatch_is_chunk_boundary_independent() {
+    assert_printable_prefix_chunks("printable-prefix-coalesced", &[b"axy".as_slice()], b"a").await;
+    assert_printable_prefix_chunks(
+        "printable-prefix-segmented",
+        &[b"a".as_slice(), b"xy".as_slice()],
+        b"a",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn live_attach_active_prefix_table_keeps_large_reroute_chain_bounded() {
+    let input = b"yx".repeat(LONG_PREFIX_CHAIN_REPETITIONS);
+    tokio::time::timeout(
+        BOUNDED_REROUTE_CHAIN_TIMEOUT,
+        assert_printable_prefix_chunks(
+            "printable-prefix-active-large",
+            &[b"x".as_slice(), input.as_slice()],
+            b"",
+        ),
+    )
+    .await
+    .expect("active prefix table must keep large reroute work bounded");
 }
 
 #[tokio::test]
@@ -1780,6 +1861,38 @@ async fn live_attach_focus_sequences_are_consumed_at_attach_boundary() {
         .handle_attached_live_input_for_test(requester_pid, b"\x1b[I\x1b[O")
         .await
         .expect("live attach focus input");
+
+    capture.finish(&handler, &alpha).await;
+    capture.assert_contents(&handler, b"").await;
+}
+
+#[tokio::test]
+async fn live_attach_large_focus_chain_has_bounded_reroute_work() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("large-focus-chain");
+    let requester_pid = std::process::id();
+
+    create_send_keys_test_session(&handler, &alpha).await;
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let _attach_id = handler
+        .register_attach(requester_pid, alpha.clone(), control_tx)
+        .await;
+    {
+        let mut state = handler.state.lock().await;
+        state
+            .append_bytes_to_pane_transcript_for_test(&alpha, 0, 0, b"\x1b[?1004l")
+            .expect("focus mode reset transcript update");
+    }
+
+    let input = b"\x1b[I\x1b[O".repeat(LARGE_FOCUS_CHAIN_REPETITIONS);
+    let capture = RawPaneInputProbe::start(&handler, &alpha, "large-focus-chain", 0).await;
+    tokio::time::timeout(
+        BOUNDED_REROUTE_CHAIN_TIMEOUT,
+        handler.handle_attached_live_input_for_test(requester_pid, &input),
+    )
+    .await
+    .expect("large focus chain must not grow reroute work with the whole frame")
+    .expect("large focus chain succeeds");
 
     capture.finish(&handler, &alpha).await;
     capture.assert_contents(&handler, b"").await;
