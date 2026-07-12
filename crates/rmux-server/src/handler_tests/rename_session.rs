@@ -314,7 +314,7 @@ async fn rename_session_fails_closed_when_source_name_is_recreated_after_resolut
 }
 
 #[tokio::test]
-async fn rename_session_rekeys_timers_before_reused_source_name_can_arm_new_ones() {
+async fn rename_session_serializes_timer_rekey_before_source_name_reuse() {
     let handler = RequestHandler::new();
     let alpha = session_name("rename-timer-alpha");
     let beta = session_name("rename-timer-beta");
@@ -340,8 +340,9 @@ async fn rename_session_rekeys_timers_before_reused_source_name_can_arm_new_ones
     let old_snapshot = handler
         .silence_timer_snapshot_for_test(&old_target)
         .expect("old alpha timer is armed");
+    let renamed_target = rmux_proto::WindowTarget::with_window(beta.clone(), 0);
 
-    let active_control = handler.active_control.lock().await;
+    let pause = handler.install_rename_session_control_commit_pause(alpha.clone());
     let rename_handler = handler.clone();
     let rename_alpha = alpha.clone();
     let rename_beta = beta.clone();
@@ -353,21 +354,20 @@ async fn rename_session_rekeys_timers_before_reused_source_name_can_arm_new_ones
             }))
             .await
     });
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    loop {
-        let renamed_in_model = {
-            let state = handler.state.lock().await;
-            state.sessions.contains_session(&beta) && !state.sessions.contains_session(&alpha)
-        };
-        if renamed_in_model {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "rename did not reach the control-session wait"
-        );
-        tokio::task::yield_now().await;
-    }
+    pause.reached.notified().await;
+
+    assert_eq!(
+        handler.silence_timer_snapshot_for_test(&old_target),
+        None,
+        "the old timer key must be removed inside the rename transaction"
+    );
+    let renamed_snapshot = handler
+        .silence_timer_snapshot_for_test(&renamed_target)
+        .expect("renamed session timer follows beta before the transaction commits");
+    assert_eq!(
+        renamed_snapshot.1, old_snapshot.1,
+        "rename must preserve the old session's absolute silence deadline"
+    );
 
     let recreate_handler = handler.clone();
     let recreate_alpha = alpha.clone();
@@ -381,37 +381,37 @@ async fn rename_session_rekeys_timers_before_reused_source_name_can_arm_new_ones
             }))
             .await
     });
-    let new_alpha_snapshot = loop {
-        if let Some(snapshot) = handler.silence_timer_snapshot_for_test(&old_target) {
-            break snapshot;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "reused alpha did not arm its timer before control refresh"
-        );
-        tokio::task::yield_now().await;
-    };
-    drop(active_control);
+    tokio::task::yield_now().await;
+    assert!(
+        !recreate.is_finished(),
+        "source-name reuse must wait for the atomic rename transaction"
+    );
+    assert_eq!(
+        handler.silence_timer_snapshot_for_test(&old_target),
+        None,
+        "blocked source-name reuse must not arm a timer early"
+    );
+    pause.release.notify_one();
 
+    let renamed = rename.await.expect("rename task joins");
+    assert!(matches!(renamed, Response::RenameSession(_)), "{renamed:?}");
     let recreated = recreate.await.expect("new alpha task joins");
     assert!(
         matches!(recreated, Response::NewSession(_)),
         "{recreated:?}"
     );
-    let renamed = rename.await.expect("rename task joins");
-    assert!(matches!(renamed, Response::RenameSession(_)), "{renamed:?}");
-    assert_eq!(
-        handler.silence_timer_snapshot_for_test(&old_target),
-        Some(new_alpha_snapshot),
-        "late rename cleanup must not cancel the reused name's timer"
-    );
     assert_eq!(
         handler
-            .silence_timer_snapshot_for_test(&rmux_proto::WindowTarget::with_window(beta, 0))
-            .expect("renamed session timer follows beta")
-            .1,
-        old_snapshot.1,
-        "rename must preserve the old session's absolute silence deadline"
+            .silence_timer_snapshot_for_test(&renamed_target)
+            .expect("renamed session keeps its timer"),
+        renamed_snapshot,
+        "source-name reuse must not replace the renamed session's timer"
+    );
+    assert!(
+        handler
+            .silence_timer_snapshot_for_test(&old_target)
+            .is_some(),
+        "reused source name arms its own timer after rename commit"
     );
 }
 
