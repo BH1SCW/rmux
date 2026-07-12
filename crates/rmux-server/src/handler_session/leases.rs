@@ -75,6 +75,27 @@ impl SessionLeaseStore {
         }
     }
 
+    fn rename_session(
+        &mut self,
+        old_name: &SessionName,
+        new_name: SessionName,
+        session_id: SessionId,
+    ) -> bool {
+        if self
+            .leases
+            .get(old_name)
+            .is_none_or(|lease| lease.session_id != session_id)
+        {
+            return false;
+        }
+        let lease = self
+            .leases
+            .remove(old_name)
+            .expect("matching session lease must still exist");
+        self.leases.insert(new_name, lease);
+        true
+    }
+
     fn expired(&mut self, now: Instant) -> Vec<(SessionName, SessionId)> {
         let mut expired = self
             .leases
@@ -167,6 +188,18 @@ impl RequestHandler {
             .lock()
             .expect("session lease mutex must not be poisoned")
             .remove_sessions(sessions);
+    }
+
+    pub(in crate::handler) fn rename_session_lease(
+        &self,
+        old_name: &SessionName,
+        new_name: &SessionName,
+        session_id: SessionId,
+    ) {
+        self.session_leases
+            .lock()
+            .expect("session lease mutex must not be poisoned")
+            .rename_session(old_name, new_name.clone(), session_id);
     }
 
     fn ensure_session_lease_janitor_started(&self) {
@@ -274,5 +307,35 @@ mod tests {
         let expired = leases.expired(Instant::now() + Duration::from_secs(1));
 
         assert_eq!(expired, vec![(session_name, session_id)]);
+    }
+
+    #[test]
+    fn rename_moves_only_the_matching_session_lease() {
+        let mut leases = SessionLeaseStore::default();
+        let old_name = SessionName::new("before").expect("valid session name");
+        let new_name = SessionName::new("after").expect("valid session name");
+        let session_id = SessionId::new(81);
+        let ttl = Duration::from_secs(30);
+        let token = leases.create(old_name.clone(), session_id, ttl);
+
+        assert!(leases.rename_session(&old_name, new_name.clone(), session_id));
+        assert!(!leases.renew(&old_name, token, ttl));
+        assert!(leases.renew(&new_name, token, ttl));
+    }
+
+    #[test]
+    fn stale_rename_preserves_a_recreated_session_lease() {
+        let mut leases = SessionLeaseStore::default();
+        let old_name = SessionName::new("reused").expect("valid session name");
+        let new_name = SessionName::new("renamed").expect("valid session name");
+        let old_session_id = SessionId::new(91);
+        let new_session_id = SessionId::new(92);
+        let ttl = Duration::from_secs(30);
+        let _old_token = leases.create(old_name.clone(), old_session_id, ttl);
+        let new_token = leases.create(old_name.clone(), new_session_id, ttl);
+
+        assert!(!leases.rename_session(&old_name, new_name.clone(), old_session_id));
+        assert!(leases.renew(&old_name, new_token, ttl));
+        assert!(!leases.renew(&new_name, new_token, ttl));
     }
 }
