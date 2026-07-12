@@ -3,10 +3,40 @@ use super::inactive_winlink_resize::{
     select_window, set_window_size_policy, LARGE_SIZE, SMALL_SIZE,
 };
 use super::RequestHandler;
+use rmux_core::LifecycleEvent;
 use rmux_proto::{
-    KillWindowRequest, NewWindowRequest, OptionScopeSelector, RenameSessionRequest, Request,
-    Response, SetOptionByNameRequest, SetOptionMode, SwapWindowRequest, WindowTarget,
+    HookLifecycle, HookName, KillWindowRequest, NewWindowRequest, OptionScopeSelector,
+    RenameSessionRequest, Request, Response, ScopeSelector, SetHookRequest, SetOptionByNameRequest,
+    SetOptionMode, SwapWindowRequest, WindowTarget,
 };
+
+fn window_size_option_request(scope: OptionScopeSelector, value: &str) -> Request {
+    Request::SetOptionByName(Box::new(SetOptionByNameRequest {
+        scope,
+        name: "window-size".to_owned(),
+        value: Some(value.to_owned()),
+        mode: SetOptionMode::Replace,
+        only_if_unset: false,
+        unset: false,
+        unset_pane_overrides: false,
+        format: false,
+        format_target: None,
+    }))
+}
+
+async fn receive_window_resized(
+    events: &mut tokio::sync::broadcast::Receiver<super::super::QueuedLifecycleEvent>,
+) -> super::super::QueuedLifecycleEvent {
+    loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
+            .await
+            .expect("window-resized lifecycle event arrives")
+            .expect("lifecycle sender remains open");
+        if matches!(event.event, LifecycleEvent::WindowResized { .. }) {
+            return event;
+        }
+    }
+}
 
 async fn create_detached_window(
     handler: &RequestHandler,
@@ -341,4 +371,260 @@ async fn resize_option_reconciliation_retries_a_rename_after_stable_selection() 
 
     assert_window_and_pty_size(&handler, &renamed, 1, LARGE_SIZE).await;
     assert_window_and_pty_size(&handler, &alias, 1, LARGE_SIZE).await;
+}
+
+#[tokio::test]
+async fn window_global_resize_reconciliation_follows_a_rename_after_selection() {
+    let handler = RequestHandler::new();
+    let session = create_sized_session(&handler, "resize-option-global-rename", LARGE_SIZE).await;
+    handler.wait_for_initial_panes_for_test().await;
+    let _small_rx = register_sized_attach(&handler, 8_451, &session, SMALL_SIZE).await;
+    let _large_rx = register_sized_attach(&handler, 8_452, &session, LARGE_SIZE).await;
+
+    let response = handler
+        .handle(window_size_option_request(
+            OptionScopeSelector::WindowGlobal,
+            "smallest",
+        ))
+        .await;
+    assert!(
+        matches!(response, Response::SetOptionByName(_)),
+        "{response:?}"
+    );
+    assert_window_and_pty_size(&handler, &session, 0, SMALL_SIZE).await;
+
+    let renamed = rmux_proto::SessionName::new("resize-option-global-renamed")
+        .expect("valid renamed session name");
+    let pause = handler.install_attached_size_selection_pause();
+    let set_global = handler.handle(window_size_option_request(
+        OptionScopeSelector::WindowGlobal,
+        "largest",
+    ));
+    let rename_after_selection = async {
+        pause.reached.notified().await;
+        let response = handler
+            .handle(Request::RenameSession(RenameSessionRequest {
+                target: session.clone(),
+                new_name: renamed.clone(),
+            }))
+            .await;
+        pause.release.notify_one();
+        response
+    };
+    let (option_response, rename_response) = tokio::join!(set_global, rename_after_selection);
+    assert!(
+        matches!(option_response, Response::SetOptionByName(_)),
+        "{option_response:?}"
+    );
+    assert!(
+        matches!(rename_response, Response::RenameSession(_)),
+        "{rename_response:?}"
+    );
+    assert_window_and_pty_size(&handler, &renamed, 0, LARGE_SIZE).await;
+}
+
+#[tokio::test]
+async fn session_resize_reconciliation_follows_a_rename_after_selection() {
+    let handler = RequestHandler::new();
+    let session = create_sized_session(&handler, "resize-option-session-rename", LARGE_SIZE).await;
+    handler.wait_for_initial_panes_for_test().await;
+    let _small_rx = register_sized_attach(&handler, 8_471, &session, SMALL_SIZE).await;
+    let _large_rx = register_sized_attach(&handler, 8_472, &session, LARGE_SIZE).await;
+
+    let response = handler
+        .handle(window_size_option_request(
+            OptionScopeSelector::Session(session.clone()),
+            "smallest",
+        ))
+        .await;
+    assert!(
+        matches!(response, Response::SetOptionByName(_)),
+        "{response:?}"
+    );
+    assert_window_and_pty_size(&handler, &session, 0, SMALL_SIZE).await;
+
+    let renamed = rmux_proto::SessionName::new("resize-option-session-renamed")
+        .expect("valid renamed session name");
+    let pause = handler.install_attached_size_selection_pause();
+    let set_session = handler.handle(window_size_option_request(
+        OptionScopeSelector::Session(session.clone()),
+        "largest",
+    ));
+    let rename_after_selection = async {
+        pause.reached.notified().await;
+        let response = handler
+            .handle(Request::RenameSession(RenameSessionRequest {
+                target: session.clone(),
+                new_name: renamed.clone(),
+            }))
+            .await;
+        pause.release.notify_one();
+        response
+    };
+    let (option_response, rename_response) = tokio::join!(set_session, rename_after_selection);
+    assert!(
+        matches!(option_response, Response::SetOptionByName(_)),
+        "{option_response:?}"
+    );
+    assert!(
+        matches!(rename_response, Response::RenameSession(_)),
+        "{rename_response:?}"
+    );
+    assert_window_and_pty_size(&handler, &renamed, 0, LARGE_SIZE).await;
+}
+
+#[tokio::test]
+async fn resize_event_keeps_its_exact_identity_across_post_apply_rename() {
+    let handler = RequestHandler::new();
+    let session = create_sized_session(&handler, "resize-event-stable", LARGE_SIZE).await;
+    handler.wait_for_initial_panes_for_test().await;
+    let _small_rx = register_sized_attach(&handler, 8_501, &session, SMALL_SIZE).await;
+    let _large_rx = register_sized_attach(&handler, 8_502, &session, LARGE_SIZE).await;
+    set_window_size_policy(&handler, &session, 0, "smallest").await;
+
+    let hook_response = handler
+        .handle(Request::SetHook(SetHookRequest {
+            scope: ScopeSelector::Window(WindowTarget::with_window(session.clone(), 0)),
+            hook: HookName::WindowResized,
+            command: "rename-window resize-hook-ran".to_owned(),
+            lifecycle: HookLifecycle::OneShot,
+        }))
+        .await;
+    assert!(
+        matches!(hook_response, Response::SetHook(_)),
+        "{hook_response:?}"
+    );
+    let mut events = handler.subscribe_lifecycle_events();
+    let pause = handler.install_window_lifecycle_emit_pause();
+    let resize = handler.handle(window_size_option_request(
+        OptionScopeSelector::Window(WindowTarget::with_window(session.clone(), 0)),
+        "largest",
+    ));
+    let renamed = rmux_proto::SessionName::new("resize-event-stable-renamed")
+        .expect("valid renamed session name");
+    let rename_after_apply = async {
+        pause.reached.notified().await;
+        let response = handler
+            .handle(Request::RenameSession(RenameSessionRequest {
+                target: session.clone(),
+                new_name: renamed.clone(),
+            }))
+            .await;
+        pause.release.notify_one();
+        response
+    };
+    let (resize_response, rename_response) = tokio::join!(resize, rename_after_apply);
+    assert!(
+        matches!(resize_response, Response::SetOptionByName(_)),
+        "{resize_response:?}"
+    );
+    assert!(
+        matches!(rename_response, Response::RenameSession(_)),
+        "{rename_response:?}"
+    );
+
+    let event = receive_window_resized(&mut events).await;
+    assert_eq!(event.hooks.len(), 1, "one-shot hook is captured once");
+    handler.dispatch_lifecycle_hook(event).await;
+    {
+        let state = handler.state.lock().await;
+        assert_eq!(
+            state
+                .sessions
+                .session(&renamed)
+                .expect("renamed session survives")
+                .window_at(0)
+                .expect("resized window survives")
+                .name(),
+            Some("resize-hook-ran")
+        );
+    }
+
+    let response = handler
+        .handle(window_size_option_request(
+            OptionScopeSelector::Window(WindowTarget::with_window(renamed, 0)),
+            "smallest",
+        ))
+        .await;
+    assert!(
+        matches!(response, Response::SetOptionByName(_)),
+        "{response:?}"
+    );
+    let second_event = receive_window_resized(&mut events).await;
+    assert!(
+        second_event.hooks.is_empty(),
+        "the prepared one-shot hook must not be emitted twice"
+    );
+}
+
+#[tokio::test]
+async fn hooks_disabled_resize_preserves_the_one_shot_hook() {
+    let handler = RequestHandler::new();
+    let session = create_sized_session(&handler, "resize-hook-disabled", LARGE_SIZE).await;
+    handler.wait_for_initial_panes_for_test().await;
+    let _small_rx = register_sized_attach(&handler, 8_551, &session, SMALL_SIZE).await;
+    let _large_rx = register_sized_attach(&handler, 8_552, &session, LARGE_SIZE).await;
+    set_window_size_policy(&handler, &session, 0, "smallest").await;
+
+    let target = WindowTarget::with_window(session.clone(), 0);
+    let hook_response = handler
+        .handle(Request::SetHook(SetHookRequest {
+            scope: ScopeSelector::Window(target.clone()),
+            hook: HookName::WindowResized,
+            command: "display-message preserved-one-shot".to_owned(),
+            lifecycle: HookLifecycle::OneShot,
+        }))
+        .await;
+    assert!(
+        matches!(hook_response, Response::SetHook(_)),
+        "{hook_response:?}"
+    );
+    let mut events = handler.subscribe_lifecycle_events();
+
+    let response = crate::hook_runtime::with_hook_execution(Vec::new(), async {
+        handler
+            .handle(window_size_option_request(
+                OptionScopeSelector::Window(target.clone()),
+                "largest",
+            ))
+            .await
+    })
+    .await;
+    assert!(
+        matches!(response, Response::SetOptionByName(_)),
+        "{response:?}"
+    );
+
+    let response = handler
+        .handle(window_size_option_request(
+            OptionScopeSelector::Window(target.clone()),
+            "smallest",
+        ))
+        .await;
+    assert!(
+        matches!(response, Response::SetOptionByName(_)),
+        "{response:?}"
+    );
+    let preserved_event = receive_window_resized(&mut events).await;
+    assert_eq!(
+        preserved_event.hooks.len(),
+        1,
+        "hooks-disabled resize must not consume the one-shot hook"
+    );
+
+    let response = handler
+        .handle(window_size_option_request(
+            OptionScopeSelector::Window(target),
+            "largest",
+        ))
+        .await;
+    assert!(
+        matches!(response, Response::SetOptionByName(_)),
+        "{response:?}"
+    );
+    let consumed_event = receive_window_resized(&mut events).await;
+    assert!(
+        consumed_event.hooks.is_empty(),
+        "one-shot hook must be consumed by the first enabled resize"
+    );
 }

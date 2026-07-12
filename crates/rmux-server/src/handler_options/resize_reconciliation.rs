@@ -4,14 +4,17 @@ use crate::pane_terminals::{session_not_found, HandlerState};
 
 use super::super::{attach_support::surviving_attached_resize_targets, RequestHandler};
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct StableResizeWindowIdentity {
+    session_id: SessionId,
+    window_id: WindowId,
+}
+
 #[derive(Debug, Clone)]
 pub(super) enum ResizePolicyReconcileScope {
-    AllSessions,
-    Session(SessionName),
-    ExactWindow {
-        session_id: SessionId,
-        window_id: WindowId,
-    },
+    AllSessions(Vec<StableResizeWindowIdentity>),
+    Session(StableResizeWindowIdentity),
+    ExactWindow(StableResizeWindowIdentity),
 }
 
 impl ResizePolicyReconcileScope {
@@ -22,8 +25,28 @@ impl ResizePolicyReconcileScope {
         match scope {
             OptionScopeSelector::ServerGlobal
             | OptionScopeSelector::SessionGlobal
-            | OptionScopeSelector::WindowGlobal => Ok(Self::AllSessions),
-            OptionScopeSelector::Session(session_name) => Ok(Self::Session(session_name.clone())),
+            | OptionScopeSelector::WindowGlobal => {
+                let mut identities = state
+                    .sessions
+                    .iter()
+                    .map(|(_, session)| StableResizeWindowIdentity {
+                        session_id: session.id(),
+                        window_id: session.window().id(),
+                    })
+                    .collect::<Vec<_>>();
+                identities.sort_by_key(|identity| identity.session_id);
+                Ok(Self::AllSessions(identities))
+            }
+            OptionScopeSelector::Session(session_name) => {
+                let session = state
+                    .sessions
+                    .session(session_name)
+                    .ok_or_else(|| session_not_found(session_name))?;
+                Ok(Self::Session(StableResizeWindowIdentity {
+                    session_id: session.id(),
+                    window_id: session.window().id(),
+                }))
+            }
             OptionScopeSelector::Window(target) => capture_exact_window(
                 state,
                 target.session_name(),
@@ -40,7 +63,11 @@ impl ResizePolicyReconcileScope {
     }
 
     pub(super) const fn is_exact_window(&self) -> bool {
-        matches!(self, Self::ExactWindow { .. })
+        matches!(self, Self::ExactWindow(_))
+    }
+
+    pub(super) const fn is_stable_session(&self) -> bool {
+        matches!(self, Self::Session(_))
     }
 }
 
@@ -50,34 +77,48 @@ impl RequestHandler {
         scope: &ResizePolicyReconcileScope,
     ) -> Vec<SessionName> {
         match scope {
-            ResizePolicyReconcileScope::ExactWindow {
-                session_id,
-                window_id,
-            } => {
+            ResizePolicyReconcileScope::ExactWindow(identity) => {
                 let _ = self
-                    .reconcile_attached_window_identity_size_and_emit(*session_id, *window_id)
+                    .reconcile_attached_window_identity_size_and_emit(
+                        identity.session_id,
+                        identity.window_id,
+                    )
                     .await;
-                self.stable_option_resize_refresh_sessions(*session_id, *window_id)
+                self.stable_option_resize_refresh_sessions(identity.session_id, identity.window_id)
                     .await
             }
-            ResizePolicyReconcileScope::AllSessions => {
-                let session_names = {
-                    let state = self.state.lock().await;
-                    state
-                        .sessions
-                        .iter()
-                        .map(|(session_name, _)| session_name.clone())
-                        .collect::<Vec<_>>()
-                };
-                self.reconcile_attached_option_sessions(session_names).await;
+            ResizePolicyReconcileScope::AllSessions(identities) => {
+                for identity in identities {
+                    let _ = self
+                        .reconcile_attached_window_identity_size_and_emit(
+                            identity.session_id,
+                            identity.window_id,
+                        )
+                        .await;
+                }
                 Vec::new()
             }
-            ResizePolicyReconcileScope::Session(session_name) => {
-                self.reconcile_attached_option_sessions(vec![session_name.clone()])
+            ResizePolicyReconcileScope::Session(identity) => {
+                let _ = self
+                    .reconcile_attached_window_identity_size_and_emit(
+                        identity.session_id,
+                        identity.window_id,
+                    )
                     .await;
-                Vec::new()
+                self.current_resize_session_name(identity.session_id)
+                    .await
+                    .into_iter()
+                    .collect()
             }
         }
+    }
+
+    async fn current_resize_session_name(&self, session_id: SessionId) -> Option<SessionName> {
+        let state = self.state.lock().await;
+        let session_name = state.sessions.iter().find_map(|(session_name, session)| {
+            (session.id() == session_id).then(|| session_name.clone())
+        });
+        session_name
     }
 
     async fn stable_option_resize_refresh_sessions(
@@ -111,15 +152,6 @@ impl RequestHandler {
         refresh_sessions.dedup();
         refresh_sessions
     }
-
-    async fn reconcile_attached_option_sessions(&self, session_names: Vec<SessionName>) {
-        for session_name in session_names {
-            if let Ok(Some(target)) = self.reconcile_attached_session_size(&session_name).await {
-                self.emit(rmux_core::LifecycleEvent::WindowResized { target })
-                    .await;
-            }
-        }
-    }
 }
 
 fn capture_exact_window(
@@ -135,8 +167,10 @@ fn capture_exact_window(
     let window = session.window_at(window_index).ok_or_else(|| {
         RmuxError::invalid_target(target_display, "window index does not exist in session")
     })?;
-    Ok(ResizePolicyReconcileScope::ExactWindow {
-        session_id: session.id(),
-        window_id: window.id(),
-    })
+    Ok(ResizePolicyReconcileScope::ExactWindow(
+        StableResizeWindowIdentity {
+            session_id: session.id(),
+            window_id: window.id(),
+        },
+    ))
 }

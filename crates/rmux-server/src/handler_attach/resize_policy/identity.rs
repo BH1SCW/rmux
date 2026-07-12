@@ -5,7 +5,9 @@ use rmux_proto::{OptionName, RmuxError, SessionId, WindowId, WindowTarget};
 
 use crate::pane_terminals::HandlerState;
 
-use super::super::super::RequestHandler;
+use super::super::super::{
+    prepare_lifecycle_event_if_enabled, QueuedLifecycleEvent, RequestHandler,
+};
 use super::{
     attached_size_candidates, linked_session_identities, policy_from_option_value,
     selected_attached_size, AttachedSizeSelection, ATTACHED_SIZE_RECONCILE_ATTEMPTS,
@@ -17,12 +19,17 @@ impl RequestHandler {
         session_id: SessionId,
         window_id: WindowId,
     ) -> Result<(), RmuxError> {
-        if let Some(target) = self
+        if let Some(applied) = self
             .reconcile_attached_window_identity_size(session_id, window_id)
             .await?
         {
-            self.emit_without_attached_refresh(LifecycleEvent::WindowResized { target })
-                .await;
+            self.pause_before_window_lifecycle_emit().await;
+            match applied.prepared_event {
+                Some(event) => self.emit_prepared(event).await,
+                None => {
+                    self.emit_without_attached_refresh(applied.event).await;
+                }
+            }
         }
         Ok(())
     }
@@ -31,7 +38,7 @@ impl RequestHandler {
         &self,
         session_id: SessionId,
         window_id: WindowId,
-    ) -> Result<Option<WindowTarget>, RmuxError> {
+    ) -> Result<Option<AppliedIdentityResize>, RmuxError> {
         for _ in 0..ATTACHED_SIZE_RECONCILE_ATTEMPTS {
             let Some((target, selection)) = self
                 .selected_attached_window_identity_size(session_id, window_id)
@@ -79,7 +86,12 @@ impl RequestHandler {
                 },
             )?;
             drop(active_attach);
-            return Ok(Some(target));
+            let event = LifecycleEvent::WindowResized { target };
+            let prepared_event = prepare_lifecycle_event_if_enabled(&mut state, &event);
+            return Ok(Some(AppliedIdentityResize {
+                event,
+                prepared_event,
+            }));
         }
         Ok(None)
     }
@@ -128,6 +140,11 @@ impl RequestHandler {
         };
         Some((target, selection))
     }
+}
+
+struct AppliedIdentityResize {
+    event: LifecycleEvent,
+    prepared_event: Option<QueuedLifecycleEvent>,
 }
 
 fn window_target_for_identity(

@@ -119,6 +119,9 @@ impl RequestHandler {
             let exact_resize_policy_scope = resize_policy_scope
                 .as_ref()
                 .is_some_and(ResizePolicyReconcileScope::is_exact_window);
+            let stable_session_resize_scope = resize_policy_scope
+                .as_ref()
+                .is_some_and(ResizePolicyReconcileScope::is_stable_session);
             let resize_family_refreshes = match resize_policy_scope.as_ref() {
                 Some(scope) => self.reconcile_attached_sizes_for_option_scope(scope).await,
                 None => Vec::new(),
@@ -126,6 +129,7 @@ impl RequestHandler {
             match &refresh_scope {
                 Some(OptionScopeSelector::Window(_) | OptionScopeSelector::Pane(_))
                     if exact_resize_policy_scope => {}
+                Some(OptionScopeSelector::Session(_)) if stable_session_resize_scope => {}
                 Some(OptionScopeSelector::Session(session_name)) => {
                     self.refresh_attached_session(session_name).await;
                 }
@@ -304,6 +308,9 @@ impl RequestHandler {
             let exact_resize_policy_scope = resize_policy_scope
                 .as_ref()
                 .is_some_and(ResizePolicyReconcileScope::is_exact_window);
+            let stable_session_resize_scope = resize_policy_scope
+                .as_ref()
+                .is_some_and(ResizePolicyReconcileScope::is_stable_session);
             let resize_family_refreshes = match resize_policy_scope.as_ref() {
                 Some(scope) => self.reconcile_attached_sizes_for_option_scope(scope).await,
                 None => Vec::new(),
@@ -311,6 +318,7 @@ impl RequestHandler {
             match &refresh_scope {
                 OptionScopeSelector::Window(_) | OptionScopeSelector::Pane(_)
                     if exact_resize_policy_scope => {}
+                OptionScopeSelector::Session(_) if stable_session_resize_scope => {}
                 OptionScopeSelector::Session(session_name) => {
                     self.refresh_attached_session(session_name).await;
                 }
