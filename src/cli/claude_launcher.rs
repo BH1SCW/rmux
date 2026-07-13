@@ -386,6 +386,9 @@ fn handle_is_msys_pty(handle: std::os::windows::io::RawHandle) -> bool {
 
     // FILE_NAME_INFO: a u32 byte length followed by the UTF-16 name.
     let mut buffer = [0u8; 1024];
+    // SAFETY: `handle` is borrowed from a standard stream for this synchronous
+    // query. `buffer` is initialized and writable for the exact byte count passed;
+    // a failed or unsupported query returns zero and is handled before parsing.
     let ok = unsafe {
         GetFileInformationByHandleEx(
             handle,
