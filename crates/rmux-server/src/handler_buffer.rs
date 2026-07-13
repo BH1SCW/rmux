@@ -25,6 +25,14 @@ use list::{
     command_output_from_lines, render_list_buffer_line, sort_buffer_entries, BufferSortOrder,
 };
 
+#[derive(Debug)]
+pub(super) enum OrderedPasteBufferResult {
+    /// The selected name now identifies a different buffer instance.
+    StaleIdentity,
+    /// A normal public response, including the legitimate empty-store no-op.
+    Completed(Response),
+}
+
 impl RequestHandler {
     pub(super) async fn handle_set_buffer(
         &self,
@@ -93,14 +101,21 @@ impl RequestHandler {
         &self,
         request: rmux_proto::PasteBufferRequest,
     ) -> Response {
-        self.handle_paste_buffer_inner(request, None).await
+        match self.handle_paste_buffer_inner(request, None).await {
+            OrderedPasteBufferResult::Completed(response) => response,
+            OrderedPasteBufferResult::StaleIdentity => Response::Error(ErrorResponse {
+                error: RmuxError::Server(
+                    "unordered paste unexpectedly produced a stale buffer identity".to_owned(),
+                ),
+            }),
+        }
     }
 
     pub(super) async fn handle_paste_buffer_for_order(
         &self,
         request: rmux_proto::PasteBufferRequest,
         expected_order: u64,
-    ) -> Response {
+    ) -> OrderedPasteBufferResult {
         self.handle_paste_buffer_inner(request, Some(expected_order))
             .await
     }
@@ -109,35 +124,43 @@ impl RequestHandler {
         &self,
         request: rmux_proto::PasteBufferRequest,
         expected_order: Option<u64>,
-    ) -> Response {
+    ) -> OrderedPasteBufferResult {
         let session_name = request.target.session_name().clone();
         let window_index = request.target.window_index();
         let pane_index = request.target.pane_index();
 
+        // This lock is the ordered paste linearization point: validate the
+        // monotonic order and snapshot the matching bytes atomically. A later
+        // replacement cannot retarget the write, and delete_if_order_matches
+        // below prevents deleting that replacement after the async write.
         let (buffer_name, content, buffer_order, bracketed_mode) = {
             let state = self.state.lock().await;
 
             if !state.sessions.contains_session(&session_name) {
-                return Response::Error(ErrorResponse {
+                return OrderedPasteBufferResult::Completed(Response::Error(ErrorResponse {
                     error: session_not_found(&session_name),
-                });
+                }));
             }
 
             if request.name.is_none() && state.buffers.is_empty() {
-                return Response::PasteBuffer(PasteBufferResponse {
-                    buffer_name: String::new(),
-                });
+                return OrderedPasteBufferResult::Completed(Response::PasteBuffer(
+                    PasteBufferResponse {
+                        buffer_name: String::new(),
+                    },
+                ));
             }
 
             let (name, content, order) =
                 match state.buffers.show_with_order(request.name.as_deref()) {
                     Ok((name, content, order)) => (name.to_owned(), content.to_vec(), order),
-                    Err(error) => return Response::Error(ErrorResponse { error }),
+                    Err(error) => {
+                        return OrderedPasteBufferResult::Completed(Response::Error(
+                            ErrorResponse { error },
+                        ))
+                    }
                 };
             if expected_order.is_some_and(|expected_order| expected_order != order) {
-                return Response::PasteBuffer(PasteBufferResponse {
-                    buffer_name: String::new(),
-                });
+                return OrderedPasteBufferResult::StaleIdentity;
             }
 
             let pane = match state
@@ -148,12 +171,12 @@ impl RequestHandler {
             {
                 Some(pane) => pane,
                 None => {
-                    return Response::Error(ErrorResponse {
+                    return OrderedPasteBufferResult::Completed(Response::Error(ErrorResponse {
                         error: RmuxError::invalid_target(
                             format!("{session_name}:{window_index}.{pane_index}"),
                             "pane index does not exist in session",
                         ),
-                    })
+                    }))
                 }
             };
             let bracketed_mode = request.bracketed
@@ -177,16 +200,20 @@ impl RequestHandler {
                 PaneInputLiveness::RejectDead,
             ) {
                 Ok(write) => write,
-                Err(error) => return Response::Error(ErrorResponse { error }),
+                Err(error) => {
+                    return OrderedPasteBufferResult::Completed(Response::Error(ErrorResponse {
+                        error,
+                    }))
+                }
             }
         };
         if let Err(error) = write_bytes_to_target_io(write, payload).await {
-            return Response::Error(ErrorResponse {
+            return OrderedPasteBufferResult::Completed(Response::Error(ErrorResponse {
                 error: RmuxError::Server(format!(
                     "failed to write buffer to pane {}:{}.{}: {}",
                     session_name, window_index, pane_index, error
                 )),
-            });
+            }));
         }
 
         if request.delete_after {
@@ -204,7 +231,9 @@ impl RequestHandler {
             }
         }
 
-        Response::PasteBuffer(PasteBufferResponse { buffer_name })
+        OrderedPasteBufferResult::Completed(Response::PasteBuffer(PasteBufferResponse {
+            buffer_name,
+        }))
     }
 
     pub(super) async fn handle_list_buffers(

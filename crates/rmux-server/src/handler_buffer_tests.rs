@@ -1,3 +1,4 @@
+use super::buffer_support::OrderedPasteBufferResult;
 use super::RequestHandler;
 use crate::outer_terminal::OuterTerminalContext;
 use crate::pane_io::AttachControl;
@@ -512,7 +513,90 @@ async fn paste_buffer_empty_store_is_successful_noop() {
         ))))
         .await;
 
-    assert!(matches!(response, Response::PasteBuffer(_)));
+    assert!(matches!(
+        response,
+        Response::PasteBuffer(rmux_proto::PasteBufferResponse { buffer_name })
+            if buffer_name.is_empty()
+    ));
+
+    let ordered = handler
+        .handle_paste_buffer_for_order(
+            paste_buffer_request(None, PaneTarget::new(session_name("alpha"), 0), false),
+            u64::MAX,
+        )
+        .await;
+    assert!(
+        matches!(
+            ordered,
+            OrderedPasteBufferResult::Completed(Response::PasteBuffer(
+                rmux_proto::PasteBufferResponse { buffer_name }
+            )) if buffer_name.is_empty()
+        ),
+        "the legitimate empty-name success must remain a completed response"
+    );
+}
+
+#[tokio::test]
+async fn ordered_paste_reports_stale_identity_without_wire_sentinel() {
+    let handler = RequestHandler::new();
+    create_session(&handler, "ordered-paste-stale").await;
+    let set = handler
+        .handle(Request::SetBuffer(Box::new(set_buffer_request(
+            Some("shared"),
+            b"old",
+        ))))
+        .await;
+    assert!(matches!(set, Response::SetBuffer(_)), "{set:?}");
+    let captured_order = handler
+        .state
+        .lock()
+        .await
+        .buffers
+        .show_with_order(Some("shared"))
+        .expect("captured buffer exists")
+        .2;
+
+    let deleted = handler
+        .handle(Request::DeleteBuffer(DeleteBufferRequest {
+            name: Some("shared".to_owned()),
+        }))
+        .await;
+    assert!(matches!(deleted, Response::DeleteBuffer(_)), "{deleted:?}");
+    let replacement = handler
+        .handle(Request::SetBuffer(Box::new(set_buffer_request(
+            Some("shared"),
+            b"replacement",
+        ))))
+        .await;
+    assert!(
+        matches!(replacement, Response::SetBuffer(_)),
+        "{replacement:?}"
+    );
+
+    let result = handler
+        .handle_paste_buffer_for_order(
+            paste_buffer_request(
+                Some("shared"),
+                PaneTarget::new(session_name("ordered-paste-stale"), 0),
+                true,
+            ),
+            captured_order,
+        )
+        .await;
+    assert!(matches!(result, OrderedPasteBufferResult::StaleIdentity));
+
+    let replacement = handler
+        .handle(Request::ShowBuffer(ShowBufferRequest {
+            name: Some("shared".to_owned()),
+        }))
+        .await;
+    assert_eq!(
+        replacement
+            .command_output()
+            .expect("stale paste must preserve the replacement")
+            .stdout(),
+        b"replacement"
+    );
 }
 
 #[tokio::test]

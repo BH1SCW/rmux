@@ -188,9 +188,12 @@ impl RequestHandler {
                 self.perform_client_detach_actions(attach_pid, targets)
                     .await
             }
-            ModeTreeDeferredAction::KillCurrentTreeSelection { targets }
-            | ModeTreeDeferredAction::KillTaggedTreeSelections { targets } => {
+            ModeTreeDeferredAction::KillCurrentTreeSelection { targets } => {
                 self.perform_tree_kill_actions(attach_pid, targets).await
+            }
+            ModeTreeDeferredAction::KillTaggedTreeSelections { targets } => {
+                self.perform_tree_kill_tagged_actions(attach_pid, targets)
+                    .await
             }
         }
     }

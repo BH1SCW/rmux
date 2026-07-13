@@ -1,6 +1,7 @@
 use rmux_core::LifecycleEvent;
 use rmux_proto::{PasteBufferRequest, Response, RmuxError};
 
+use super::super::buffer_support::OrderedPasteBufferResult;
 use super::super::RequestHandler;
 use super::mode_tree_model::ModeTreeAction;
 use super::mode_tree_selection::selected_items;
@@ -56,18 +57,16 @@ impl RequestHandler {
                     *order,
                 )
                 .await;
-            // This internal ordered-paste entry path uses the otherwise
-            // unreachable empty name as its stale-identity sentinel. A stale
-            // selection must keep the mode-tree open so the refreshed item can
-            // be reviewed explicitly; it must not write or delete anything.
-            if matches!(
-                &response,
-                Response::PasteBuffer(response) if response.buffer_name.is_empty()
-            ) {
-                return self.refresh_mode_tree_overlay_if_active(attach_pid).await;
-            }
-            if let Response::Error(error) = response {
-                return Err(error.error);
+            match response {
+                OrderedPasteBufferResult::StaleIdentity => {
+                    // Keep the tree open so the replacement instance can be
+                    // reviewed explicitly; no bytes or deletion occurred.
+                    return self.refresh_mode_tree_overlay_if_active(attach_pid).await;
+                }
+                OrderedPasteBufferResult::Completed(Response::Error(error)) => {
+                    return Err(error.error);
+                }
+                OrderedPasteBufferResult::Completed(_) => {}
             }
         }
         self.dismiss_mode_tree_with_refresh(attach_pid).await

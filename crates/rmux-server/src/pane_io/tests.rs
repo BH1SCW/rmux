@@ -27,14 +27,336 @@ use super::{
     clear_close_pane_output_after_refresh_if_target_changed, consume_predicted_echo,
     forward_attach, is_predictable_local_echo, pane_output_channel,
     pane_output_channel_with_limits, predictable_local_echo_prefix_len,
-    process_attach_data_payload, process_socket_messages, should_emit_overlay, AttachControl,
-    AttachTarget, LiveAttachInputContext, OverlayFrame, PredictedEcho,
+    process_attach_data_payload, process_socket_messages, should_emit_overlay,
+    sync_pending_escape_flush_with_escape_time, AttachControl, AttachTarget,
+    LiveAttachInputContext, OverlayFrame, PredictedEcho,
 };
 use crate::handler::RequestHandler;
 use crate::outer_terminal::{OuterTerminal, OuterTerminalContext};
 use crate::renderer::PaneRenderDeltaFrame;
 
 mod persistent_overlay;
+
+#[test]
+fn pending_escape_wrapper_covers_apc_csi_paste_and_excludes_utf8() {
+    let mut flush = PendingEscapeFlush::default();
+    let escape_time = Duration::from_millis(5);
+    let before_apc = Instant::now();
+
+    sync_pending_escape_flush_with_escape_time(&mut flush, b"\x1b_Gi=7;payload", escape_time);
+    assert!(
+        flush
+            .deadline()
+            .is_some_and(|deadline| deadline > before_apc + Duration::from_secs(1)),
+        "the production wrapper must give Kitty APC a stream idle budget, not escape-time"
+    );
+
+    flush.clear();
+    sync_pending_escape_flush_with_escape_time(&mut flush, b"\x1b[12", escape_time);
+    assert!(
+        flush.deadline().is_some(),
+        "numeric CSI retention must stay timed"
+    );
+
+    flush.clear();
+    let before_paste = Instant::now();
+    sync_pending_escape_flush_with_escape_time(&mut flush, b"\x1b[200~body", escape_time);
+    assert!(
+        flush
+            .deadline()
+            .is_some_and(|deadline| deadline > before_paste + Duration::from_secs(1)),
+        "streaming bracketed paste must use the long stream idle budget"
+    );
+
+    sync_pending_escape_flush_with_escape_time(&mut flush, b"\xe6\x97", escape_time);
+    assert!(
+        flush.deadline().is_none(),
+        "partial UTF-8 must never inherit the escape deadline"
+    );
+}
+
+#[test]
+fn pending_escape_wrapper_resets_stream_deadline_for_new_keyboard_suffix() {
+    let mut flush = PendingEscapeFlush::default();
+    let escape_time = Duration::from_millis(5);
+
+    sync_pending_escape_flush_with_escape_time(&mut flush, b"\x1b_Gpayload", escape_time);
+    let stream_deadline = flush.deadline().expect("APC stream arms");
+    let before_escape = Instant::now();
+    sync_pending_escape_flush_with_escape_time(&mut flush, b"\x1b", escape_time);
+    let escape_deadline = flush.deadline().expect("post-stream Escape arms");
+
+    assert!(escape_deadline >= before_escape + escape_time);
+    assert!(
+        escape_deadline < stream_deadline,
+        "a consumed stream followed by Escape must not inherit its long idle deadline"
+    );
+    sync_pending_escape_flush_with_escape_time(&mut flush, b"\x1b[12", Duration::from_secs(1));
+    assert_eq!(
+        flush.deadline(),
+        Some(escape_deadline),
+        "numeric CSI growth keeps the first keyboard ambiguity deadline"
+    );
+}
+
+#[test]
+fn pending_escape_wrapper_times_only_unterminated_overlong_mouse_input() {
+    let mut flush = PendingEscapeFlush::default();
+    let escape_time = Duration::from_millis(5);
+
+    sync_pending_escape_flush_with_escape_time(&mut flush, b"\x1b[<700000", escape_time);
+    assert!(
+        flush.deadline().is_some(),
+        "an unterminated overflowing decimal remains bounded by escape-time"
+    );
+
+    sync_pending_escape_flush_with_escape_time(&mut flush, b"\x1b[<700000;1;1M", escape_time);
+    assert!(
+        flush.deadline().is_none(),
+        "a lexically complete invalid mouse frame must leave the retained-input grammar"
+    );
+}
+
+async fn pending_escape_socket_fixture(
+    session: &str,
+) -> (
+    LiveAttachInputContext,
+    AttachTransport,
+    tokio::net::UnixStream,
+    mpsc::UnboundedReceiver<AttachControl>,
+) {
+    let handler = Arc::new(RequestHandler::new());
+    let attach_pid = std::process::id();
+    let session_name = SessionName::new(session).expect("valid session name");
+    let target = PaneTarget::with_window(session_name.clone(), 0, 0);
+    let created = handler
+        .handle(Request::NewSession(NewSessionRequest {
+            session_name: session_name.clone(),
+            detached: true,
+            size: Some(TerminalSize { cols: 80, rows: 24 }),
+            environment: None,
+        }))
+        .await;
+    assert!(matches!(created, Response::NewSession(_)));
+    let (control_tx, control_rx) = mpsc::unbounded_channel();
+    handler
+        .register_attach(attach_pid, session_name, control_tx)
+        .await;
+    handler.start_attached_input_capture_for_test(&target).await;
+    let (stream, peer) = tokio::net::UnixStream::pair().expect("attach stream pair");
+
+    (
+        LiveAttachInputContext {
+            handler,
+            attach_pid,
+        },
+        AttachTransport::from(stream),
+        peer,
+        control_rx,
+    )
+}
+
+#[tokio::test]
+async fn socket_dispatch_rearms_replaced_same_kind_ambiguous_suffix() {
+    let (live_input, stream, _peer, _control_rx) =
+        pending_escape_socket_fixture("escape-epoch-ambiguous").await;
+    let mut decoder = AttachFrameDecoder::new();
+    let mut pending_input = Vec::new();
+    let mut pending_escape_flush = PendingEscapeFlush::default();
+    let mut active_emit_cache = None;
+    let mut locked = false;
+
+    decoder.push_bytes(
+        &encode_attach_message(&AttachMessage::Data(b"\x1b".to_vec()))
+            .expect("encode initial Escape"),
+    );
+    process_socket_messages(
+        &mut decoder,
+        &stream,
+        &live_input,
+        None,
+        PendingAttachInputState::new(&mut pending_input, &mut pending_escape_flush),
+        &mut active_emit_cache,
+        &mut locked,
+    )
+    .await
+    .expect("retain initial Escape");
+    assert_eq!(pending_input, b"\x1b");
+    sync_pending_escape_flush_with_escape_time(
+        &mut pending_escape_flush,
+        &pending_input,
+        Duration::from_secs(1),
+    );
+    let first_deadline = pending_escape_flush
+        .deadline()
+        .expect("initial Escape arms a deadline");
+
+    decoder.push_bytes(
+        &encode_attach_message(&AttachMessage::Data(b"x\x1b".to_vec()))
+            .expect("encode replacement Escape"),
+    );
+    process_socket_messages(
+        &mut decoder,
+        &stream,
+        &live_input,
+        None,
+        PendingAttachInputState::new(&mut pending_input, &mut pending_escape_flush),
+        &mut active_emit_cache,
+        &mut locked,
+    )
+    .await
+    .expect("consume Meta-x and retain replacement Escape");
+    assert_eq!(pending_input, b"\x1b");
+    sync_pending_escape_flush_with_escape_time(
+        &mut pending_escape_flush,
+        &pending_input,
+        Duration::from_secs(3),
+    );
+    let replacement_deadline = pending_escape_flush
+        .deadline()
+        .expect("replacement Escape arms a fresh deadline");
+
+    assert!(
+        replacement_deadline > first_deadline + Duration::from_secs(1),
+        "a same-kind suffix must not inherit the consumed prefix's deadline"
+    );
+}
+
+#[tokio::test]
+async fn socket_dispatch_preserves_deadline_for_true_csi_continuation() {
+    let (live_input, stream, _peer, _control_rx) =
+        pending_escape_socket_fixture("escape-epoch-continuation").await;
+    let mut decoder = AttachFrameDecoder::new();
+    let mut pending_input = Vec::new();
+    let mut pending_escape_flush = PendingEscapeFlush::default();
+    let mut active_emit_cache = None;
+    let mut locked = false;
+
+    decoder.push_bytes(
+        &encode_attach_message(&AttachMessage::Data(b"\x1b[".to_vec()))
+            .expect("encode initial CSI opener"),
+    );
+    process_socket_messages(
+        &mut decoder,
+        &stream,
+        &live_input,
+        None,
+        PendingAttachInputState::new(&mut pending_input, &mut pending_escape_flush),
+        &mut active_emit_cache,
+        &mut locked,
+    )
+    .await
+    .expect("retain initial CSI opener");
+    assert_eq!(pending_input, b"\x1b[");
+    sync_pending_escape_flush_with_escape_time(
+        &mut pending_escape_flush,
+        &pending_input,
+        Duration::from_secs(1),
+    );
+    let original_deadline = pending_escape_flush
+        .deadline()
+        .expect("initial CSI opener arms a deadline");
+
+    decoder.push_bytes(
+        &encode_attach_message(&AttachMessage::Data(b"12".to_vec()))
+            .expect("encode continued CSI parameters"),
+    );
+    process_socket_messages(
+        &mut decoder,
+        &stream,
+        &live_input,
+        None,
+        PendingAttachInputState::new(&mut pending_input, &mut pending_escape_flush),
+        &mut active_emit_cache,
+        &mut locked,
+    )
+    .await
+    .expect("retain continued CSI parameters");
+    assert_eq!(pending_input, b"\x1b[12");
+    sync_pending_escape_flush_with_escape_time(
+        &mut pending_escape_flush,
+        &pending_input,
+        Duration::from_secs(30),
+    );
+
+    assert_eq!(
+        pending_escape_flush.deadline(),
+        Some(original_deadline),
+        "a true continuation must not turn keyboard escape-time into a sliding deadline"
+    );
+}
+
+#[tokio::test]
+async fn socket_dispatch_rearms_replaced_same_length_streaming_suffix() {
+    let (live_input, stream, _peer, _control_rx) =
+        pending_escape_socket_fixture("escape-epoch-streaming").await;
+    let mut decoder = AttachFrameDecoder::new();
+    let mut pending_input = Vec::new();
+    let mut pending_escape_flush = PendingEscapeFlush::default();
+    let mut active_emit_cache = None;
+    let mut locked = false;
+    let incomplete_paste = b"\x1b[200~body";
+
+    decoder.push_bytes(
+        &encode_attach_message(&AttachMessage::Data(incomplete_paste.to_vec()))
+            .expect("encode initial incomplete paste"),
+    );
+    process_socket_messages(
+        &mut decoder,
+        &stream,
+        &live_input,
+        None,
+        PendingAttachInputState::new(&mut pending_input, &mut pending_escape_flush),
+        &mut active_emit_cache,
+        &mut locked,
+    )
+    .await
+    .expect("retain initial incomplete paste");
+    assert_eq!(pending_input, incomplete_paste);
+    sync_pending_escape_flush_with_escape_time(
+        &mut pending_escape_flush,
+        &pending_input,
+        Duration::from_secs(8),
+    );
+    let first_deadline = pending_escape_flush
+        .deadline()
+        .expect("initial paste stream arms a deadline");
+
+    let mut replacement = b"\x1b[201~".to_vec();
+    replacement.extend_from_slice(incomplete_paste);
+    decoder.push_bytes(
+        &encode_attach_message(&AttachMessage::Data(replacement))
+            .expect("encode completed and replacement paste streams"),
+    );
+    process_socket_messages(
+        &mut decoder,
+        &stream,
+        &live_input,
+        None,
+        PendingAttachInputState::new(&mut pending_input, &mut pending_escape_flush),
+        &mut active_emit_cache,
+        &mut locked,
+    )
+    .await
+    .expect("complete first paste and retain replacement stream");
+    assert_eq!(
+        pending_input, incomplete_paste,
+        "the replacement intentionally matches the old kind, length, and contents"
+    );
+    sync_pending_escape_flush_with_escape_time(
+        &mut pending_escape_flush,
+        &pending_input,
+        Duration::from_secs(30),
+    );
+    let replacement_deadline = pending_escape_flush
+        .deadline()
+        .expect("replacement paste stream arms a fresh deadline");
+
+    assert!(
+        replacement_deadline > first_deadline + Duration::from_secs(20),
+        "a same-length streaming suffix must not inherit the completed stream's deadline"
+    );
+}
 
 #[test]
 fn overlay_generation_rejects_stale_clears_after_switches_or_newer_overlays() {
@@ -282,6 +604,7 @@ async fn typed_keystroke_wire_reaches_stub_and_acknowledges() {
     let mut decoder = AttachFrameDecoder::new();
     decoder.push_bytes(&encoded);
     let mut pending_input = Vec::new();
+    let mut pending_escape_flush = PendingEscapeFlush::default();
     let mut active_emit_cache = None;
     let mut locked = true;
     let live_input = LiveAttachInputContext {
@@ -294,7 +617,7 @@ async fn typed_keystroke_wire_reaches_stub_and_acknowledges() {
         &stream,
         &live_input,
         None,
-        &mut pending_input,
+        PendingAttachInputState::new(&mut pending_input, &mut pending_escape_flush),
         &mut active_emit_cache,
         &mut locked,
     )
@@ -345,6 +668,7 @@ async fn mouse_keystroke_wire_does_not_error_or_drop_the_attach() {
     let mut decoder = AttachFrameDecoder::new();
     decoder.push_bytes(&encoded);
     let mut pending_input = Vec::new();
+    let mut pending_escape_flush = PendingEscapeFlush::default();
     let mut active_emit_cache = None;
     let mut locked = false;
     let live_input = LiveAttachInputContext {
@@ -357,7 +681,7 @@ async fn mouse_keystroke_wire_does_not_error_or_drop_the_attach() {
         &stream,
         &live_input,
         None,
-        &mut pending_input,
+        PendingAttachInputState::new(&mut pending_input, &mut pending_escape_flush),
         &mut active_emit_cache,
         &mut locked,
     )

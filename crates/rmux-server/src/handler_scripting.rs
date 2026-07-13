@@ -11,7 +11,8 @@ use rmux_proto::{
 use std::collections::VecDeque;
 
 use super::control_support::{
-    current_control_queue_identity, with_control_queue_identity, ControlClientIdentity,
+    control_queue_eof_action, current_control_queue_identity, with_control_queue_identity,
+    ControlClientIdentity, ControlQueueEofAction,
 };
 use super::RequestHandler;
 use crate::control::ControlCommandResult;
@@ -268,6 +269,17 @@ impl RequestHandler {
         mode: QueueMode,
         expected_control_id: Option<u64>,
     ) -> ControlCommandResult {
+        let control_identity = expected_control_id
+            .map(|control_id| ControlClientIdentity::new(requester_pid, control_id));
+        if control_queue_eof_action(control_identity) == ControlQueueEofAction::StopFrame {
+            return ControlCommandResult {
+                stdout: Vec::new(),
+                error: None,
+                source_file_error: None,
+                execution_error: None,
+                exit_status: None,
+            };
+        }
         if let Err(error) = self
             .apply_parse_time_assignments(requester_pid, &commands, expected_control_id)
             .await
@@ -289,7 +301,13 @@ impl RequestHandler {
         let mut exit_status = None;
         let mut inserted_command_count = 0_usize;
 
-        'command_queue: while let Some(item) = queue.pop_front() {
+        'command_queue: loop {
+            if control_queue_eof_action(control_identity) == ControlQueueEofAction::StopFrame {
+                break 'command_queue;
+            }
+            let Some(item) = queue.pop_front() else {
+                break 'command_queue;
+            };
             let item_context = contexts
                 .pop_front()
                 .expect("queue item context must stay aligned");
@@ -300,16 +318,24 @@ impl RequestHandler {
                 mode,
                 expected_control_id,
             );
-            let command_action = match expected_control_id {
-                Some(control_id) => {
+            let execute_and_check_eof = async {
+                let command_action = command_execution.await;
+                let eof_action = control_queue_eof_action(control_identity);
+                (command_action, eof_action)
+            };
+            let (command_action, eof_action) = match expected_control_id {
+                Some(_) => {
                     with_control_queue_identity(
-                        ControlClientIdentity::new(requester_pid, control_id),
-                        command_execution,
+                        control_identity.expect("control queues capture a client identity"),
+                        execute_and_check_eof,
                     )
                     .await
                 }
-                None => command_execution.await,
+                None => execute_and_check_eof.await,
             };
+            if eof_action == ControlQueueEofAction::StopFrame {
+                break 'command_queue;
+            }
             match command_action {
                 Ok(QueueCommandAction::Normal {
                     output: Some(output),

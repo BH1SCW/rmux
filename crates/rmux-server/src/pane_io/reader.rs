@@ -1072,6 +1072,42 @@ mod tests {
 
         assert!(callback_observed.load(Ordering::Acquire));
     }
+
+    #[test]
+    fn mouse_mode_alert_is_stamped_by_production_pane_publication() {
+        let transcript = PaneTranscript::shared(2_000, TerminalSize { cols: 80, rows: 24 });
+        let callback_transcript = Arc::clone(&transcript);
+        let callback_observed = Arc::new(AtomicBool::new(false));
+        let callback_observed_clone = Arc::clone(&callback_observed);
+        let callback: PaneAlertCallback = Arc::new(move |event| {
+            assert!(
+                event.mouse_mode_changed,
+                "the reader publication path must stamp a real mouse-mode transition"
+            );
+            assert!(
+                callback_transcript.try_lock().is_err(),
+                "mouse-mode comparison and callback must share the transcript boundary"
+            );
+            callback_observed_clone.store(true, Ordering::Release);
+        });
+        let output = pane_output_channel();
+        let session_name = SessionName::new("mouse-mode-stamping").expect("valid session name");
+
+        let _ = publish_pane_bytes(
+            PanePublishContext {
+                session_name: &session_name,
+                pane_id: PaneId::new(1),
+                transcript: &transcript,
+                pane_output: &output,
+                generation: None,
+                pane_alert_callback: Some(&callback),
+                emit_no_bell_alert: false,
+            },
+            b"\x1b[?1003h".to_vec(),
+        );
+
+        assert!(callback_observed.load(Ordering::Acquire));
+    }
 }
 
 #[cfg(all(test, unix))]

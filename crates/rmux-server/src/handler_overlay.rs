@@ -149,7 +149,7 @@ impl RequestHandler {
                             offset += size;
                         }
                         MouseDecode::Discard { size } => offset += size,
-                        MouseDecode::Partial => {
+                        MouseDecode::Partial | MouseDecode::Overlong => {
                             pending_input.drain(..offset);
                             retain_partial_attached_control_input(
                                 "popup overlay mouse",
@@ -207,7 +207,7 @@ impl RequestHandler {
                     MouseDecode::Discard { size } => {
                         pending_input.drain(..size);
                     }
-                    MouseDecode::Partial => {
+                    MouseDecode::Partial | MouseDecode::Overlong => {
                         retain_partial_attached_control_input("menu overlay mouse", pending_input)?;
                         return Ok(AttachedOverlayInput::Consumed);
                     }

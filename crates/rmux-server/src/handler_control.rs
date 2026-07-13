@@ -6,7 +6,7 @@ use std::sync::Arc;
 use rmux_core::LifecycleEvent;
 use rmux_os::identity::UserIdentity;
 use rmux_proto::SessionId;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::{client_support::SwitchTargetSelection, QueuedLifecycleEvent, RequestHandler};
 use crate::control::{ControlClientFlags, ControlModeUpgrade, ControlServerEvent};
@@ -41,6 +41,8 @@ pub(super) struct ActiveControl {
     pub(super) terminal_context: OuterTerminalContext,
     event_tx: mpsc::Sender<ControlServerEvent>,
     pub(super) closing: Arc<AtomicBool>,
+    queue_draining: bool,
+    queue_drain_finished: watch::Sender<bool>,
 }
 
 pub(crate) struct ControlRegistration {
@@ -49,6 +51,12 @@ pub(crate) struct ControlRegistration {
     pub(crate) uid: u32,
     pub(crate) user: UserIdentity,
     pub(crate) can_write: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ControlQueueDrainLease {
+    Acquired,
+    Unavailable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +90,59 @@ impl ControlClientIdentity {
 
 tokio::task_local! {
     static CONTROL_QUEUE_IDENTITY: ControlClientIdentity;
+    static CONTROL_QUEUE_EOF_CANCELLATION: ControlQueueEofCancellation;
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ControlQueueEofCancellation {
+    identity: ControlClientIdentity,
+    cancelled: watch::Sender<bool>,
+    wait_cancelled: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::handler) enum ControlQueueEofAction {
+    Continue,
+    StopFrame,
+}
+
+impl ControlQueueEofCancellation {
+    pub(crate) fn new(identity: ControlClientIdentity) -> Self {
+        let (cancelled, _receiver) = watch::channel(false);
+        Self {
+            identity,
+            cancelled,
+            wait_cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub(crate) fn cancel_for_eof(&self) {
+        self.cancelled.send_replace(true);
+    }
+
+    pub(in crate::handler) fn is_cancelled(&self) -> bool {
+        *self.cancelled.borrow()
+    }
+
+    pub(in crate::handler) fn mark_wait_cancelled(&self) {
+        self.wait_cancelled.store(true, Ordering::SeqCst);
+    }
+
+    fn action(&self) -> ControlQueueEofAction {
+        if self.wait_cancelled.load(Ordering::SeqCst) {
+            ControlQueueEofAction::StopFrame
+        } else {
+            ControlQueueEofAction::Continue
+        }
+    }
+
+    pub(in crate::handler) async fn cancelled(&self) {
+        let mut receiver = self.cancelled.subscribe();
+        if *receiver.borrow_and_update() {
+            return;
+        }
+        let _ = receiver.wait_for(|cancelled| *cancelled).await;
+    }
 }
 
 pub(crate) async fn with_control_queue_identity<T, F>(
@@ -94,6 +155,18 @@ where
     CONTROL_QUEUE_IDENTITY.scope(identity, future).await
 }
 
+pub(crate) async fn with_control_queue_eof_cancellation<T, F>(
+    cancellation: ControlQueueEofCancellation,
+    future: F,
+) -> T
+where
+    F: Future<Output = T>,
+{
+    CONTROL_QUEUE_EOF_CANCELLATION
+        .scope(cancellation, future)
+        .await
+}
+
 pub(in crate::handler) fn current_control_queue_identity(
     requester_pid: u32,
 ) -> Option<ControlClientIdentity> {
@@ -101,6 +174,33 @@ pub(in crate::handler) fn current_control_queue_identity(
         .try_with(|identity| (identity.requester_pid() == requester_pid).then_some(*identity))
         .ok()
         .flatten()
+}
+
+pub(in crate::handler) fn current_control_queue_eof_cancellation(
+) -> Option<ControlQueueEofCancellation> {
+    let identity = CONTROL_QUEUE_IDENTITY.try_with(|identity| *identity).ok()?;
+    CONTROL_QUEUE_EOF_CANCELLATION
+        .try_with(|cancellation| (cancellation.identity == identity).then(|| cancellation.clone()))
+        .ok()
+        .flatten()
+}
+
+pub(in crate::handler) fn control_queue_eof_action(
+    identity: Option<ControlClientIdentity>,
+) -> ControlQueueEofAction {
+    let identity = identity.or_else(|| CONTROL_QUEUE_IDENTITY.try_with(|identity| *identity).ok());
+    let Some(identity) = identity else {
+        return ControlQueueEofAction::Continue;
+    };
+    CONTROL_QUEUE_EOF_CANCELLATION
+        .try_with(|cancellation| {
+            if cancellation.identity == identity {
+                cancellation.action()
+            } else {
+                ControlQueueEofAction::Continue
+            }
+        })
+        .unwrap_or(ControlQueueEofAction::Continue)
 }
 
 impl RequestHandler {
@@ -132,36 +232,84 @@ impl RequestHandler {
         upgrade: ControlModeUpgrade,
         registration: ControlRegistration,
     ) -> u64 {
-        let mut active_control = self.active_control.lock().await;
-        let control_id = active_control.next_id;
-        active_control.next_id += 1;
-        if let Some(previous) = active_control.by_pid.insert(
-            requester_pid,
-            ActiveControl {
-                id: control_id,
-                session_name: None,
-                session_id: None,
-                last_session: None,
-                last_session_id: None,
-                flags: ControlClientFlags::default(),
-                uid: registration.uid,
-                user: registration.user,
-                can_write: registration.can_write,
-                terminal_context: upgrade.terminal_context,
-                event_tx: registration.event_tx,
-                closing: registration.closing,
-            },
-        ) {
-            previous.closing.store(true, Ordering::SeqCst);
-            let _ = try_send_control_event(&previous, ControlServerEvent::Exit(None));
-        }
-        drop(active_control);
+        let control_id = loop {
+            let mut active_control = self.active_control.lock().await;
+            let drain_finished = active_control
+                .by_pid
+                .get(&requester_pid)
+                .filter(|active| active.queue_draining)
+                .map(|active| active.queue_drain_finished.subscribe());
+            if let Some(mut drain_finished) = drain_finished {
+                drop(active_control);
+                let _ = drain_finished.wait_for(|finished| *finished).await;
+                continue;
+            }
+
+            let control_id = active_control.next_id;
+            active_control.next_id += 1;
+            let (queue_drain_finished, _queue_drain_pending) = watch::channel(false);
+            if let Some(previous) = active_control.by_pid.insert(
+                requester_pid,
+                ActiveControl {
+                    id: control_id,
+                    session_name: None,
+                    session_id: None,
+                    last_session: None,
+                    last_session_id: None,
+                    flags: ControlClientFlags::default(),
+                    uid: registration.uid,
+                    user: registration.user,
+                    can_write: registration.can_write,
+                    terminal_context: upgrade.terminal_context,
+                    event_tx: registration.event_tx,
+                    closing: registration.closing,
+                    queue_draining: false,
+                    queue_drain_finished,
+                },
+            ) {
+                previous.closing.store(true, Ordering::SeqCst);
+                let _ = try_send_control_event(&previous, ControlServerEvent::Exit(None));
+            }
+            break control_id;
+        };
 
         for line in self.take_startup_config_error_notifications().await {
             self.send_control_notification_to(requester_pid, line).await;
         }
 
         control_id
+    }
+
+    pub(crate) async fn begin_control_queue_drain(
+        &self,
+        identity: ControlClientIdentity,
+    ) -> ControlQueueDrainLease {
+        let mut active_control = self.active_control.lock().await;
+        let Some(active) = active_control.by_pid.get_mut(&identity.requester_pid()) else {
+            return ControlQueueDrainLease::Unavailable;
+        };
+        if active.id != identity.control_id() {
+            return ControlQueueDrainLease::Unavailable;
+        }
+        // The active frame may itself have marked the control client closing
+        // immediately before EOF (for example by emitting Exit). Its exact
+        // registration still owns all already-accepted frames until the
+        // drain observes that Exit and stops.
+        active.queue_draining = true;
+        ControlQueueDrainLease::Acquired
+    }
+
+    pub(crate) async fn control_queue_identity_is_open(
+        &self,
+        identity: ControlClientIdentity,
+    ) -> bool {
+        let active_control = self.active_control.lock().await;
+        active_control
+            .by_pid
+            .get(&identity.requester_pid())
+            .is_some_and(|active| {
+                active.id == identity.control_id() && !active.closing.load(Ordering::SeqCst)
+            })
     }
 
     pub(crate) async fn finish_control(&self, requester_pid: u32, control_id: u64) {
@@ -175,7 +323,10 @@ impl RequestHandler {
                 active_control
                     .by_pid
                     .remove(&requester_pid)
-                    .and_then(|active| active.session_name.zip(active.session_id))
+                    .and_then(|active| {
+                        active.queue_drain_finished.send_replace(true);
+                        active.session_name.zip(active.session_id)
+                    })
             } else {
                 None
             }

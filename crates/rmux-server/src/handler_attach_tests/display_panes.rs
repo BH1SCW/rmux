@@ -322,14 +322,18 @@ async fn display_panes_bounds_unterminated_sgr_mouse_without_pane_leak() {
         "prefix q should enter display-panes, got {overlay:?}"
     );
 
-    let partial = oversized_unterminated_sgr_mouse_input();
-    let result = handler
+    let partial = bounded_unterminated_sgr_mouse_input();
+    let forwarded = handler
         .handle_attached_live_input_inner(requester_pid, &mut pending_input, &partial)
-        .await;
-    assert_partial_control_bound(result, "display-panes prompt input");
+        .await
+        .expect("bounded invalid display-panes mouse input is consumed");
+    assert!(
+        !forwarded,
+        "invalid display-panes mouse input must not reach pane IO"
+    );
     assert!(
         pending_input.is_empty(),
-        "overflowing display-panes partial input should be cleared after rejection"
+        "overflowing display-panes input should be consumed at the syntax bound"
     );
     assert_eq!(
         capture_pane_print(&handler, target.clone()).await,
@@ -340,7 +344,7 @@ async fn display_panes_bounds_unterminated_sgr_mouse_without_pane_leak() {
     let recovered = handler
         .handle_attached_live_input_inner(requester_pid, &mut pending_input, b"\x1b")
         .await
-        .expect("escape should still close display-panes after partial-input rejection");
+        .expect("escape should still close display-panes after the bounded discard");
     assert!(
         !recovered,
         "display-panes escape must not be forwarded to pane IO"

@@ -294,7 +294,7 @@ impl RequestHandler {
                     MouseDecode::Discard { size } => {
                         offset += size;
                     }
-                    MouseDecode::Partial => {
+                    MouseDecode::Partial | MouseDecode::Overlong => {
                         pending_input.drain(..offset);
                         retain_partial_attached_control_input("mode-tree mouse", pending_input)?;
                         return Ok(None);
@@ -633,6 +633,52 @@ impl RequestHandler {
         if self.attached_client_input_is_read_only(attach_pid).await? {
             pending_input.clear();
             return Ok(false);
+        }
+
+        // An unterminated SGR mouse field that has already overflowed `u16`
+        // can never become a valid event. Forwarding its CSI bytes on timeout
+        // would merely move the incomplete control sequence into the pane's
+        // terminal parser, where it could consume otherwise ordinary input.
+        // Discard it before mode-specific Escape handling so prompts,
+        // overlays, mode trees, copy mode, and the live pane agree.
+        if matches!(decode_mouse(pending_input, None), MouseDecode::Overlong) {
+            pending_input.clear();
+            return Ok(false);
+        }
+
+        if let Some(body) = bracketed_paste::neutralize_timed_out_bracketed_paste(pending_input) {
+            pending_input.clear();
+            if body.is_empty() {
+                return Ok(false);
+            }
+            let completed_paste = bracketed_paste::encode_bracketed_paste_for_mode(&body, true);
+            return self
+                .handle_attached_live_input_inner(attach_pid, pending_input, &completed_paste)
+                .await;
+        }
+
+        if pending_input.first() == Some(&b'\x1b') && self.prompt_active(attach_pid).await {
+            pending_input.drain(..1);
+            let mut deferred_refresh = false;
+            self.handle_prompt_event_deferred_refresh(
+                attach_pid,
+                PromptInputEvent::Escape,
+                &mut deferred_refresh,
+            )
+            .await
+            .map_err(io_other)?;
+            if deferred_refresh && self.prompt_active(attach_pid).await {
+                self.flush_attached_prompt_refresh(attach_pid)
+                    .await
+                    .map_err(io_other)?;
+            }
+            return if pending_input.is_empty() {
+                Ok(false)
+            } else {
+                let remaining = std::mem::take(pending_input);
+                self.handle_attached_live_input_inner(attach_pid, pending_input, &remaining)
+                    .await
+            };
         }
 
         if pending_input.first() == Some(&b'\x1b') && self.overlay_active(attach_pid).await {

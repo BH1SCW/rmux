@@ -50,6 +50,8 @@ mod mode_tree_support;
 mod option_support;
 #[path = "handler_overlay.rs"]
 mod overlay_support;
+#[path = "handler/pane_output_subscription_rekeys.rs"]
+mod pane_output_subscription_rekeys;
 #[path = "handler_pane_state.rs"]
 mod pane_state_support;
 #[path = "handler_pane.rs"]
@@ -128,7 +130,8 @@ pub(in crate::handler) use client_runtime_support::{
 };
 use control_support::ActiveControlState;
 pub(crate) use control_support::{
-    with_control_queue_identity, ControlClientIdentity, ControlRegistration,
+    with_control_queue_eof_cancellation, with_control_queue_identity, ControlClientIdentity,
+    ControlQueueDrainLease, ControlQueueEofCancellation, ControlRegistration,
 };
 use exited_output_support::RetainedExitedPaneOutputs;
 pub(in crate::handler) use hook_identity_support::{
@@ -146,6 +149,9 @@ pub(crate) use lifecycle_support::{
     DeferredLifecycleEvent, LifecycleDispatchItem, QueuedLifecycleEvent,
 };
 use option_support::option_value_u32;
+pub(in crate::handler) use pane_output_subscription_rekeys::{
+    PaneOutputSubscriptionKeySnapshot, PaneOutputSubscriptionReconciliation,
+};
 use pane_support::PaneSnapshotRevisionRegistry;
 use session_lease_support::SessionLeaseStore;
 use subscription_support::OutputSubscriptionState;

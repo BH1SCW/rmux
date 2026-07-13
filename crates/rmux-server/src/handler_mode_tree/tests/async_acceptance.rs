@@ -135,6 +135,17 @@ async fn choose_buffer_delete_does_not_fall_back_after_all_tags_go_stale() {
     let state = handler.state.lock().await;
     assert_eq!(state.buffers.get("stale"), Some(&b"replacement"[..]));
     assert_eq!(state.buffers.get("keep"), Some(&b"safe"[..]));
+    drop(state);
+    assert!(
+        handler
+            .active_attach
+            .lock()
+            .await
+            .by_pid
+            .get(&attach_pid)
+            .is_some_and(|active| active.mode_tree.is_some()),
+        "stale identity keeps choose-buffer open for explicit review"
+    );
 }
 
 #[tokio::test]
@@ -161,6 +172,17 @@ async fn choose_buffer_paste_delete_does_not_fall_back_after_selection_goes_stal
     let state = handler.state.lock().await;
     assert_eq!(state.buffers.get("stale"), Some(&b"replacement"[..]));
     assert_eq!(state.buffers.get("keep"), Some(&b"safe"[..]));
+    drop(state);
+    assert!(
+        handler
+            .active_attach
+            .lock()
+            .await
+            .by_pid
+            .get(&attach_pid)
+            .is_some_and(|active| active.mode_tree.is_some()),
+        "stale ordered paste keeps choose-buffer open for explicit review"
+    );
 }
 
 #[tokio::test]
@@ -510,6 +532,73 @@ async fn choose_tree_stale_session_action_fails_closed_after_name_reuse() {
             .session(&alpha)
             .map(rmux_core::Session::id),
         Some(replacement_session_id)
+    );
+}
+
+#[tokio::test]
+async fn choose_tree_tagged_kill_skips_stale_identity_and_finishes_live_batch() {
+    let handler = RequestHandler::new();
+    let stale_name = SessionName::new("a-choose-tree-stale-batch").expect("valid session");
+    let live_name = SessionName::new("z-choose-tree-live-batch").expect("valid session");
+    create_mode_tree_test_session(&handler, &stale_name).await;
+    create_mode_tree_test_session(&handler, &live_name).await;
+    let (stale_id, live_id) = {
+        let state = handler.state.lock().await;
+        (
+            state
+                .sessions
+                .session(&stale_name)
+                .expect("stale target exists")
+                .id(),
+            state
+                .sessions
+                .session(&live_name)
+                .expect("live target exists")
+                .id(),
+        )
+    };
+    let stale_action = ModeTreeAction::session_tree_target(stale_name.clone(), stale_id);
+    let live_action = ModeTreeAction::session_tree_target(live_name.clone(), live_id);
+
+    assert!(matches!(
+        handler
+            .handle(Request::KillSession(rmux_proto::KillSessionRequest {
+                target: stale_name.clone(),
+                kill_all_except_target: false,
+                clear_alerts: false,
+                kill_group: false,
+            }))
+            .await,
+        Response::KillSession(_)
+    ));
+    create_mode_tree_test_session(&handler, &stale_name).await;
+    let replacement_id = handler
+        .state
+        .lock()
+        .await
+        .sessions
+        .session(&stale_name)
+        .expect("replacement session exists")
+        .id();
+    assert_ne!(replacement_id, stale_id);
+
+    handler
+        .perform_tree_kill_tagged_actions(std::process::id(), vec![stale_action, live_action])
+        .await
+        .expect("stale tagged target is skipped without aborting the live batch");
+
+    let state = handler.state.lock().await;
+    assert_eq!(
+        state
+            .sessions
+            .session(&stale_name)
+            .map(rmux_core::Session::id),
+        Some(replacement_id),
+        "the replacement behind the stale identity must survive"
+    );
+    assert!(
+        state.sessions.session(&live_name).is_none(),
+        "the later live tagged target must still be processed"
     );
 }
 

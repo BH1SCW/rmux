@@ -74,29 +74,52 @@ pub(super) fn decode_bracketed_paste_after_append(
 /// `ESC[200~` if the middle marker is removed in isolation) are also
 /// eliminated.
 pub(in crate::handler) fn strip_bracketed_paste_markers(input: &[u8]) -> Vec<u8> {
-    let mut current = input.to_vec();
-    loop {
-        let mut out = Vec::with_capacity(current.len());
-        let mut index = 0;
-        let mut removed = false;
-        while index < current.len() {
-            let rest = &current[index..];
-            if rest.starts_with(BRACKETED_PASTE_START) {
-                index += BRACKETED_PASTE_START.len();
-                removed = true;
-            } else if rest.starts_with(BRACKETED_PASTE_END) {
-                index += BRACKETED_PASTE_END.len();
-                removed = true;
+    let mut out = Vec::with_capacity(input.len());
+    for &byte in input {
+        out.push(byte);
+        loop {
+            let marker_len = if out.ends_with(BRACKETED_PASTE_START) {
+                Some(BRACKETED_PASTE_START.len())
+            } else if out.ends_with(BRACKETED_PASTE_END) {
+                Some(BRACKETED_PASTE_END.len())
             } else {
-                out.push(current[index]);
-                index += 1;
+                None
+            };
+            let Some(marker_len) = marker_len else {
+                break;
+            };
+            out.truncate(out.len() - marker_len);
+        }
+    }
+    out
+}
+
+pub(super) fn neutralize_timed_out_bracketed_paste(input: &[u8]) -> Option<Vec<u8>> {
+    input.starts_with(BRACKETED_PASTE_START).then(|| {
+        let mut body = strip_bracketed_paste_markers(input);
+        // The timeout proves this was already inside a bracketed paste, so a
+        // trailing proper prefix of either protocol marker is not user text:
+        // it is a delimiter fragment cut by the idle deadline. Remove the
+        // longest suffix repeatedly. Keeping even a lone trailing ESC would
+        // move an incomplete CSI/APC into a non-bracketed child parser when
+        // the sanitized body is forwarded.
+        while let Some(suffix_len) = longest_partial_marker_suffix(&body) {
+            body.truncate(body.len() - suffix_len);
+        }
+        body
+    })
+}
+
+fn longest_partial_marker_suffix(input: &[u8]) -> Option<usize> {
+    let mut longest = None;
+    for marker in [BRACKETED_PASTE_START, BRACKETED_PASTE_END] {
+        for prefix_len in 1..marker.len() {
+            if input.ends_with(&marker[..prefix_len]) {
+                longest = Some(longest.map_or(prefix_len, |found: usize| found.max(prefix_len)));
             }
         }
-        if !removed {
-            return out;
-        }
-        current = out;
     }
+    longest
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -109,7 +132,8 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 mod tests {
     use super::{
         decode_bracketed_paste, decode_bracketed_paste_after_append,
-        encode_bracketed_paste_for_mode, strip_bracketed_paste_markers, BracketedPasteDecode,
+        encode_bracketed_paste_for_mode, neutralize_timed_out_bracketed_paste,
+        strip_bracketed_paste_markers, BracketedPasteDecode,
     };
 
     #[test]
@@ -245,6 +269,34 @@ mod tests {
         assert_eq!(
             strip_bracketed_paste_markers(b"\x1b[200~a\x03b\x1b[201~"),
             b"a\x03b".to_vec()
+        );
+    }
+
+    #[test]
+    fn timed_out_paste_drops_every_partial_marker_suffix() {
+        for suffix in [
+            b"\x1b".as_slice(),
+            b"\x1b[".as_slice(),
+            b"\x1b[2".as_slice(),
+            b"\x1b[20".as_slice(),
+            b"\x1b[200".as_slice(),
+            b"\x1b[201".as_slice(),
+        ] {
+            let mut retained = b"\x1b[200~body".to_vec();
+            retained.extend_from_slice(suffix);
+            assert_eq!(
+                neutralize_timed_out_bracketed_paste(&retained),
+                Some(b"body".to_vec()),
+                "cut marker suffix {suffix:?} must not escape into the pane"
+            );
+        }
+    }
+
+    #[test]
+    fn timed_out_paste_stabilizes_repeated_partial_suffixes() {
+        assert_eq!(
+            neutralize_timed_out_bracketed_paste(b"\x1b[200~body\x1b[20\x1b["),
+            Some(b"body".to_vec())
         );
     }
 }

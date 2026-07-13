@@ -64,7 +64,7 @@ use deferred_passthrough::{
 use exit_log::{record_attach_error, record_attach_exit, AttachExitReason};
 pub(crate) use live_render::LivePaneRender;
 #[cfg(any(unix, windows))]
-use pending_escape::{is_pending_escape, PendingEscapeFlush};
+use pending_escape::PendingEscapeFlush;
 #[cfg(any(unix, windows))]
 use persistent_overlay::{
     accept_persistent_overlay_state, advance_persistent_overlay_state, clear_then_base_frame,
@@ -1629,11 +1629,23 @@ async fn sync_pending_escape_flush(
     live_input: &LiveAttachInputContext,
     pending_input: &[u8],
 ) {
-    if !is_pending_escape(pending_input) {
+    if pending_input.is_empty() {
         pending_escape_flush.clear();
         return;
     }
     let escape_time = live_input.handler.attached_escape_time().await;
+    sync_pending_escape_flush_with_escape_time(pending_escape_flush, pending_input, escape_time);
+}
+
+#[cfg(any(unix, windows))]
+fn sync_pending_escape_flush_with_escape_time(
+    pending_escape_flush: &mut PendingEscapeFlush,
+    pending_input: &[u8],
+    escape_time: Duration,
+) {
+    // `PendingEscapeFlush` owns the retained-input grammar. Keeping the
+    // classifier out of this wrapper prevents the decoder/timer split-brain
+    // that previously dropped APC and numeric CSI deadlines here.
     pending_escape_flush.sync(pending_input, escape_time);
 }
 
@@ -1656,7 +1668,7 @@ async fn process_attach_socket_messages(
         stream,
         live_input,
         Some(current_target),
-        pending_input,
+        PendingAttachInputState::new(pending_input, pending_escape_flush),
         active_emit_cache,
         locked,
     )
@@ -1686,10 +1698,11 @@ async fn process_socket_messages(
     stream: &AttachTransport,
     live_input: &LiveAttachInputContext,
     mut current_target: Option<&mut types::OpenAttachTarget>,
-    pending_input: &mut Vec<u8>,
+    mut pending_input: PendingAttachInputState<'_>,
     active_emit_cache: &mut Option<(u64, rmux_proto::WindowTarget)>,
     locked: &mut bool,
 ) -> io::Result<bool> {
+    let (pending_input, pending_escape_flush) = pending_input.parts_mut();
     let mut forwarded_to_pane = false;
     let mut data_scratch = [0_u8; ATTACH_INPUT_STACK_PAYLOAD];
     loop {
@@ -1697,6 +1710,7 @@ async fn process_socket_messages(
             .next_data_payload_into(&mut data_scratch)
             .map_err(invalid_attach_message)?
         {
+            let retained_before = pending_input.len();
             forwarded_to_pane |= process_attach_data_payload(
                 live_input,
                 stream,
@@ -1707,6 +1721,11 @@ async fn process_socket_messages(
                 bytes,
             )
             .await?;
+            pending_escape_flush.observe_input_dispatch(
+                retained_before,
+                bytes.len(),
+                pending_input.len(),
+            );
         }
 
         let Some(message) = decoder.next_message().map_err(invalid_attach_message)? else {
@@ -1714,6 +1733,7 @@ async fn process_socket_messages(
         };
         match message {
             AttachMessage::Data(bytes) => {
+                let retained_before = pending_input.len();
                 forwarded_to_pane |= process_attach_data_payload(
                     live_input,
                     stream,
@@ -1724,8 +1744,15 @@ async fn process_socket_messages(
                     &bytes,
                 )
                 .await?;
+                pending_escape_flush.observe_input_dispatch(
+                    retained_before,
+                    bytes.len(),
+                    pending_input.len(),
+                );
             }
             AttachMessage::Keystroke(keystroke) => {
+                let retained_before = pending_input.len();
+                let appended = keystroke.bytes().len();
                 let keystroke_forwarded_to_pane = if *locked {
                     pending_input.clear();
                     false
@@ -1740,6 +1767,11 @@ async fn process_socket_messages(
                         )
                         .await?
                 };
+                pending_escape_flush.observe_input_dispatch(
+                    retained_before,
+                    appended,
+                    pending_input.len(),
+                );
                 forwarded_to_pane |= keystroke_forwarded_to_pane;
                 let response = live_input
                     .handler

@@ -42,6 +42,47 @@ fn temp_dir(label: &str) -> PathBuf {
     path
 }
 
+#[test]
+#[cfg(unix)]
+fn changelog_checker_rejects_unversioned_tmux_claim_without_test_link() {
+    let root = temp_dir("changelog-tmux-claim");
+    let changelog = root.join("CHANGELOG.md");
+    let required_sections = "## 0.9.0\n\n- Matches tmux queued attach sequencing.\n\n## 0.8.0\n\n## 0.7.1\n\n## 0.7.0\n";
+    fs::write(&changelog, required_sections).expect("write changelog fixture");
+    let changelog_arg = changelog.to_string_lossy().into_owned();
+
+    let rejected = run("scripts/check-changelog-release.py", &[&changelog_arg]);
+    assert!(!rejected.status.success(), "{}", stdout(&rejected));
+    assert!(
+        stderr(&rejected).contains("tmux compatibility claim lacks a fixture/test link"),
+        "{}",
+        stderr(&rejected)
+    );
+
+    let linked = required_sections.replace(
+        "Matches tmux queued attach sequencing.",
+        "Matches tmux queued attach sequencing, backed by [tests](tests/cli_attach_flow.rs).",
+    );
+    fs::write(&changelog, linked).expect("write linked changelog fixture");
+    let accepted = run("scripts/check-changelog-release.py", &[&changelog_arg]);
+    assert!(accepted.status.success(), "{}", stderr(&accepted));
+
+    fs::remove_dir_all(root).expect("remove changelog fixture");
+}
+
+#[test]
+fn release_runbook_retains_non_bypassable_rc_tag_provenance() {
+    let releasing = include_str!("../RELEASING.md");
+    let release_identity = include_str!("../scripts/release-identity.sh");
+    let protection = include_str!("../scripts/verify-release-tag-protection.sh");
+
+    assert!(releasing.contains("Retain the protected RC tag"));
+    assert!(!releasing.contains("Delete the disposable RC tag"));
+    assert!(release_identity.contains("immutable stable or RC tag"));
+    assert!(!release_identity.contains("disposable RC tag"));
+    assert!(protection.contains("bypass_actors"));
+}
+
 #[cfg(unix)]
 fn run_release_ref_fixture(
     fake_bin: &Path,

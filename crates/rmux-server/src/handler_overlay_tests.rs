@@ -3,6 +3,7 @@ use super::super::{
     RequestHandler,
 };
 use super::session_name;
+use crate::input_keys::MAX_SGR_MOUSE_FRAME_BYTES;
 use crate::mouse::{layout_for_session, StatusRangeType};
 use crate::pane_io::AttachControl;
 use rmux_proto::{
@@ -387,21 +388,43 @@ async fn display_menu_unterminated_sgr_mouse_input_is_bounded() {
     .await;
     let _ = next_overlay_frame(&mut control_rx).await;
 
+    let mut malformed = b"\x1b[<".to_vec();
+    malformed.resize(MAX_SGR_MOUSE_FRAME_BYTES, b'9');
+    malformed.push(b'\r');
     let mut pending_input = Vec::new();
     handler
-        .handle_attached_live_input(requester_pid, &mut pending_input, b"\x1b[<")
+        .handle_attached_live_input(requester_pid, &mut pending_input, &malformed)
         .await
-        .expect("partial menu mouse is retained");
-    assert_eq!(pending_input, b"\x1b[<");
-
-    let overflow = vec![b'9'; DEFAULT_MAX_FRAME_LENGTH - pending_input.len() + 1];
-    let err = handler
-        .handle_attached_live_input(requester_pid, &mut pending_input, &overflow)
-        .await
-        .expect_err("unterminated menu mouse should be bounded");
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-    assert!(err.to_string().contains("menu overlay mouse"));
+        .expect("bounded malformed menu mouse is discarded as one batch");
     assert!(pending_input.is_empty());
+
+    {
+        let active_attach = handler.active_attach.lock().await;
+        let active = active_attach
+            .by_pid
+            .get(&requester_pid)
+            .expect("attached client");
+        assert!(
+            matches!(active.overlay.as_ref(), Some(ClientOverlayState::Menu(_))),
+            "the same-batch Enter tail must not choose a menu item"
+        );
+    }
+
+    handler
+        .handle_attached_live_input(requester_pid, &mut pending_input, b"\x1b")
+        .await
+        .expect("a later Escape is retained for its ambiguity deadline");
+    handler
+        .flush_attached_pending_escape_input(requester_pid, &mut pending_input)
+        .await
+        .expect("the later Escape still closes the menu at its deadline");
+    assert!(pending_input.is_empty());
+    let active_attach = handler.active_attach.lock().await;
+    let active = active_attach
+        .by_pid
+        .get(&requester_pid)
+        .expect("attached client");
+    assert!(active.overlay.is_none());
 }
 
 #[tokio::test]

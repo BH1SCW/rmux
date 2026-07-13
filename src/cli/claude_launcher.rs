@@ -302,6 +302,30 @@ fn should_launch_attached() -> bool {
     env::var_os(DIRECT_LAUNCH_ENV).is_none() && io::stdin().is_terminal()
 }
 
+#[cfg(any(unix, windows))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectLaunchNotice {
+    NonTerminal,
+    MsysPty,
+}
+
+#[cfg(any(unix, windows))]
+fn direct_launch_notice(
+    direct_launch_requested: bool,
+    stderr_is_terminal: bool,
+    stdin_is_msys_pty: bool,
+    stderr_is_msys_pty: bool,
+) -> Option<DirectLaunchNotice> {
+    if direct_launch_requested || (!stderr_is_terminal && !stderr_is_msys_pty) {
+        return None;
+    }
+    Some(if stdin_is_msys_pty {
+        DirectLaunchNotice::MsysPty
+    } else {
+        DirectLaunchNotice::NonTerminal
+    })
+}
+
 /// Explains a fall-through to the direct launch path when the user did not
 /// ask for it. Claude's interactive UI needs a terminal; reaching this point
 /// means stdin was not recognized as one (issue #77: Git Bash/mintty ptys,
@@ -309,43 +333,59 @@ fn should_launch_attached() -> bool {
 /// "rmux claude does nothing".
 #[cfg(any(unix, windows))]
 fn report_unrequested_direct_launch() {
-    if env::var_os(DIRECT_LAUNCH_ENV).is_some() {
-        return;
-    }
     #[cfg(windows)]
-    if stdin_is_msys_pty() {
-        eprintln!(
+    let stdin_is_msys_pty = stdin_is_msys_pty();
+    #[cfg(windows)]
+    let stderr_is_msys_pty = stderr_is_msys_pty();
+    #[cfg(not(windows))]
+    let stdin_is_msys_pty = false;
+    #[cfg(not(windows))]
+    let stderr_is_msys_pty = false;
+    let notice = direct_launch_notice(
+        env::var_os(DIRECT_LAUNCH_ENV).is_some(),
+        io::stderr().is_terminal(),
+        stdin_is_msys_pty,
+        stderr_is_msys_pty,
+    );
+    match notice {
+        Some(DirectLaunchNotice::MsysPty) => eprintln!(
             "rmux claude: stdin is a Git Bash / MSYS pty, not a Windows console; \
              the interactive claude UI cannot attach here. Run `rmux claude` from \
              Windows Terminal, PowerShell, or cmd.exe (or prefix with `winpty`); \
              set {DIRECT_LAUNCH_ENV}=1 to launch claude directly without a terminal."
-        );
-        return;
-    }
-    // Only address a human: scripted pipelines redirect stderr too, and a
-    // deliberate scripted direct launch should stay quiet without requiring
-    // the opt-in variable.
-    if io::stderr().is_terminal() {
-        eprintln!(
+        ),
+        Some(DirectLaunchNotice::NonTerminal) => eprintln!(
             "rmux claude: stdin is not a terminal, so the interactive UI is skipped \
              and claude is launched directly; run from a terminal, or set \
              {DIRECT_LAUNCH_ENV}=1 to make the direct launch explicit."
-        );
+        ),
+        None => {}
     }
 }
 
-/// Recognizes MSYS/Cygwin pseudo-terminals (the stdin Git Bash and mintty
-/// provide): named pipes called `\msys-<hex>-ptyN-{from,to}-master` or the
-/// `cygwin-` equivalent. Mirrors the detection git itself uses.
 #[cfg(windows)]
 fn stdin_is_msys_pty() -> bool {
     use std::os::windows::io::AsRawHandle;
 
+    handle_is_msys_pty(io::stdin().as_raw_handle())
+}
+
+#[cfg(windows)]
+fn stderr_is_msys_pty() -> bool {
+    use std::os::windows::io::AsRawHandle;
+
+    handle_is_msys_pty(io::stderr().as_raw_handle())
+}
+
+/// Recognizes MSYS/Cygwin pseudo-terminals (the stdio handles Git Bash and
+/// mintty provide): named pipes called `\msys-<hex>-ptyN-{from,to}-master` or
+/// the `cygwin-` equivalent. Mirrors the detection git itself uses.
+#[cfg(windows)]
+fn handle_is_msys_pty(handle: std::os::windows::io::RawHandle) -> bool {
     use windows_sys::Win32::Storage::FileSystem::{FileNameInfo, GetFileInformationByHandleEx};
 
     // FILE_NAME_INFO: a u32 byte length followed by the UTF-16 name.
     let mut buffer = [0u8; 1024];
-    let handle = io::stdin().as_raw_handle();
     let ok = unsafe {
         GetFileInformationByHandleEx(
             handle,
@@ -1588,7 +1628,9 @@ mod tests {
         install_windows_tmux_shim_in_dir, resolve_windows_program,
         stale_windows_claude_temp_dir_pid, windows_full_helper_candidates,
     };
-    use super::{parse_invocation, path_with_shim_first_from};
+    use super::{
+        direct_launch_notice, parse_invocation, path_with_shim_first_from, DirectLaunchNotice,
+    };
     use std::env;
     use std::ffi::OsString;
     #[cfg(any(unix, windows))]
@@ -1599,6 +1641,25 @@ mod tests {
 
     #[cfg(windows)]
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn unrequested_direct_launch_notice_distinguishes_human_stderr_from_redirects() {
+        assert_eq!(direct_launch_notice(false, false, false, false), None);
+        assert_eq!(
+            direct_launch_notice(false, false, true, true),
+            Some(DirectLaunchNotice::MsysPty)
+        );
+        assert_eq!(direct_launch_notice(false, false, true, false), None);
+        assert_eq!(
+            direct_launch_notice(false, false, false, true),
+            Some(DirectLaunchNotice::NonTerminal)
+        );
+        assert_eq!(
+            direct_launch_notice(false, true, true, false),
+            Some(DirectLaunchNotice::MsysPty)
+        );
+        assert_eq!(direct_launch_notice(true, true, true, true), None);
+    }
 
     #[cfg(windows)]
     #[test]

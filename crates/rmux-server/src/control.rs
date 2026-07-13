@@ -3,9 +3,10 @@ pub(crate) use crate::control_mode::ControlModeUpgrade;
 #[cfg(any(unix, windows))]
 use crate::daemon::ShutdownHandle;
 #[cfg(any(unix, windows))]
-use crate::handler::{with_control_queue_identity, ControlClientIdentity, RequestHandler};
-#[cfg(any(unix, windows))]
-use rmux_core::command_parser::{CommandArgument, ParsedCommand, ParsedCommands};
+use crate::handler::{
+    with_control_queue_eof_cancellation, with_control_queue_identity, ControlClientIdentity,
+    ControlQueueDrainLease, ControlQueueEofCancellation, RequestHandler,
+};
 #[cfg(any(unix, windows))]
 use rmux_ipc::LocalStream;
 use rmux_proto::SessionName;
@@ -21,10 +22,14 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(unix, windows))]
 use std::sync::Arc;
+#[cfg(all(test, unix))]
+use std::sync::{Mutex as StdMutex, OnceLock};
 #[cfg(any(unix, windows))]
 use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(any(unix, windows))]
-use tokio::io::{AsyncReadExt, WriteHalf};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, WriteHalf};
+#[cfg(all(test, unix))]
+use tokio::sync::Notify;
 #[cfg(any(unix, windows))]
 use tokio::sync::{mpsc, watch};
 #[cfg(any(unix, windows))]
@@ -208,6 +213,7 @@ async fn forward_control_inner(
     let mut paused_panes = HashSet::new();
     let mut deferred_server_events = DeferredServerEvents::default();
     let mut input_closed = false;
+    let mut eof_queue_lease = None;
     #[cfg(windows)]
     if consume_control_eof_marker(
         &mut input_buffer,
@@ -215,6 +221,7 @@ async fn forward_control_inner(
         &mut queued_input_bytes,
     ) {
         input_closed = true;
+        acquire_control_eof_queue_lease(&mut eof_queue_lease, &handler, control_identity).await;
     }
     let mut session_name: Option<SessionName> = handler.control_session_name(requester_pid).await;
     let mut flags: ControlClientFlags = handler
@@ -308,6 +315,8 @@ async fn forward_control_inner(
             #[cfg(windows)]
             if line == CONTROL_STDIN_EOF_MARKER {
                 input_closed = true;
+                acquire_control_eof_queue_lease(&mut eof_queue_lease, &handler, control_identity)
+                    .await;
                 input_buffer.clear();
                 queued_lines.clear();
                 queued_input_bytes = 0;
@@ -341,21 +350,24 @@ async fn forward_control_inner(
                 .and_then(validate_control_command_arguments)
             {
                 Ok(commands) => {
-                    let abort_on_eof = control_commands_abort_on_eof(&commands);
                     let handler = Arc::clone(&handler);
+                    let eof_cancellation = ControlQueueEofCancellation::new(control_identity);
+                    let task_eof_cancellation = eof_cancellation.clone();
                     current_command = Some(ActiveControlCommand {
                         timestamp,
                         command_number: command_frame.number,
                         guard_flag: command_frame.guard_flag,
-                        abort_on_eof,
+                        eof_cancellation,
                         task: Some(tokio::spawn(async move {
-                            handler
-                                .execute_control_commands_identity(
+                            with_control_queue_eof_cancellation(
+                                task_eof_cancellation,
+                                handler.execute_control_commands_identity(
                                     requester_pid,
                                     control_id,
                                     commands,
-                                )
-                                .await
+                                ),
+                            )
+                            .await
                         })),
                     });
                 }
@@ -419,6 +431,12 @@ async fn forward_control_inner(
                 let bytes_read = result?;
                 if bytes_read == 0 {
                     input_closed = true;
+                    acquire_control_eof_queue_lease(
+                        &mut eof_queue_lease,
+                        &handler,
+                        control_identity,
+                    )
+                    .await;
                 } else {
                     append_control_input(
                         &mut input_buffer,
@@ -433,6 +451,12 @@ async fn forward_control_inner(
                         &mut queued_input_bytes,
                     ) {
                         input_closed = true;
+                        acquire_control_eof_queue_lease(
+                            &mut eof_queue_lease,
+                            &handler,
+                            control_identity,
+                        )
+                        .await;
                     }
                 }
             }
@@ -534,20 +558,128 @@ async fn forward_control_inner(
             _ = tokio::task::yield_now(),
                 if input_closed && current_command.is_some() =>
             {
-                close_active_control_command_on_eof(
+                // The transport can close as soon as the active guard has
+                // been terminated, but every complete frame accepted before
+                // EOF still belongs to this exact control registration. Keep
+                // its queue lease until those finite frames have drained.
+                let deferred_exit_reason = deferred_server_events.exit_reason.take();
+                let lease = match eof_queue_lease {
+                    Some(lease) => lease,
+                    None => handler.begin_control_queue_drain(control_identity).await,
+                };
+                // Exit is terminal even when its event was consumed while the
+                // active command was still running. A missing exact
+                // registration or an already-closing lifecycle is terminal
+                // too: the Exit producer may have detached and removed this
+                // control client even when its event channel was full.
+                // Acquire the lease when possible so a same-PID replacement
+                // still waits for the active frame, but never turn its absence
+                // into a product error after the transport has reached EOF.
+                let stop_after_active = deferred_exit_reason.is_some()
+                    || lease == ControlQueueDrainLease::Unavailable
+                    || lifecycle.closing.load(Ordering::SeqCst);
+                let closed = close_active_control_command_on_eof(
                     &mut current_command,
                     &mut output_queue,
                     &mut write_half,
                     flags,
                     &mut paused_panes,
-                    &handler,
-                    &lifecycle.shutdown_handle,
+                    deferred_exit_reason
+                        .as_ref()
+                        .and_then(Option::as_deref),
                 )
-                .await?;
-                return Ok(());
+                .await;
+                let mut drain_context = EofDrainContext {
+                    server_events: &mut server_events,
+                    events_open: true,
+                    handler: &handler,
+                    control_identity,
+                    shutdown: &mut shutdown,
+                    shutdown_handle: &lifecycle.shutdown_handle,
+                };
+                let drain_result = drain_control_queue_after_eof(
+                    closed.task,
+                    &mut queued_lines,
+                    &mut queued_input_bytes,
+                    stop_after_active,
+                    &mut drain_context,
+                )
+                .await;
+                drain_result?;
+                return closed.transport_result;
             }
         }
     }
+}
+
+#[cfg(any(unix, windows))]
+async fn acquire_control_eof_queue_lease(
+    eof_queue_lease: &mut Option<ControlQueueDrainLease>,
+    handler: &RequestHandler,
+    control_identity: ControlClientIdentity,
+) {
+    if eof_queue_lease.is_some() {
+        return;
+    }
+    *eof_queue_lease = Some(handler.begin_control_queue_drain(control_identity).await);
+    #[cfg(all(test, unix))]
+    pause_after_control_eof_queue_lease(control_identity).await;
+}
+
+#[cfg(all(test, unix))]
+struct ControlEofQueueLeasePause {
+    identity: ControlClientIdentity,
+    reached: Notify,
+    release: Notify,
+}
+
+#[cfg(all(test, unix))]
+static CONTROL_EOF_QUEUE_LEASE_PAUSE: OnceLock<StdMutex<Option<Arc<ControlEofQueueLeasePause>>>> =
+    OnceLock::new();
+
+#[cfg(all(test, unix))]
+fn install_control_eof_queue_lease_pause(
+    identity: ControlClientIdentity,
+) -> Arc<ControlEofQueueLeasePause> {
+    let pause = Arc::new(ControlEofQueueLeasePause {
+        identity,
+        reached: Notify::new(),
+        release: Notify::new(),
+    });
+    let mut installed = CONTROL_EOF_QUEUE_LEASE_PAUSE
+        .get_or_init(|| StdMutex::new(None))
+        .lock()
+        .expect("control EOF queue lease pause");
+    assert!(
+        installed.replace(Arc::clone(&pause)).is_none(),
+        "only one control EOF queue lease pause may be installed"
+    );
+    pause
+}
+
+#[cfg(all(test, unix))]
+async fn pause_after_control_eof_queue_lease(identity: ControlClientIdentity) {
+    let pause = {
+        let mut installed = CONTROL_EOF_QUEUE_LEASE_PAUSE
+            .get_or_init(|| StdMutex::new(None))
+            .lock()
+            .expect("control EOF queue lease pause");
+        installed
+            .as_ref()
+            .is_some_and(|pause| pause.identity == identity)
+            .then(|| installed.take())
+            .flatten()
+    };
+    if let Some(pause) = pause {
+        pause.reached.notify_one();
+        pause.release.notified().await;
+    }
+}
+
+#[cfg(any(unix, windows))]
+struct ClosedControlCommand {
+    task: Option<JoinHandle<ControlCommandResult>>,
+    transport_result: io::Result<()>,
 }
 
 #[cfg(any(unix, windows))]
@@ -557,11 +689,13 @@ async fn close_active_control_command_on_eof(
     write_half: &mut WriteHalf<LocalStream>,
     flags: ControlClientFlags,
     paused_panes: &mut HashSet<u32>,
-    handler: &Arc<RequestHandler>,
-    shutdown_handle: &ShutdownHandle,
-) -> io::Result<()> {
+    exit_reason: Option<&str>,
+) -> ClosedControlCommand {
     let Some(mut command) = current_command.take() else {
-        return Ok(());
+        return ClosedControlCommand {
+            task: None,
+            transport_result: Ok(()),
+        };
     };
     output_queue.enqueue_line(
         format_guard_line(
@@ -573,21 +707,154 @@ async fn close_active_control_command_on_eof(
         .into_bytes(),
         false,
     );
-    output_queue.enqueue_line(format_exit_line(None).into_bytes(), false);
-    if !command.abort_on_eof {
-        if let Some(task) = command.task.take() {
-            let handler = Arc::clone(handler);
-            let shutdown_handle = shutdown_handle.clone();
-            tokio::spawn(async move {
+    output_queue.enqueue_line(format_exit_line(exit_reason).into_bytes(), false);
+    command.eof_cancellation.cancel_for_eof();
+    let task = command.task.take();
+    drop(command);
+    let transport_result = async {
+        flush_output_queue(output_queue, write_half, flags, paused_panes).await?;
+        write_half.shutdown().await
+    }
+    .await;
+    ClosedControlCommand {
+        task,
+        transport_result,
+    }
+}
+
+#[cfg(any(unix, windows))]
+struct EofDrainContext<'a> {
+    server_events: &'a mut mpsc::Receiver<ControlServerEvent>,
+    events_open: bool,
+    handler: &'a Arc<RequestHandler>,
+    control_identity: ControlClientIdentity,
+    shutdown: &'a mut watch::Receiver<()>,
+    shutdown_handle: &'a ShutdownHandle,
+}
+
+#[cfg(any(unix, windows))]
+async fn drain_control_queue_after_eof(
+    active_task: Option<JoinHandle<ControlCommandResult>>,
+    queued_lines: &mut VecDeque<String>,
+    queued_input_bytes: &mut usize,
+    stop_after_active: bool,
+    context: &mut EofDrainContext<'_>,
+) -> io::Result<()> {
+    let active_requested_stop = match active_task {
+        Some(task) => drain_control_command_after_eof(task, context).await?,
+        None => context.shutdown.has_changed().unwrap_or(true),
+    };
+    let mut stop = stop_after_active || active_requested_stop;
+
+    while !stop {
+        if context.shutdown.has_changed().unwrap_or(true) {
+            break;
+        }
+        let Some(line) = queued_lines.pop_front() else {
+            break;
+        };
+        *queued_input_bytes = queued_input_bytes.saturating_sub(line.len());
+        #[cfg(windows)]
+        if line == CONTROL_STDIN_EOF_MARKER {
+            break;
+        }
+        if line.is_empty() {
+            break;
+        }
+
+        let commands = match context
+            .handler
+            .parse_control_commands(&line)
+            .await
+            .and_then(validate_control_command_arguments)
+        {
+            Ok(commands) => commands,
+            // The transport has already received its terminal %exit, so a
+            // queued parse error has nowhere to be reported. It behaves like
+            // the live queue: this frame fails without suppressing later
+            // complete frames.
+            Err(_) => continue,
+        };
+        let handler_for_command = Arc::clone(context.handler);
+        let control_identity = context.control_identity;
+        let eof_cancellation = ControlQueueEofCancellation::new(control_identity);
+        eof_cancellation.cancel_for_eof();
+        let task = tokio::spawn(async move {
+            with_control_queue_eof_cancellation(
+                eof_cancellation,
+                handler_for_command.execute_control_commands_identity(
+                    control_identity.requester_pid(),
+                    control_identity.control_id(),
+                    commands,
+                ),
+            )
+            .await
+        });
+        stop = drain_control_command_after_eof(task, context).await?;
+    }
+
+    queued_lines.clear();
+    *queued_input_bytes = 0;
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+async fn drain_control_command_after_eof(
+    mut task: JoinHandle<ControlCommandResult>,
+    context: &mut EofDrainContext<'_>,
+) -> io::Result<bool> {
+    let mut exit_received = false;
+    let result = loop {
+        tokio::select! {
+            biased;
+
+            result = &mut task => break result,
+            result = context.shutdown.changed() => {
+                let _ = result;
+                task.abort();
                 let _ = task.await;
-                if handler.request_shutdown_if_pending() {
-                    shutdown_handle.request_shutdown();
+                return Ok(true);
+            }
+            event = context.server_events.recv(), if context.events_open => {
+                match event {
+                    Some(ControlServerEvent::Exit(_)) => exit_received = true,
+                    Some(_) => {}
+                    None => context.events_open = false,
                 }
-            });
+            }
+        }
+    };
+    let _ = result
+        .map_err(|error| io::Error::other(format!("control command task failed: {error}")))?;
+    // The command result and its terminal Exit event can become ready in the
+    // same scheduler turn. Explicitly drain events emitted before task
+    // completion so a later queued frame cannot run after client exit.
+    while context.events_open {
+        match context.server_events.try_recv() {
+            Ok(ControlServerEvent::Exit(_)) => exit_received = true,
+            Ok(_) => {}
+            Err(mpsc::error::TryRecvError::Empty) => break,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                context.events_open = false;
+            }
         }
     }
-    drop(command);
-    flush_output_queue(output_queue, write_half, flags, paused_panes).await
+    if context.shutdown.has_changed().unwrap_or(true) {
+        return Ok(true);
+    }
+    let shutdown_requested = context.handler.request_shutdown_if_pending();
+    if shutdown_requested {
+        context.shutdown_handle.request_shutdown();
+    }
+    // A terminal action in the command can mark the client closing and remove
+    // its exact registration when the event channel is full. In that case no
+    // Exit reaches this receiver, so revalidate after the task joins rather
+    // than relying on the closing snapshot taken before the active frame.
+    let registration_closed = !context
+        .handler
+        .control_queue_identity_is_open(context.control_identity)
+        .await;
+    Ok(exit_received || shutdown_requested || registration_closed)
 }
 
 #[cfg(any(unix, windows))]
@@ -768,7 +1035,7 @@ struct ActiveControlCommand {
     timestamp: i64,
     command_number: u64,
     guard_flag: u8,
-    abort_on_eof: bool,
+    eof_cancellation: ControlQueueEofCancellation,
     task: Option<JoinHandle<ControlCommandResult>>,
 }
 
@@ -781,46 +1048,6 @@ impl Drop for ActiveControlCommand {
             }
         }
     }
-}
-
-#[cfg(any(unix, windows))]
-fn control_commands_abort_on_eof(commands: &ParsedCommands) -> bool {
-    commands.commands().iter().any(command_aborts_on_eof)
-}
-
-#[cfg(any(unix, windows))]
-fn command_aborts_on_eof(command: &ParsedCommand) -> bool {
-    wait_for_command_aborts_on_eof(command)
-        || command.arguments().iter().any(|argument| {
-            matches!(argument, CommandArgument::Commands(commands) if control_commands_abort_on_eof(commands))
-        })
-}
-
-#[cfg(any(unix, windows))]
-fn wait_for_command_aborts_on_eof(command: &ParsedCommand) -> bool {
-    if command.name() != "wait-for" {
-        return false;
-    }
-
-    for argument in command.arguments().iter().filter_map(|arg| arg.as_string()) {
-        if argument == "--" {
-            break;
-        }
-        let Some(flags) = argument.strip_prefix('-') else {
-            continue;
-        };
-        if flags.is_empty() {
-            continue;
-        }
-        if flags.contains('S') || flags.contains('U') {
-            return false;
-        }
-        if flags.contains('L') {
-            return true;
-        }
-    }
-
-    true
 }
 
 #[cfg(any(unix, windows))]
@@ -965,33 +1192,6 @@ mod deferred_tests {
         assert!(deferred.notifications.is_empty());
         assert_eq!(deferred.notification_bytes, 0);
         assert!(deferred.exit_reason.is_some());
-    }
-}
-
-#[cfg(all(test, any(unix, windows)))]
-mod eof_command_tests {
-    use super::control_commands_abort_on_eof;
-    use rmux_core::command_parser::CommandParser;
-
-    #[test]
-    fn compound_and_nested_blocking_waits_abort_on_control_eof() {
-        for command in [
-            "display-message -p before ; wait-for never-signalled",
-            "if-shell -F 1 { wait-for never-signalled }",
-        ] {
-            let parsed = CommandParser::new()
-                .parse(command)
-                .unwrap_or_else(|error| panic!("{command:?} should parse: {error}"));
-            assert!(
-                control_commands_abort_on_eof(&parsed),
-                "blocking wait in {command:?} must be cancelled when the control client closes"
-            );
-        }
-
-        let signalling = CommandParser::new()
-            .parse("display-message -p before ; wait-for -S already-done")
-            .expect("signalling wait parses");
-        assert!(!control_commands_abort_on_eof(&signalling));
     }
 }
 

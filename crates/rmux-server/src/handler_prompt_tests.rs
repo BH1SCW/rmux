@@ -134,6 +134,45 @@ async fn batched_prompt_text_preserves_split_utf8_at_the_input_boundary() {
 }
 
 #[tokio::test]
+async fn timed_out_partial_prompt_mouse_resolves_as_escape() {
+    let handler = RequestHandler::new();
+    let requester_pid = std::process::id();
+    let mut control_rx =
+        create_attached_session(&handler, requester_pid, "prompt-partial-mouse").await;
+    let parsed = parse_command("command-prompt -b -pname");
+    handler
+        .execute_parsed_commands_for_test(requester_pid, parsed)
+        .await
+        .expect("background command prompt starts");
+    let _ = recv_switch_frame_containing(&mut control_rx, "name ").await;
+
+    let mut pending_input = Vec::new();
+    handler
+        .handle_attached_live_input(requester_pid, &mut pending_input, b"\x1b[<")
+        .await
+        .expect("partial prompt mouse input");
+    assert_eq!(pending_input, b"\x1b[<");
+    assert!(handler
+        .attached_prompt_render(requester_pid)
+        .await
+        .is_some());
+
+    handler
+        .flush_attached_pending_escape_input(requester_pid, &mut pending_input)
+        .await
+        .expect("prompt escape timeout");
+
+    assert!(pending_input.is_empty());
+    assert!(
+        handler
+            .attached_prompt_render(requester_pid)
+            .await
+            .is_none(),
+        "the timeout must cancel the prompt rather than retain input forever"
+    );
+}
+
+#[tokio::test]
 async fn command_prompt_renders_prompt_and_executes_substituted_command() {
     let handler = RequestHandler::new();
     let requester_pid = std::process::id();

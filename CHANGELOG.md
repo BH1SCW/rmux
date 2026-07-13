@@ -170,11 +170,12 @@
 - Resolves `show-options -gp` and `set-option -gp` against the real global
   pane scope instead of treating the combination as a silent no-op, backed by
   [CLI scope matrix tests](tests/cli_surface.rs).
-- Matches tmux queued attach sequencing: `attach-session ; detach-client` and
+- Handles queued attach sequencing: `attach-session ; detach-client` and
   `attach-session ; <command> ; detach-client` use a real queued attached
   client when a terminal is present, `attach-session ; kill-server` exits with
   the server gone, and an `attach-session` that is final or has no terminal
-  tail still performs the normal terminal attach instead of being dropped.
+  tail still performs the normal terminal attach instead of being dropped,
+  backed by [queued attach flow tests](tests/cli_attach_flow.rs).
 - Updated the command inventory so `list-commands`, help text, parser
   acceptance, source-file handling, and runtime support stay coherent for the
   tmux-compatible 0.9.0 surface.

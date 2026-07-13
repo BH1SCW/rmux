@@ -321,6 +321,7 @@ impl RequestHandler {
             client_flags,
             None,
             None,
+            None,
         )
         .await
     }
@@ -332,6 +333,7 @@ impl RequestHandler {
         client_flags: ClientFlags,
         expected_session_id: Option<rmux_proto::SessionId>,
         expected_attach_identity: Option<(u32, u64)>,
+        expected_switch_target: Option<&SwitchTargetSelection>,
     ) -> Result<(), RmuxError> {
         if let Some((attach_pid, attach_id)) = expected_attach_identity {
             let active_attach = self.active_attach.lock().await;
@@ -352,6 +354,7 @@ impl RequestHandler {
 
         #[cfg(windows)]
         self.wait_for_windows_deferred_all_pane_pids().await;
+        let switch_window_target = expected_switch_target.map(SwitchTargetSelection::window_target);
         for _ in 0..4 {
             if let Some((attach_pid, attach_id)) = expected_attach_identity {
                 let active_attach = self.active_attach.lock().await;
@@ -363,13 +366,23 @@ impl RequestHandler {
                     return Err(attached_client_required("switch-client"));
                 }
             }
-            let selection = self
-                .selected_attached_session_size_for_new_client(
-                    session_name,
-                    client_size,
-                    client_flags,
-                )
-                .await?;
+            let selection = match switch_window_target.as_ref() {
+                Some(target) => {
+                    let incoming_client_size =
+                        (!client_flags.contains(ClientFlags::IGNORESIZE)).then_some(client_size);
+                    self.selected_attached_window_size(target, incoming_client_size)
+                        .await?
+                }
+                None => {
+                    self.selected_attached_session_size_for_new_client(
+                        session_name,
+                        client_size,
+                        client_flags,
+                    )
+                    .await?
+                }
+            };
+            self.pause_after_attached_size_selection().await;
             if expected_session_id.is_some_and(|expected| selection.session_id != expected) {
                 return Err(crate::pane_terminals::session_not_found(session_name));
             }
@@ -392,21 +405,45 @@ impl RequestHandler {
                 &active_attach,
                 session_name,
                 &selection,
-                true,
+                switch_window_target.is_none(),
             ) {
                 continue;
+            }
+            if let Some(selection) = expected_switch_target {
+                let expected_session_id = expected_session_id
+                    .expect("a switch target selection carries a stable session identity");
+                selection.validate_for_session_identity(
+                    &state,
+                    session_name,
+                    expected_session_id,
+                )?;
             }
             if !client_flags.contains(ClientFlags::IGNORESIZE) {
                 state.set_attached_terminal_pixels(session_name, client_geometry.pixels);
             }
-            let result =
-                state.mutate_session_and_resize_active_window_terminal(session_name, |session| {
-                    session.touch_attached();
-                    if let Some(selected_size) = selection.selected_size {
-                        session.resize_active_window_terminal(selected_size);
-                    }
-                    Ok(())
-                });
+            let result = match switch_window_target.as_ref() {
+                Some(target) => state.mutate_session_and_resize_window_terminal(
+                    session_name,
+                    target.window_index(),
+                    |session| {
+                        session.touch_attached();
+                        if let Some(selected_size) = selection.selected_size {
+                            session.resize_window(target.window_index(), selected_size)?;
+                        }
+                        Ok(())
+                    },
+                ),
+                None => state.mutate_session_and_resize_active_window_terminal(
+                    session_name,
+                    |session| {
+                        session.touch_attached();
+                        if let Some(selected_size) = selection.selected_size {
+                            session.resize_active_window_terminal(selected_size);
+                        }
+                        Ok(())
+                    },
+                ),
+            };
             drop(active_attach);
             return result;
         }
