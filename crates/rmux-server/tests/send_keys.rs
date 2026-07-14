@@ -11,8 +11,9 @@ mod common;
 use common::{session_name, start_server, ClientConnection, TestHarness, PTY_TEST_LOCK};
 use rmux_proto::{
     AttachMessage, AttachSessionRequest, CapturePaneRequest, DisplayMessageRequest,
-    KillSessionRequest, NewSessionRequest, PaneTarget, Request, Response, SelectPaneRequest,
-    SendKeysRequest, SendKeysResponse, SplitWindowRequest, SplitWindowTarget, Target, TerminalSize,
+    KillSessionRequest, NewSessionExtRequest, NewSessionRequest, PaneTarget, ProcessCommand,
+    Request, Response, SelectPaneRequest, SendKeysRequest, SendKeysResponse, SplitWindowRequest,
+    SplitWindowTarget, Target, TerminalSize,
 };
 use tokio::io::AsyncReadExt;
 
@@ -413,12 +414,25 @@ async fn send_keys_ctrl_c_interrupts_a_real_pane_process() -> Result<(), Box<dyn
     let mut client = ClientConnection::connect(&socket_path).await?;
 
     let created = client
-        .send_request(&Request::NewSession(NewSessionRequest {
-            session_name: session_name("gamma"),
+        .send_request(&Request::NewSessionExt(Box::new(NewSessionExtRequest {
+            session_name: Some(session_name("gamma")),
+            working_directory: None,
             detached: true,
             size: Some(TerminalSize { cols: 80, rows: 24 }),
             environment: None,
-        }))
+            group_target: None,
+            attach_if_exists: false,
+            detach_other_clients: false,
+            kill_other_clients: false,
+            flags: None,
+            window_name: None,
+            print_session_info: false,
+            print_format: None,
+            command: None,
+            process_command: Some(ProcessCommand::Argv(vec!["/bin/sh".to_owned()])),
+            client_environment: None,
+            skip_environment_update: false,
+        })))
         .await?;
     assert!(matches!(created, Response::NewSession(_)));
 
