@@ -164,6 +164,7 @@ async fn terminal_automation_layer_drives_the_p3_user_flow() -> TestResult {
         .await?;
     assert!(missing_sessions.is_empty());
 
+    terminal.set_title("rmux:automation").await?;
     let panes = rmux
         .find_panes()
         .title_prefix("rmux:")
