@@ -11,7 +11,7 @@ the primary primitives.
 
 ```toml
 [dependencies]
-rmux-sdk = "0.8.0"
+rmux-sdk = "0.8.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -51,6 +51,13 @@ async fn main() -> rmux_sdk::Result<()> {
 - `Pane::send_text`, `Pane::wait_for_text`, `Pane::snapshot`, plus streams and events for incremental output.
 
 The SDK is a peer of the local IPC client, not a wrapper — no dependency on internal RMUX runtime crates.
+
+## Static capability contract
+
+`sdk_capability_contract()` returns the versioned, machine-readable public SDK
+contract. `SdkCapabilityContract::from_json` validates external declarations
+fail closed. This static contract is separate from `Rmux::capabilities()`, which
+negotiates features with the connected daemon at runtime.
 
 ## License
 

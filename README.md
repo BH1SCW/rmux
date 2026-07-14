@@ -240,6 +240,7 @@ npm install @rmux/sdk
 - [API reference](https://rmux.io/docs/api/)
 - [Examples](https://rmux.io/docs/examples/)
 - [Repository SDK overview](docs/scripting-sdk.md)
+- [Versioned SDK capability contract](docs/sdk-capability-contract.md)
 
 <a id="documentation"></a>
 

@@ -35,6 +35,7 @@ async fn send_text_is_literal_and_send_key_interprets_key_tokens() -> TestResult
     let alpha = session_name("sdkpaneinputlit");
     let session = EnsureSession::named(alpha)
         .create_only()
+        .argv(["/bin/sh"])
         .ensure(&rmux)
         .await?;
     let pane = session.pane(0, 0);

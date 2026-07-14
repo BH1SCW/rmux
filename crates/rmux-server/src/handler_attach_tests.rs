@@ -10,6 +10,8 @@ use rmux_proto::request::{
     AttachSessionExt2Request, AttachSessionExt3Request, AttachSessionExtRequest,
     NewSessionExtRequest, SplitWindowExtRequest, SwitchClientExt2Request,
 };
+#[cfg(unix)]
+use rmux_proto::ProcessCommand;
 use rmux_proto::{
     AttachSessionResponse, AttachedKeystroke, CapturePaneRequest, CopyModeRequest,
     DetachClientExtRequest, DetachClientRequest, ErrorResponse, KeyDispatched, KillSessionRequest,
@@ -40,12 +42,16 @@ fn session_name(value: &str) -> SessionName {
 }
 
 #[cfg(unix)]
-fn default_shell_window_name() -> String {
-    "bash".to_owned()
+fn attached_test_shell_window_name() -> String {
+    if cfg!(target_os = "macos") {
+        "bash".to_owned()
+    } else {
+        "sh".to_owned()
+    }
 }
 
 #[cfg(windows)]
-fn default_shell_window_name() -> String {
+fn attached_test_shell_window_name() -> String {
     std::env::var_os("COMSPEC")
         .and_then(|shell| Path::new(&shell).file_name().map(|name| name.to_owned()))
         .map(|name| name.to_string_lossy().trim_start_matches('-').to_owned())
@@ -53,8 +59,8 @@ fn default_shell_window_name() -> String {
         .unwrap_or_else(|| "cmd.exe".to_owned())
 }
 
-fn default_shell_pane_status() -> String {
-    format!("{}|0|\n", default_shell_window_name())
+fn attached_test_shell_pane_status() -> String {
+    format!("{}|0|\n", attached_test_shell_window_name())
 }
 
 fn take_render_frame(control: AttachControl) -> String {
@@ -131,19 +137,29 @@ async fn create_attached_session(
 ) -> mpsc::UnboundedReceiver<AttachControl> {
     #[cfg(windows)]
     create_quiet_session(handler, session).await;
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        #[cfg(unix)]
-        set_unix_test_shell(handler, session).await;
-
         assert!(matches!(
             handler
-                .handle(Request::NewSession(NewSessionRequest {
-                    session_name: session.clone(),
+                .handle(Request::NewSessionExt(Box::new(NewSessionExtRequest {
+                    session_name: Some(session.clone()),
+                    working_directory: None,
                     detached: true,
                     size: Some(TerminalSize { cols: 80, rows: 24 }),
                     environment: None,
-                }))
+                    group_target: None,
+                    attach_if_exists: false,
+                    detach_other_clients: false,
+                    kill_other_clients: false,
+                    flags: None,
+                    window_name: None,
+                    print_session_info: false,
+                    print_format: None,
+                    command: None,
+                    process_command: Some(ProcessCommand::Argv(vec!["/bin/sh".to_owned()])),
+                    client_environment: None,
+                    skip_environment_update: false,
+                })))
                 .await,
             Response::NewSession(_)
         ));
@@ -305,20 +321,6 @@ async fn create_line_echo_attached_session(
         .register_attach(requester_pid, session.clone(), control_tx)
         .await;
     control_rx
-}
-
-#[cfg(unix)]
-async fn set_unix_test_shell(handler: &RequestHandler, _session: &SessionName) {
-    let mut state = handler.state.lock().await;
-    state
-        .options
-        .set(
-            ScopeSelector::Global,
-            OptionName::DefaultShell,
-            "/bin/bash".to_owned(),
-            SetOptionMode::Replace,
-        )
-        .expect("test default-shell is valid");
 }
 
 async fn create_quiet_attached_session(

@@ -7,7 +7,8 @@ Usage: scripts/check-release-versions.sh [--binary PATH]
 
 Verify that release-facing versions agree:
   - workspace.package.version in Cargo.toml
-  - every RMUX workspace crate version from cargo metadata
+  - every RMUX workspace crate version from cargo metadata; packages marked
+    package.metadata.rmux.independent-version may advance patch versions only
   - snap/snapcraft.yaml, when present
   - rmux.1 release-facing version
   - SECURITY.md signed-checksum verification regex
@@ -74,26 +75,59 @@ cargo metadata --locked --no-deps --format-version 1 >"$metadata"
 
 python3 - "$metadata" "$version" <<'PY'
 import json
+import re
 import sys
 
 metadata_path, expected = sys.argv[1], sys.argv[2]
 metadata = json.load(open(metadata_path, encoding="utf-8"))
 checked = []
 bad = []
+
+def numeric_triplet(value):
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", value)
+    if match is None:
+        return None
+    return tuple(map(int, match.groups()))
+
+def rmux_metadata(package):
+    metadata = package.get("metadata") or {}
+    return metadata.get("rmux") or {}
+
+expected_triplet = numeric_triplet(expected)
+if expected_triplet is None:
+    print(f"workspace version is not a numeric release triplet: {expected}", file=sys.stderr)
+    sys.exit(1)
+
 for package in metadata["packages"]:
     name = package["name"]
     if name.startswith("rmux") or name in {"ratatui-rmux", "xtask"}:
         checked.append(name)
-        if package["version"] != expected:
-            bad.append(f"{name}={package['version']}")
+        package_version = package["version"]
+        package_rmux_metadata = rmux_metadata(package)
+        independent = package_rmux_metadata.get("independent-version") is True
+        if package_version != expected:
+            package_triplet = numeric_triplet(package_version)
+            compatible_patch = (
+                independent
+                and package_triplet is not None
+                and package_triplet[:2] == expected_triplet[:2]
+                and package_triplet[2] >= expected_triplet[2]
+            )
+            if not compatible_patch:
+                bad.append(f"{name}={package_version}")
 if bad:
     print("version mismatch: " + ", ".join(sorted(bad)), file=sys.stderr)
     sys.exit(1)
 if not checked:
     print("no RMUX workspace packages found in metadata", file=sys.stderr)
     sys.exit(1)
-for name in sorted(checked):
-    print(f"{name} {expected}")
+for package in sorted(
+    (package for package in metadata["packages"] if package["name"] in checked),
+    key=lambda package: package["name"],
+):
+    independent = rmux_metadata(package).get("independent-version") is True
+    suffix = " (independent patch)" if independent else ""
+    print(f"{package['name']} {package['version']}{suffix}")
 PY
 
 if [ -f snap/snapcraft.yaml ]; then

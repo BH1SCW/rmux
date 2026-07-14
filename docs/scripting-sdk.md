@@ -1,6 +1,6 @@
 # RMUX SDK
 
-RMUX 0.8.0 ships a daemon-backed Rust SDK for terminal automation. The SDK talks
+RMUX ships a daemon-backed Rust SDK for terminal automation. The SDK talks
 to the local RMUX daemon through the typed IPC contract; it is not a CLI parser
 or a tmux control-mode wrapper.
 
@@ -13,7 +13,7 @@ start browser shares.
 
 ```toml
 [dependencies]
-rmux-sdk = "0.8.0"
+rmux-sdk = "0.8.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
@@ -51,6 +51,10 @@ async fn main() -> rmux_sdk::Result<()> {
 SDK clients should call `rmux capabilities --json` or use
 `Rmux::capabilities()` to negotiate daemon features. `rmux diagnose --json`
 reports build, platform, and runtime support details for debugging.
+
+`rmux-sdk 0.8.1` also exposes `sdk_capability_contract()` for the versioned,
+static SDK surface. It does not replace daemon negotiation. See the
+[versioned SDK capability contract](sdk-capability-contract.md).
 
 ## Examples
 

@@ -8,8 +8,6 @@ use crate::outer_terminal::OuterTerminalContext;
 use crate::pane_io::AttachControl;
 use crate::server_access::current_owner_uid;
 use rmux_core::{WINLINK_ACTIVITY, WINLINK_BELL, WINLINK_SILENCE};
-#[cfg(unix)]
-use rmux_proto::SendKeysRequest;
 use rmux_proto::{
     DisplayMessageRequest, HookName, KillWindowRequest, NewSessionExtRequest, NewSessionRequest,
     NewWindowRequest, NextWindowRequest, OptionName, PaneTarget, PreviousWindowRequest, Request,
@@ -17,6 +15,8 @@ use rmux_proto::{
     ShowMessagesRequest, SplitDirection, SplitWindowExtRequest, SplitWindowTarget, Target,
     TerminalSize, WindowTarget,
 };
+#[cfg(unix)]
+use rmux_proto::{ProcessCommand, SendKeysRequest};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc};
@@ -64,6 +64,34 @@ async fn create_quiet_session(handler: &RequestHandler, name: &str) -> SessionNa
             print_format: None,
             command: Some(quiet_alert_command()),
             process_command: None,
+            client_environment: None,
+            skip_environment_update: false,
+        })))
+        .await;
+    assert!(matches!(response, Response::NewSession(_)));
+    session
+}
+
+#[cfg(unix)]
+async fn create_unix_shell_session(handler: &RequestHandler, name: &str) -> SessionName {
+    let session = session_name(name);
+    let response = handler
+        .handle(Request::NewSessionExt(Box::new(NewSessionExtRequest {
+            session_name: Some(session.clone()),
+            working_directory: None,
+            detached: true,
+            size: Some(TerminalSize { cols: 80, rows: 24 }),
+            environment: None,
+            group_target: None,
+            attach_if_exists: false,
+            detach_other_clients: false,
+            kill_other_clients: false,
+            flags: None,
+            window_name: None,
+            print_session_info: false,
+            print_format: None,
+            command: None,
+            process_command: Some(ProcessCommand::Argv(vec!["/bin/sh".to_owned()])),
             client_environment: None,
             skip_environment_update: false,
         })))
@@ -939,7 +967,7 @@ async fn pane_alert_event_updates_grouped_session_window_names() {
 #[tokio::test]
 async fn shell_input_updates_window_name_and_foreground_process_formats() {
     let handler = RequestHandler::new();
-    let session = create_session(&handler, "alerts-foreground").await;
+    let session = create_unix_shell_session(&handler, "alerts-foreground").await;
     let target = PaneTarget::with_window(session.clone(), 0, 0);
     let expected_path = std::fs::canonicalize("/tmp")
         .unwrap_or_else(|_| std::path::PathBuf::from("/tmp"))

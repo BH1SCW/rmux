@@ -19,7 +19,10 @@ impl CrossPlatformHarness {
         let tmpdir = temp_root().join(&unique);
         let _ = fs::remove_dir_all(&tmpdir);
         fs::create_dir_all(&tmpdir)?;
-        fs::create_dir_all(tmpdir.join("home"))?;
+        let home = tmpdir.join("home");
+        fs::create_dir_all(&home)?;
+        // Prevent zsh's first-run wizard from consuming acceptance-test input.
+        fs::write(home.join(".zshrc"), "# isolated RMUX acceptance home\n")?;
         fs::create_dir_all(tmpdir.join("xdg"))?;
         let harness = Self {
             label: unique,

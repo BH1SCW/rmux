@@ -316,6 +316,7 @@ async fn wait_for_text_observes_rendered_daemon_output() -> TestResult {
     let rmux = harness.rmux();
     let session = EnsureSession::named(session_name())
         .create_only()
+        .argv(["/bin/sh"])
         .ensure(&rmux)
         .await?;
     let pane = session.pane(0, 0);
