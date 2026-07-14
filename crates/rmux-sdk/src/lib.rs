@@ -69,6 +69,7 @@ pub mod layout;
 pub mod load_state;
 pub mod locator;
 pub mod pane_set;
+pub mod sdk_contract;
 pub mod snapshot;
 pub mod spec;
 pub mod trace;
@@ -124,6 +125,12 @@ pub use pane_set::{
 pub use rmux_proto::LayoutName;
 #[cfg(feature = "web")]
 pub use rmux_proto::{WebTerminalPalette, WebTerminalTheme};
+pub use sdk_contract::{
+    sdk_capability_contract, SdkCapabilityContract, SdkCapabilityContractError,
+    SdkCapabilityContractKind, SdkCapabilityDeclaration, SdkCapabilityId, SdkCapabilityStatus,
+    SdkPackageInfo, SDK_CAPABILITY_CONTRACT_NAME, SDK_CAPABILITY_CONTRACT_VERSION,
+    SDK_PACKAGE_NAME, SDK_PACKAGE_VERSION,
+};
 pub use snapshot::{
     PaneAttributes, PaneCell, PaneColor, PaneCursor, PaneGlyph, PaneSnapshot,
     PaneSnapshotShapeError,
