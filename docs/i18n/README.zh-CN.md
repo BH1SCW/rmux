@@ -257,6 +257,7 @@ npm install @rmux/sdk
 - [示例](https://rmux.io/docs/examples/)
 - [API reference](https://rmux.io/docs/api/)
 - [仓库 SDK 概览](../scripting-sdk.md)
+- [版本化 SDK 能力契约](../sdk-capability-contract.zh-CN.md)
 - [Web Share](https://rmux.io/docs/web-share/)
 
 如果你想要一个更符合人类使用习惯的配置，让原生终端选择保持直观，同时加入更简单的 split 绑定和剪贴板集成，请参见 [docs/human-friendly-config.md](../human-friendly-config.md)。
