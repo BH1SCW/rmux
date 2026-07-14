@@ -19,6 +19,10 @@ probe; the static contract is not proof that a particular daemon supports an
 operation. Static IDs such as `pane.snapshot` are deliberately separate from
 daemon handshake IDs such as `protocol.capabilities`.
 
+`rmux-sdk` declares `package.metadata.rmux.independent-version = true`. Release
+gates therefore allow only its patch component to advance independently; its
+major and minor components must still match the workspace release line.
+
 ## API
 
 ```rust

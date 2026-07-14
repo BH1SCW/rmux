@@ -84,6 +84,36 @@ function Read-CargoPackageVersion([string]$Manifest) {
     throw "no [package].version found in $Manifest"
 }
 
+function Test-IndependentPackageVersion([string]$Manifest) {
+    $manifestText = Get-Content -LiteralPath $Manifest -Raw
+    return $manifestText -match '(?ms)^\s*\[package\.metadata\.rmux\]\s*$.*?^\s*independent-version\s*=\s*true\s*$'
+}
+
+function Test-CompatiblePackageVersion(
+    [string]$PackageVersion,
+    [string]$RootVersion,
+    [bool]$Independent
+) {
+    if ($PackageVersion -eq $RootVersion) {
+        return $true
+    }
+    if (-not $Independent) {
+        return $false
+    }
+
+    try {
+        $package = [version]$PackageVersion
+        $root = [version]$RootVersion
+    } catch {
+        return $false
+    }
+    return (
+        $package.Major -eq $root.Major -and
+        $package.Minor -eq $root.Minor -and
+        $package.Build -ge $root.Build
+    )
+}
+
 function Check-ReleaseVersions {
     $rootVersion = Read-CargoPackageVersion "Cargo.toml"
     $manpage = Get-Content -LiteralPath "docs\man\rmux.1" -Raw
@@ -110,8 +140,10 @@ function Check-ReleaseVersions {
             throw "missing manifest $manifest"
         }
         $version = Read-CargoPackageVersion $manifest
-        Write-Host "$manifest $version"
-        if ($version -ne $rootVersion) {
+        $independent = Test-IndependentPackageVersion $manifest
+        $suffix = if ($independent) { " (independent patch)" } else { "" }
+        Write-Host "$manifest $version$suffix"
+        if (-not (Test-CompatiblePackageVersion $version $rootVersion $independent)) {
             throw "$manifest version $version != root version $rootVersion"
         }
     }
