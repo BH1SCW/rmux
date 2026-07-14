@@ -4,11 +4,11 @@
 
 | Goal | 状态 | 证据 / 决策 |
 | --- | --- | --- |
-| R-001 能力基线 | 已完成 | 分支 `codex/r-001-rmux-capability-baseline`，提交 `9114299d836b`；Rust SDK 足以支持保守 observe-only 集成。 |
+| R-001 能力基线 | 已完成并合并 | 实现提交 `9114299d836b`，个人 fork PR #1；Rust SDK 足以支持保守 observe-only 集成。 |
 | R-002 协议/API 缺口 | 未触发 | daemon identity、任意 cursor、typed terminal reason 和统一 lifecycle stream 仅在 A-002 证明存在通用需求时启动。 |
-| R-003 版本化 SDK 声明 | 实现提交已完成 | `rmux-sdk 0.8.1`，契约版本 1，实现提交 `453554633ca2`；已具备严格 JSON 校验、打包门禁和隔离消费者。 |
+| R-003 版本化 SDK 声明 | 已完成并合并 | `rmux-sdk 0.8.1`，契约版本 1，实现提交 `453554633ca2`，个人 fork 合并提交 `f9861cac31eb`；已具备严格 JSON 校验、打包门禁和隔离消费者。 |
 | A-001 适配器 mock | 下游已完成 | 独立适配器仓库已固定 R-001 能力语义。 |
-| A-002 真实 observe-only 适配器 | 下一步 | 消费 R-003，并保持 R-001 的保守重连和 degraded-history 规则。 |
+| A-002 真实 observe-only 适配器 | 下游已完成并合并 | adapter `main` 提交 `56017857c10c`；已消费 R-003，并通过 macOS CI 和真实双 daemon 验收。 |
 
 ## A-002 依赖方式
 
@@ -16,7 +16,7 @@
 
 ```toml
 [dependencies]
-rmux-sdk = { git = "https://github.com/BH1SCW/rmux.git", rev = "453554633ca2", version = "0.8.1", default-features = false }
+rmux-sdk = { git = "https://github.com/BH1SCW/rmux.git", rev = "f9861cac31eb", version = "0.8.1", default-features = false }
 ```
 
 未来经过单独批准并发布到 crates.io 后，改为：
