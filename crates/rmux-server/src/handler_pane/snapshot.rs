@@ -19,6 +19,14 @@ pub(in crate::handler) struct PaneSnapshotInputs {
     transcript: SharedPaneTranscript,
 }
 
+struct CapturedPaneSnapshot {
+    cols: u16,
+    rows: u16,
+    cells: Vec<PaneSnapshotCell>,
+    cursor: PaneSnapshotCursor,
+    revision: u64,
+}
+
 /// Saturating cast for cursor coordinates emitted by `Screen::cursor_position`.
 ///
 /// `Screen` stores the cursor as `u32` while the wire protocol uses `u16`. A
@@ -75,42 +83,72 @@ impl RequestHandler {
         let pane_id = inputs.pane_id;
         let _snapshot_span = crate::perf_instrument::span("snapshot")
             .with_u64("pane_id", u64::from(pane_id.as_u32()));
-        let (cols, rows, cells, cursor, output_sequence, history_size, history_bytes) = {
-            let transcript = inputs
-                .transcript
-                .lock()
-                .expect("pane transcript mutex must not be poisoned");
-            let screen = transcript.screen();
-            let size = screen.size();
-            let cols = size.cols;
-            let rows = size.rows;
-            let history_size = screen.history_size();
-            let history_bytes = screen.history_bytes();
-            let (cursor_x, cursor_y) = screen.cursor_position();
-            let cursor_visible = (screen.mode() & mode::MODE_CURSOR) != 0;
-            let cursor = PaneSnapshotCursor {
-                row: cursor_coord_to_u16(cursor_y),
-                col: cursor_coord_to_u16(cursor_x),
-                visible: cursor_visible,
-                style: screen.cursor_style(),
-            };
-            let output_sequence = transcript.output_sequence();
-
-            let cells = match collect_cells(screen, cols, rows, history_size) {
-                Ok(cells) => cells,
-                Err(error) => return Response::Error(ErrorResponse { error }),
-            };
-            (
-                cols,
-                rows,
-                cells,
-                cursor,
-                output_sequence,
-                history_size,
-                history_bytes,
-            )
+        let captured = match self.capture_pane_snapshot(&inputs) {
+            Ok(captured) => captured,
+            Err(error) => return Response::Error(ErrorResponse { error }),
         };
 
+        // Notification revisions are anchored to the same `u64` value the
+        // snapshot endpoint returns in `PaneSnapshotResponse.revision`. The
+        // coalescer is fed exactly this revision (not output ring sequences
+        // or attach render counters), preserving a single source of truth
+        // for revision identity across snapshot responses and any future
+        // notification path.
+        self.observe_pane_snapshot_revision(pane_id, captured.revision, Instant::now());
+
+        Response::PaneSnapshot(PaneSnapshotResponse {
+            cols: captured.cols,
+            rows: captured.rows,
+            cells: captured.cells,
+            cursor: captured.cursor,
+            revision: captured.revision,
+        })
+    }
+
+    fn capture_pane_snapshot(
+        &self,
+        inputs: &PaneSnapshotInputs,
+    ) -> Result<CapturedPaneSnapshot, RmuxError> {
+        let transcript = inputs
+            .transcript
+            .lock()
+            .expect("pane transcript mutex must not be poisoned");
+        self.capture_locked_pane_snapshot(inputs.pane_id, &transcript)
+    }
+
+    pub(in crate::handler) fn with_locked_pane_snapshot_revision<T>(
+        &self,
+        inputs: &PaneSnapshotInputs,
+        action: impl FnOnce(u64) -> T,
+    ) -> Result<T, RmuxError> {
+        let transcript = inputs
+            .transcript
+            .lock()
+            .expect("pane transcript mutex must not be poisoned");
+        let captured = self.capture_locked_pane_snapshot(inputs.pane_id, &transcript)?;
+        Ok(action(captured.revision))
+    }
+
+    fn capture_locked_pane_snapshot(
+        &self,
+        pane_id: PaneId,
+        transcript: &crate::pane_transcript::PaneTranscript,
+    ) -> Result<CapturedPaneSnapshot, RmuxError> {
+        let screen = transcript.screen();
+        let size = screen.size();
+        let cols = size.cols;
+        let rows = size.rows;
+        let history_size = screen.history_size();
+        let history_bytes = screen.history_bytes();
+        let (cursor_x, cursor_y) = screen.cursor_position();
+        let cursor = PaneSnapshotCursor {
+            row: cursor_coord_to_u16(cursor_y),
+            col: cursor_coord_to_u16(cursor_x),
+            visible: (screen.mode() & mode::MODE_CURSOR) != 0,
+            style: screen.cursor_style(),
+        };
+        let output_sequence = transcript.output_sequence();
+        let cells = collect_cells(screen, cols, rows, history_size)?;
         let fingerprint = compute_snapshot_fingerprint(
             cols,
             rows,
@@ -122,16 +160,7 @@ impl RequestHandler {
             pane_id.as_u32(),
         );
         let revision = self.assign_pane_snapshot_revision(pane_id, fingerprint);
-
-        // Notification revisions are anchored to the same `u64` value the
-        // snapshot endpoint returns in `PaneSnapshotResponse.revision`. The
-        // coalescer is fed exactly this revision (not output ring sequences
-        // or attach render counters), preserving a single source of truth
-        // for revision identity across snapshot responses and any future
-        // notification path.
-        self.observe_pane_snapshot_revision(pane_id, revision, Instant::now());
-
-        Response::PaneSnapshot(PaneSnapshotResponse {
+        Ok(CapturedPaneSnapshot {
             cols,
             rows,
             cells,

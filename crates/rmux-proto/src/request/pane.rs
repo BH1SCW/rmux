@@ -439,6 +439,21 @@ pub struct PaneInputRequest {
     pub literal: bool,
 }
 
+/// SDK pane input request guarded by an exact daemon snapshot revision.
+///
+/// The daemon compares `expected_revision` and writes `text` followed by one
+/// Enter key while holding the pane transcript guard. A mismatch writes no
+/// bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuardedPaneInputRequest {
+    /// Stable pane-id target. Slot targets are rejected by the SDK surface.
+    pub target: PaneTargetRef,
+    /// Exact revision returned by the snapshot used to authorize this input.
+    pub expected_revision: u64,
+    /// Literal UTF-8 text written before the Enter key.
+    pub text: String,
+}
+
 /// SDK pane input broadcast request with stable pane-id targeting.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaneBroadcastInputRequest {

@@ -1,8 +1,9 @@
 use crate::handles::session::unexpected_response;
 use crate::{Pane, Result, TerminalSizeSpec};
 use rmux_proto::{
-    PaneInputRequest, PaneResizeRequest, Request, ResizePaneAdjustment, ResizePaneRequest,
-    Response, SendKeysExtRequest, SendKeysRequest, CAPABILITY_SDK_PANE_BY_ID,
+    GuardedPaneInputRequest, PaneInputRequest, PaneResizeRequest, Request, ResizePaneAdjustment,
+    ResizePaneRequest, Response, SendKeysExtRequest, SendKeysRequest,
+    CAPABILITY_SDK_GUARDED_PANE_INPUT, CAPABILITY_SDK_PANE_BY_ID,
 };
 
 use super::info::fetch_live_details_or_default;
@@ -62,6 +63,38 @@ pub(super) async fn send_key(pane: &Pane, key: String) -> Result<()> {
     match response {
         Response::SendKeys(_) => Ok(()),
         response => Err(unexpected_response("send-keys", response)),
+    }
+}
+
+pub(super) async fn send_guarded_text_and_enter(
+    pane: &Pane,
+    expected_revision: u64,
+    text: &str,
+) -> Result<()> {
+    if pane.stable_id.is_none() {
+        return Err(crate::RmuxError::protocol(
+            rmux_proto::RmuxError::invalid_target(
+                format!("{:?}", pane.target()),
+                "guarded pane input requires a stable pane id",
+            ),
+        ));
+    }
+    crate::capabilities::require(
+        pane.transport(),
+        &[CAPABILITY_SDK_PANE_BY_ID, CAPABILITY_SDK_GUARDED_PANE_INPUT],
+    )
+    .await?;
+    let response = pane
+        .transport()
+        .request(Request::GuardedPaneInput(GuardedPaneInputRequest {
+            target: pane.proto_target_ref(),
+            expected_revision,
+            text: text.to_owned(),
+        }))
+        .await?;
+    match response {
+        Response::SendKeys(_) => Ok(()),
+        response => Err(unexpected_response("guarded-pane-input", response)),
     }
 }
 

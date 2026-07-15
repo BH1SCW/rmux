@@ -1264,6 +1264,15 @@ pub const V1_FRAME_LEDGER: &[FrameLedgerEntry] = &[
         Some("capture_pane_target_action_request"),
         "Server-side target resolution for capture-pane; pinned bincode tag 120.",
     ),
+    entry(
+        c2s(121),
+        FrameDirection::ClientToServer,
+        ACTIVE,
+        "GuardedPaneInputRequest",
+        FrameFeature::Panes,
+        None,
+        "Revision-guarded SDK pane input; pinned bincode tag 121.",
+    ),
     // Reserved client→server slot. Removed values must be listed and never reused.
     entry(
         c2s(0x7FFE),
@@ -2280,6 +2289,7 @@ pub const fn frame_kind_for_request(request: &Request) -> FrameKind {
         Request::SplitWindowTargetAction(_) => c2s(118),
         Request::ResizePaneTargetAction(_) => c2s(119),
         Request::CapturePaneTargetAction(_) => c2s(120),
+        Request::GuardedPaneInput(_) => c2s(121),
     }
 }
 

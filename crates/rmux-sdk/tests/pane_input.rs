@@ -97,6 +97,39 @@ async fn send_text_is_literal_and_send_key_interprets_key_tokens() -> TestResult
 }
 
 #[tokio::test]
+async fn guarded_text_and_enter_requires_the_exact_snapshot_revision() -> TestResult {
+    let _lock = LIVE_DAEMON_LOCK.lock().await;
+    let harness = Harness::start("pane-input-guarded").await?;
+    let rmux = harness.rmux();
+    let alpha = session_name("sdkpaneinputguard");
+    let session = EnsureSession::named(alpha)
+        .create_only()
+        .argv(["/bin/sh"])
+        .ensure(&rmux)
+        .await?;
+    let indexed = session.pane(0, 0);
+    let pane_id = indexed.id().await?.expect("pane has stable id");
+    let pane = session.pane_by_id(pane_id).await?;
+    let marker = "sdk_guarded_input_42";
+    let command = format!("printf '{marker}\\n'");
+
+    let stale = pane
+        .send_guarded_text_and_enter(0, &command)
+        .await
+        .expect_err("stale revision must fail before input");
+    assert!(stale.to_string().contains("snapshot changed"));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let ready = pane.snapshot().await?;
+    assert!(!ready.visible_text().contains(marker));
+
+    pane.send_guarded_text_and_enter(ready.revision, command)
+        .await?;
+    wait_for_revision_and_text(&pane, ready.revision, marker).await?;
+
+    harness.finish().await
+}
+
+#[tokio::test]
 async fn resize_updates_geometry_and_emits_window_layout_change() -> TestResult {
     let _lock = LIVE_DAEMON_LOCK.lock().await;
     let harness = Harness::start("pane-input-resize").await?;

@@ -150,3 +150,7 @@ pub use wait::{ArmedWait, VisibleTextExpectation, VisibleTextWait, WaitTimeoutEr
 pub use web_share::{
     WebConfigInfo, WebShareBuilder, WebShareHandle, WebShareLookup, WebShareSummary,
 };
+
+/// Runtime capability required by [`Pane::send_guarded_text_and_enter`].
+pub const GUARDED_PANE_INPUT_RUNTIME_CAPABILITY: &str =
+    rmux_proto::CAPABILITY_SDK_GUARDED_PANE_INPUT;

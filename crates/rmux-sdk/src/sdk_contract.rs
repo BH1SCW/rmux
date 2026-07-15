@@ -106,6 +106,9 @@ pub enum SdkCapabilityId {
     /// Send a key event to a pane.
     #[serde(rename = "input.send_key")]
     SendKey,
+    /// Atomically send bounded literal text plus Enter when a snapshot revision matches.
+    #[serde(rename = "input.guarded_text_and_enter")]
+    GuardedTextAndEnter,
     /// Broadcast input to multiple panes.
     #[serde(rename = "input.broadcast")]
     BroadcastInput,
@@ -194,6 +197,7 @@ const CURRENT_CAPABILITIES: &[SdkCapabilityDeclaration] = &[
     unavailable(SdkCapabilityId::UnifiedLifecycleStream),
     unsupported(SdkCapabilityId::SendText),
     unsupported(SdkCapabilityId::SendKey),
+    optional(SdkCapabilityId::GuardedTextAndEnter),
     unsupported(SdkCapabilityId::BroadcastInput),
 ];
 

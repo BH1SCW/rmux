@@ -50,7 +50,7 @@ use pane_io_encoding::{
     encode_key_for_target, encode_mouse_for_target, encode_tokens_for_target,
     expand_send_key_tokens, pane_id_for_input_target, prepare_pane_input_write,
     prepare_synchronized_pane_input_writes, write_bytes_to_target, write_bytes_to_target_io,
-    write_bytes_to_targets, PaneInputWrite,
+    write_bytes_to_target_io_blocking, write_bytes_to_targets, PaneInputWrite,
 };
 pub(in crate::handler) use pane_management::SplitWindowParts;
 pub(super) use pane_prompt_input::decode_prompt_input_event;

@@ -41,7 +41,7 @@ mod title;
 
 pub use capture_pane::{PaneCapture, PaneCaptureBuilder};
 use info::{current_pane_entry, current_pane_ref_for_id, pane_info_snapshot};
-use input::{resize_to_size, send_key, send_text};
+use input::{resize_to_size, send_guarded_text_and_enter, send_key, send_text};
 use lifecycle::{close_pane, respawn_pane};
 use snapshot::pane_snapshot;
 pub use spawn::PaneSpawnBuilder;
@@ -440,6 +440,20 @@ impl Pane {
     /// are forwarded as their bytes by the server.
     pub async fn send_key(&self, key: impl Into<String>) -> Result<()> {
         send_key(self, key.into()).await
+    }
+
+    /// Sends literal text followed by Enter only if the pane still matches a
+    /// previously captured snapshot revision.
+    ///
+    /// This operation requires a stable pane-id handle. The daemon validates
+    /// the revision and performs one bounded write while holding the pane
+    /// transcript guard. A revision mismatch writes no bytes.
+    pub async fn send_guarded_text_and_enter(
+        &self,
+        expected_revision: u64,
+        text: impl AsRef<str>,
+    ) -> Result<()> {
+        send_guarded_text_and_enter(self, expected_revision, text.as_ref()).await
     }
 
     /// Requests an absolute pane size through the daemon.

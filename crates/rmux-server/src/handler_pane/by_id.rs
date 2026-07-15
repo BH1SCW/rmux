@@ -14,11 +14,87 @@ use super::pane_io_encoding::{
 };
 #[cfg(windows)]
 use super::pane_windows_console_sequence::prepare_single_pane_windows_console_input_sequence;
-use super::{encode_tokens_for_target, prepare_pane_input_write, write_bytes_to_target};
+use super::{
+    encode_tokens_for_target, pane_id_for_input_target, prepare_pane_input_write,
+    write_bytes_to_target, write_bytes_to_target_io_blocking,
+};
 use crate::hook_runtime::PendingInlineHookFormat;
 use crate::pane_terminals::{session_not_found, HandlerState};
 
 impl RequestHandler {
+    pub(in crate::handler) async fn handle_guarded_pane_input_ref(
+        &self,
+        request: rmux_proto::GuardedPaneInputRequest,
+    ) -> Response {
+        const MAX_GUARDED_TEXT_BYTES: usize = 512;
+
+        if !matches!(request.target, PaneTargetRef::Id { .. }) {
+            return Response::Error(ErrorResponse {
+                error: RmuxError::invalid_target(
+                    request.target.to_string(),
+                    "guarded input requires a stable pane id",
+                ),
+            });
+        }
+        if request.text.len() > MAX_GUARDED_TEXT_BYTES || request.text.chars().any(char::is_control)
+        {
+            return Response::Error(ErrorResponse {
+                error: RmuxError::Message(
+                    "guarded input text must be at most 512 bytes and contain no control characters"
+                        .to_owned(),
+                ),
+            });
+        }
+
+        let result = {
+            let mut state = self.state.lock().await;
+            let target = match resolve_pane_target_ref(&state, &request.target) {
+                Ok(target) => target,
+                Err(error) => return Response::Error(ErrorResponse { error }),
+            };
+            let pane_id = match pane_id_for_input_target(&state, &target) {
+                Ok(pane_id) => pane_id,
+                Err(error) => return Response::Error(ErrorResponse { error }),
+            };
+            if state.pane_input_is_disabled(pane_id) {
+                return Response::Error(ErrorResponse {
+                    error: RmuxError::Message("guarded input is disabled for pane".to_owned()),
+                });
+            }
+            let inputs = match self.resolve_pane_snapshot_inputs(&state, &target) {
+                Ok(inputs) => inputs,
+                Err(error) => return Response::Error(ErrorResponse { error }),
+            };
+            let mut bytes = request.text.into_bytes();
+            let enter = match encode_tokens_for_target(&state, &target, &["Enter".to_owned()]) {
+                Ok(enter) => enter,
+                Err(error) => return Response::Error(ErrorResponse { error }),
+            };
+            bytes.extend(enter);
+
+            self.with_locked_pane_snapshot_revision(&inputs, |actual_revision| {
+                if actual_revision != request.expected_revision {
+                    return Err(RmuxError::pane_revision_changed(
+                        request.expected_revision,
+                        actual_revision,
+                    ));
+                }
+                let write = prepare_pane_input_write(&mut state, &target, &bytes)?;
+                write_bytes_to_target_io_blocking(write, &bytes)?;
+                Ok(target.session_name().clone())
+            })
+        };
+
+        match result {
+            Ok(Ok(session_name)) => {
+                self.mark_attached_session_interactive_input(&session_name)
+                    .await;
+                Response::SendKeys(rmux_proto::SendKeysResponse { key_count: 2 })
+            }
+            Ok(Err(error)) | Err(error) => Response::Error(ErrorResponse { error }),
+        }
+    }
+
     pub(in crate::handler) async fn handle_pane_input_ref(
         &self,
         request: rmux_proto::PaneInputRequest,

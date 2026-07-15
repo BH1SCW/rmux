@@ -121,6 +121,16 @@ pub enum RmuxError {
         /// Session whose lease no longer exists or no longer matches.
         session_name: SessionName,
     },
+    /// A guarded input no longer matches the pane snapshot that authorized it.
+    #[error(
+        "pane snapshot changed before guarded input: expected revision {expected}, current revision {actual}"
+    )]
+    PaneRevisionChanged {
+        /// Revision supplied by the caller.
+        expected: u64,
+        /// Revision observed by the daemon before writing.
+        actual: u64,
+    },
 }
 
 impl RmuxError {
@@ -140,6 +150,12 @@ impl RmuxError {
             session_name,
             pane_id,
         }
+    }
+
+    /// Creates a typed guarded-input revision mismatch.
+    #[must_use]
+    pub const fn pane_revision_changed(expected: u64, actual: u64) -> Self {
+        Self::PaneRevisionChanged { expected, actual }
     }
 
     /// Creates a typed spawn failure.
@@ -361,6 +377,7 @@ mod tests {
             )),
             20
         );
+        assert_eq!(bincode_tag(&RmuxError::pane_revision_changed(1, 2)), 21);
     }
 
     #[test]

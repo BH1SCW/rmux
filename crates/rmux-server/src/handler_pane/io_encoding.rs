@@ -752,6 +752,34 @@ pub(super) async fn write_bytes_to_target_io(
     }
 }
 
+pub(super) fn write_bytes_to_target_io_blocking(
+    write: PaneInputWrite,
+    bytes: &[u8],
+) -> Result<(), RmuxError> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let PaneInputWrite {
+        session_name,
+        window_index,
+        pane_index,
+        sink,
+    } = write;
+    match sink {
+        PaneInputSink::Disabled => Ok(()),
+        #[cfg(windows)]
+        PaneInputSink::QueuedStarting => Ok(()),
+        PaneInputSink::Pty(master) => master.write_all(bytes).map_err(|error| {
+            RmuxError::Server(format!(
+                "failed to write to pane {}:{}.{}: {}",
+                session_name, window_index, pane_index, error
+            ))
+        }),
+        #[cfg(test)]
+        PaneInputSink::CapturedForTest => Ok(()),
+    }
+}
+
 #[cfg(windows)]
 pub(super) async fn write_windows_console_input_action_to_target_io(
     write: PaneConsoleInputWrite,

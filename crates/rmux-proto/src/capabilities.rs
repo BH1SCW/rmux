@@ -32,6 +32,8 @@ pub const CAPABILITY_SDK_WAITS: &str = "sdk.waits";
 pub const CAPABILITY_SDK_WAITS_ARMED: &str = "sdk.waits.armed";
 /// Stable feature id for SDK pane operations that target stable pane ids.
 pub const CAPABILITY_SDK_PANE_BY_ID: &str = "sdk.pane.by_id";
+/// Stable feature id for revision-guarded atomic SDK pane input.
+pub const CAPABILITY_SDK_GUARDED_PANE_INPUT: &str = "sdk.pane.input.guarded";
 /// Stable feature id for daemon-side SDK pane input broadcast.
 pub const CAPABILITY_SDK_PANE_BROADCAST: &str = "sdk.pane.broadcast";
 /// Stable feature id for daemon-side app-owned session leases.
@@ -66,6 +68,7 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     CAPABILITY_SDK_WAITS,
     CAPABILITY_SDK_WAITS_ARMED,
     CAPABILITY_SDK_PANE_BY_ID,
+    CAPABILITY_SDK_GUARDED_PANE_INPUT,
     CAPABILITY_SDK_PANE_BROADCAST,
     CAPABILITY_SDK_SESSION_LEASE,
     CAPABILITY_SDK_PROCESS_COMMAND,
@@ -169,7 +172,7 @@ mod tests {
     use super::{
         HandshakeResponse, CAPABILITY_ATTACH_RENDER, CAPABILITY_ATTACH_WINDOWS_CONSOLE_KEY,
         CAPABILITY_CLI_CAPTURE_TARGET_ACTION, CAPABILITY_CLI_TARGET_ACTIONS,
-        CAPABILITY_SDK_WAITS_ARMED,
+        CAPABILITY_SDK_GUARDED_PANE_INPUT, CAPABILITY_SDK_WAITS_ARMED,
     };
 
     #[test]
@@ -194,6 +197,7 @@ mod tests {
             CAPABILITY_CLI_TARGET_ACTIONS,
             CAPABILITY_CLI_CAPTURE_TARGET_ACTION,
             CAPABILITY_SDK_WAITS_ARMED,
+            CAPABILITY_SDK_GUARDED_PANE_INPUT,
         ] {
             assert!(
                 response

@@ -93,6 +93,73 @@ async fn pane_input_ref_marks_attached_session_input_as_interactive() {
 }
 
 #[tokio::test]
+async fn guarded_pane_input_writes_nothing_on_revision_mismatch_then_submits_once() {
+    let handler = RequestHandler::new();
+    let alpha = session_name("alpha");
+    create_send_keys_test_session(&handler, &alpha).await;
+    let target = PaneTarget::new(alpha.clone(), 0);
+    let pane_id = {
+        let state = handler.state.lock().await;
+        state
+            .sessions
+            .session(&alpha)
+            .and_then(|session| session.window_at(0))
+            .and_then(|window| window.pane(0))
+            .map(rmux_core::Pane::id)
+            .expect("test pane has stable id")
+    };
+    let revision = match handler
+        .handle(Request::PaneSnapshot(rmux_proto::PaneSnapshotRequest {
+            target: target.clone(),
+        }))
+        .await
+    {
+        Response::PaneSnapshot(snapshot) => snapshot.revision,
+        response => panic!("expected pane snapshot, got {response:?}"),
+    };
+    let pane_ref = PaneTargetRef::Id {
+        session_name: alpha.clone(),
+        pane_id,
+    };
+    let capture = RawPaneInputProbe::start(&handler, &alpha, "guarded-input", 1).await;
+
+    let stale = handler
+        .handle(Request::GuardedPaneInput(
+            rmux_proto::GuardedPaneInputRequest {
+                target: pane_ref.clone(),
+                expected_revision: revision.saturating_add(1),
+                text: "review inbox".to_owned(),
+            },
+        ))
+        .await;
+    assert!(matches!(
+        stale,
+        Response::Error(ErrorResponse {
+            error: RmuxError::PaneRevisionChanged { .. }
+        })
+    ));
+    {
+        let state = handler.state.lock().await;
+        assert_eq!(state.pane_input_capture_for_test(&target), Some(Vec::new()));
+    }
+
+    let submitted = handler
+        .handle(Request::GuardedPaneInput(
+            rmux_proto::GuardedPaneInputRequest {
+                target: pane_ref,
+                expected_revision: revision,
+                text: "review inbox".to_owned(),
+            },
+        ))
+        .await;
+    assert_eq!(
+        submitted,
+        Response::SendKeys(SendKeysResponse { key_count: 2 })
+    );
+    capture.assert_contents(&handler, b"review inbox\r").await;
+}
+
+#[tokio::test]
 async fn send_keys_plain_input_uses_copy_mode_until_copy_mode_exits() {
     let handler = RequestHandler::new();
     let alpha = session_name("alpha");

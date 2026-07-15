@@ -30,14 +30,14 @@ pub use layout::{
 #[path = "request/pane.rs"]
 mod pane;
 pub use pane::{
-    BreakPaneRequest, DisplayPanesRequest, JoinPaneRequest, KillPaneRequest, LastPaneRequest,
-    MovePaneRequest, PaneBroadcastInputRequest, PaneInputRequest, PaneKillRequest,
-    PaneOutputCursorRequest, PaneOutputSubscriptionStart, PaneResizeRequest, PaneRespawnRequest,
-    PaneSelectRequest, PaneSnapshotRefRequest, PaneSnapshotRequest, PaneSplitSize, PipePaneRequest,
-    ResizePaneRequest, ResizePaneTargetActionRequest, RespawnPaneRequest,
-    SelectPaneAdjacentRequest, SelectPaneDirection, SelectPaneMarkRequest, SelectPaneRequest,
-    SendKeysExt2Request, SendKeysExtRequest, SendKeysRequest, SplitWindowExtRequest,
-    SplitWindowRequest, SplitWindowTarget, SplitWindowTargetActionRequest,
+    BreakPaneRequest, DisplayPanesRequest, GuardedPaneInputRequest, JoinPaneRequest,
+    KillPaneRequest, LastPaneRequest, MovePaneRequest, PaneBroadcastInputRequest, PaneInputRequest,
+    PaneKillRequest, PaneOutputCursorRequest, PaneOutputSubscriptionStart, PaneResizeRequest,
+    PaneRespawnRequest, PaneSelectRequest, PaneSnapshotRefRequest, PaneSnapshotRequest,
+    PaneSplitSize, PipePaneRequest, ResizePaneRequest, ResizePaneTargetActionRequest,
+    RespawnPaneRequest, SelectPaneAdjacentRequest, SelectPaneDirection, SelectPaneMarkRequest,
+    SelectPaneRequest, SendKeysExt2Request, SendKeysExtRequest, SendKeysRequest,
+    SplitWindowExtRequest, SplitWindowRequest, SplitWindowTarget, SplitWindowTargetActionRequest,
     SubscribePaneOutputRefRequest, SubscribePaneOutputRequest, SwapPaneDirection, SwapPaneRequest,
     UnsubscribePaneOutputRequest,
 };
@@ -355,6 +355,8 @@ pub enum Request {
     ResizePaneTargetAction(ResizePaneTargetActionRequest),
     /// `capture-pane` with raw target text resolved server-side.
     CapturePaneTargetAction(Box<CapturePaneTargetActionRequest>),
+    /// SDK guarded literal text plus Enter with stable pane-id targeting.
+    GuardedPaneInput(GuardedPaneInputRequest),
 }
 
 impl Request {
@@ -418,7 +420,7 @@ impl Request {
             Self::PaneOutputCursor(_) => "pane-output-cursor",
             Self::SdkWaitForOutput(_) | Self::SdkWaitForOutputRef(_) => "sdk-wait-output",
             Self::CancelSdkWait(_) => "cancel-sdk-wait",
-            Self::PaneInput(_) => "send-keys",
+            Self::PaneInput(_) | Self::GuardedPaneInput(_) => "send-keys",
             Self::PaneBroadcastInput(_) => "send-keys",
             Self::CreateSessionLease(_) => "create-session-lease",
             Self::RenewSessionLease(_) => "renew-session-lease",

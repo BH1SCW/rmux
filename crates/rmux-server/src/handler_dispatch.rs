@@ -532,6 +532,9 @@ impl RequestHandler {
             Request::PaneInput(request) => {
                 HandleOutcome::response(self.handle_pane_input_ref(request).await)
             }
+            Request::GuardedPaneInput(request) => {
+                HandleOutcome::response(self.handle_guarded_pane_input_ref(request).await)
+            }
             Request::PaneResize(request) => {
                 HandleOutcome::response(self.handle_pane_resize_ref(request).await)
             }
@@ -642,6 +645,7 @@ fn request_waits_for_windows_deferred_panes(request: &Request) -> bool {
             | Request::WaitFor(_)
             | Request::ControlMode(_)
             | Request::PaneInput(_)
+            | Request::GuardedPaneInput(_)
             | Request::PaneSnapshotRef(_)
             | Request::WebShare(_)
     )
