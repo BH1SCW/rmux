@@ -7,10 +7,10 @@ Last updated: 2026-07-15
 | R-001 capability baseline | Complete and merged | Implementation commit `9114299d836b`, personal-fork PR #1; the Rust SDK is sufficient for conservative observe-only integration. |
 | R-002 protocol/API gaps | Not triggered | Daemon identity, arbitrary cursor, typed terminal reason and unified lifecycle stream remain candidates only if A-002 proves a general need. |
 | R-003 versioned SDK declaration | Complete and merged | `rmux-sdk 0.8.1`, contract version 1, implementation commit `453554633ca2`, personal-fork merge `f9861cac31eb`; strict JSON validation, package gate and isolated consumer are present. |
-| R-004 guarded pane input | Complete on a personal-fork branch | Branch `codex/r-004-guarded-pane-input`, final commit `8db74827cd5f`; adds one capability-gated text-plus-Enter request with generation and revision guards. It has not been submitted upstream. |
+| R-004 guarded pane input | Complete on a personal-fork branch | Branch `codex/r-004-guarded-pane-input`, implementation commit `8db74827cd5f`, Codex TUI compatibility fix `edb0318ea113`; adds one capability-gated text-plus-Enter request with generation and revision guards. It has not been submitted upstream. |
 | A-001 adapter mocks | Complete downstream | The independent adapter repository pins the R-001 capability semantics. |
 | A-002 real observe-only adapter | Complete and merged downstream | Adapter `main` commit `56017857c10c`; consumes R-003 and passes macOS CI plus real two-daemon acceptance. |
-| A-005 Codex safe wake | Implemented downstream; real demo pending | Adapter commit `c03856a8f721` pins R-004 `8db74827cd5f`; 130 regressions and independent re-review pass. It is not yet merged or released. |
+| A-005 Codex safe wake | Implemented downstream and real-demo accepted | Adapter commit `c03856a8f721` pins R-004 SDK `8db74827cd5f`; 130 regressions, independent re-review, and the Otty + RMUX + global-bus loop pass. It is not yet merged or released. |
 
 ## A-002 dependency
 
@@ -61,7 +61,17 @@ Current pin:
 rmux-sdk = { git = "https://github.com/BH1SCW/rmux.git", rev = "8db74827cd5f", version = "0.8.1", default-features = false }
 ```
 
-R-004 passes targeted proto typed-error, daemon mismatch zero-input, SDK
-live-daemon guarded-input tests, and relevant workspace Clippy. The next gate is
-an Adapter safe-wake demonstration against a real detached Codex pane using an
-RMUX daemon built from this revision.
+A real Codex TUI interprets plain text plus Enter from one PTY byte batch as a
+multiline edit rather than a submit. Fix `edb0318ea113` frames the fixed text as
+one bracketed-paste event when the target pane advertises bracketed-paste mode,
+then appends encoded Enter to the same bounded write. Plain terminals keep the
+original encoding. Generation/revision checks and mismatch zero-input behavior
+are unchanged.
+
+R-004 passes targeted proto typed-error, daemon mismatch zero-input,
+bracketed/plain encoding, SDK live-daemon guarded-input tests, and macOS Clippy
+for `rmux-server` and `rmux-sdk`. The real acceptance ran in Otty tab
+`A-005 Safe Wake v2 - Auto` with an RMUX-managed Codex pane: global request
+`01KXJHYFTVA32FJ036AVYF8D5M` was woken, consumed from the native inbox, and
+answered as `01KXJJ7MHJRSHBFW23D05ZDWHJ`. No manual Enter was sent, and the wake
+input did not include the message body.

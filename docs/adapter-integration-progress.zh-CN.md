@@ -7,10 +7,10 @@
 | R-001 能力基线 | 已完成并合并 | 实现提交 `9114299d836b`，个人 fork PR #1；Rust SDK 足以支持保守 observe-only 集成。 |
 | R-002 协议/API 缺口 | 未触发 | daemon identity、任意 cursor、typed terminal reason 和统一 lifecycle stream 仅在 A-002 证明存在通用需求时启动。 |
 | R-003 版本化 SDK 声明 | 已完成并合并 | `rmux-sdk 0.8.1`，契约版本 1，实现提交 `453554633ca2`，个人 fork 合并提交 `f9861cac31eb`；已具备严格 JSON 校验、打包门禁和隔离消费者。 |
-| R-004 guarded pane input | 已在个人 fork 分支完成 | 分支 `codex/r-004-guarded-pane-input`，最终提交 `8db74827cd5f`；新增 capability-gated、generation/revision 双门禁的单次文本加 Enter 请求。未提交到上游。 |
+| R-004 guarded pane input | 已在个人 fork 分支完成 | 分支 `codex/r-004-guarded-pane-input`，实现提交 `8db74827cd5f`，Codex TUI 兼容修复 `edb0318ea113`；新增 capability-gated、generation/revision 双门禁的单次文本加 Enter 请求。未提交到上游。 |
 | A-001 适配器 mock | 下游已完成 | 独立适配器仓库已固定 R-001 能力语义。 |
 | A-002 真实 observe-only 适配器 | 下游已完成并合并 | adapter `main` 提交 `56017857c10c`；已消费 R-003，并通过 macOS CI 和真实双 daemon 验收。 |
-| A-005 Codex 安全唤醒 | 下游已实现，待真实演示 | Adapter 提交 `c03856a8f721` 固定 R-004 `8db74827cd5f`；130 项回归和独立复审通过，尚未合并或发布。 |
+| A-005 Codex 安全唤醒 | 下游已实现并通过真实演示 | Adapter 提交 `c03856a8f721` 固定 R-004 SDK `8db74827cd5f`；130 项回归、独立复审和 Otty + RMUX + global bus 真实闭环通过，尚未合并或发布。 |
 
 ## A-002 依赖方式
 
@@ -58,6 +58,13 @@ Adapter 仍为 unsupported。PTY `write_all` 失败仍可能产生部分写入�
 rmux-sdk = { git = "https://github.com/BH1SCW/rmux.git", rev = "8db74827cd5f", version = "0.8.1", default-features = false }
 ```
 
-R-004 已通过 proto typed-error、daemon mismatch 零输入、SDK live-daemon guarded input
-专项测试，以及相关 workspace Clippy。下一门槛是使用该提交构建的真实 RMUX daemon
-完成 Adapter 的 detached Codex 安全唤醒演示。
+真实 Codex TUI 会把同一 PTY 字节批次中的普通文本加 Enter 解释为多行编辑，而不是提交。
+修复 `edb0318ea113` 在目标 pane 宣告 bracketed-paste mode 时，将固定文本编码为一个
+bracketed paste 事件，再在同一有界写入末尾追加编码后的 Enter。无该 mode 时保持原有
+plain-terminal 编码。generation/revision 校验和零输入失配保证不变。
+
+R-004 已通过 proto typed-error、daemon mismatch 零输入、bracketed/plain 编码、SDK
+live-daemon guarded input 专项测试，以及 `rmux-server` / `rmux-sdk` macOS Clippy。真实验收
+在 Otty tab `A-005 Safe Wake v2 - Auto` 中使用 RMUX 托管 Codex：global request
+`01KXJHYFTVA32FJ036AVYF8D5M` 经 native inbox 唤醒后自动消费，并回复
+`01KXJJ7MHJRSHBFW23D05ZDWHJ`；没有人工补发 Enter，唤醒输入也没有携带消息正文。
