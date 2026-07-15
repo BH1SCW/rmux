@@ -76,6 +76,14 @@ pub enum RmuxError {
         /// Stable pane id requested by the caller.
         pane_id: PaneId,
     },
+    /// A guarded input was rejected before writing because its snapshot changed.
+    #[non_exhaustive]
+    PaneRevisionChanged {
+        /// Revision supplied by the caller.
+        expected: u64,
+        /// Revision observed by the daemon.
+        actual: u64,
+    },
     /// The pane still has a running process and replacement was not requested.
     #[non_exhaustive]
     ProcessStillRunning {
@@ -209,6 +217,7 @@ impl RmuxError {
             Self::Protocol { .. } => Some(PROTOCOL_HINT),
             Self::Transport { .. } => Some(TRANSPORT_HINT),
             Self::PaneNotFound { .. }
+            | Self::PaneRevisionChanged { .. }
             | Self::ProcessStillRunning { .. }
             | Self::SpawnFailed { .. }
             | Self::InvalidRegex { .. }
@@ -232,6 +241,7 @@ impl RmuxError {
             | Self::PartialBroadcast { .. }
             | Self::WaitTimeout { .. }
             | Self::PaneNotFound { .. }
+            | Self::PaneRevisionChanged { .. }
             | Self::ProcessStillRunning { .. }
             | Self::SpawnFailed { .. }
             | Self::InvalidRegex { .. }
@@ -249,6 +259,9 @@ fn map_known_protocol_error(source: rmux_proto::RmuxError) -> RmuxError {
             session_name,
             pane_id,
         },
+        rmux_proto::RmuxError::PaneRevisionChanged { expected, actual } => {
+            RmuxError::PaneRevisionChanged { expected, actual }
+        }
         rmux_proto::RmuxError::ProcessStillRunning => RmuxError::ProcessStillRunning {
             message: rmux_proto::RmuxError::ProcessStillRunning.to_string(),
         },
@@ -404,6 +417,10 @@ impl fmt::Display for RmuxError {
                 "pane id {} was not found in session {session_name}",
                 pane_id
             ),
+            Self::PaneRevisionChanged { expected, actual } => write!(
+                formatter,
+                "pane snapshot changed before guarded input: expected revision {expected}, current revision {actual}"
+            ),
             Self::ProcessStillRunning { message } => {
                 write!(formatter, "pane process still running: {message}")
             }
@@ -428,6 +445,7 @@ impl Error for RmuxError {
             Self::PartialBroadcast { source } => Some(source),
             Self::WaitTimeout { source } => Some(source),
             Self::PaneNotFound { .. }
+            | Self::PaneRevisionChanged { .. }
             | Self::ProcessStillRunning { .. }
             | Self::SpawnFailed { .. }
             | Self::InvalidRegex { .. }

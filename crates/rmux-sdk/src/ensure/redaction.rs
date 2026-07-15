@@ -43,6 +43,9 @@ pub(super) fn redact_environment_error(
             session_name,
             pane_id,
         } => RmuxError::pane_not_found(session_name, pane_id),
+        RmuxError::PaneRevisionChanged { expected, actual } => {
+            RmuxError::PaneRevisionChanged { expected, actual }
+        }
         RmuxError::ProcessStillRunning { message } => RmuxError::ProcessStillRunning { message },
         RmuxError::SpawnFailed { message } => RmuxError::SpawnFailed {
             message: redact_environment_message(&message, environment),
