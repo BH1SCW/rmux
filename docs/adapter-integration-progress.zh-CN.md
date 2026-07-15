@@ -40,7 +40,8 @@ stream。
 ## R-004 / A-005 安全输入边界
 
 R-004 没有改变 A-002 的 observe-only 契约，而是增加独立 runtime capability
-`sdk.pane.input.guarded`。公开 SDK 方法要求调用方同时提交稳定 `PaneId`、预期 pane
+`sdk.pane.input.guarded` 和 `sdk.pane.input.guarded.bracketed_paste`。后者用于区分会在
+Enter 前把 Codex TUI 文本封装为 bracketed paste 的 daemon。公开 SDK 方法要求调用方同时提交稳定 `PaneId`、预期 pane
 generation、预期 snapshot revision 和不超过 512 bytes 且无控制字符的 literal text。
 daemon 在同一受控临界区重新解析 pane、校验 generation/revision，并将 literal text 与
 编码后的 Enter 作为一个有界 PTY 写入。generation 或 revision 不匹配返回 typed error，

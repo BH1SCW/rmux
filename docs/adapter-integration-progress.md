@@ -41,7 +41,9 @@ reason, or a unified lifecycle stream.
 ## R-004 / A-005 safe-input boundary
 
 R-004 does not widen A-002's observe-only contract. It adds the independent
-runtime capability `sdk.pane.input.guarded`. The public SDK request carries a
+runtime capabilities `sdk.pane.input.guarded` and
+`sdk.pane.input.guarded.bracketed_paste`. The latter distinguishes daemons that
+frame Codex TUI text as bracketed paste before Enter. The public SDK request carries a
 stable `PaneId`, expected pane generation, expected snapshot revision, and no
 more than 512 bytes of control-free literal text. Under one controlled critical
 section, the daemon resolves the pane again, checks generation and revision,

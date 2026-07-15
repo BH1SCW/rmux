@@ -3,7 +3,8 @@ use crate::{Pane, Result, TerminalSizeSpec};
 use rmux_proto::{
     GuardedPaneInputRequest, PaneInputRequest, PaneResizeRequest, Request, ResizePaneAdjustment,
     ResizePaneRequest, Response, SendKeysExtRequest, SendKeysRequest,
-    CAPABILITY_SDK_GUARDED_PANE_INPUT, CAPABILITY_SDK_PANE_BY_ID,
+    CAPABILITY_SDK_GUARDED_PANE_INPUT, CAPABILITY_SDK_GUARDED_PANE_INPUT_BRACKETED_PASTE,
+    CAPABILITY_SDK_PANE_BY_ID,
 };
 
 use super::info::fetch_live_details_or_default;
@@ -82,7 +83,11 @@ pub(super) async fn send_guarded_text_and_enter(
     }
     crate::capabilities::require(
         pane.transport(),
-        &[CAPABILITY_SDK_PANE_BY_ID, CAPABILITY_SDK_GUARDED_PANE_INPUT],
+        &[
+            CAPABILITY_SDK_PANE_BY_ID,
+            CAPABILITY_SDK_GUARDED_PANE_INPUT,
+            CAPABILITY_SDK_GUARDED_PANE_INPUT_BRACKETED_PASTE,
+        ],
     )
     .await?;
     let response = pane
