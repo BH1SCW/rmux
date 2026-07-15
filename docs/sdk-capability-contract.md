@@ -1,6 +1,6 @@
 # Versioned SDK capability contract (R-003)
 
-`rmux-sdk 0.8.1` exposes a machine-readable declaration of the public SDK
+`rmux-sdk 0.9.0` exposes a machine-readable declaration of the public SDK
 surface that the conservative git-ai-chat RMUX adapter may use. The declaration
 is static: it describes the crate that was compiled, not whichever daemon a
 client happens to reach.
@@ -50,7 +50,7 @@ The JSON top level is:
   "contract": "rmux-sdk-capabilities",
   "contract_version": 1,
   "kind": "sdk_static",
-  "package": { "name": "rmux-sdk", "version": "0.8.1" },
+  "package": { "name": "rmux-sdk", "version": "0.9.0" },
   "capabilities": []
 }
 ```

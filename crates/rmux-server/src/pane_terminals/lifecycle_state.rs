@@ -330,10 +330,11 @@ fn format_command_field(command: &[String]) -> String {
 }
 
 fn quote_single_shell_command(command: &str) -> String {
+    let encoded = percent_encode(command.as_bytes());
     if !command.contains(char::is_whitespace) && !command.contains('"') && !command.contains('\\') {
-        return command.to_owned();
+        return encoded;
     }
-    format!("\"{}\"", command.replace('\\', "\\\\").replace('"', "\\\""))
+    format!("\"{encoded}\"")
 }
 
 fn encode_command_field(command: &[String]) -> String {
@@ -367,7 +368,7 @@ fn percent_encode(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{encode_command_field, terminal_size_from_geometry};
+    use super::{encode_command_field, format_command_field, terminal_size_from_geometry};
     use rmux_core::PaneGeometry;
     use rmux_proto::TerminalSize;
 
@@ -379,6 +380,15 @@ mod tests {
         ]);
 
         assert_eq!(encoded, "printf\u{1f}alpha%09beta%0Asecret%1Fgamma%25");
+        assert!(!encoded.contains('\t'));
+        assert!(!encoded.contains('\n'));
+    }
+
+    #[test]
+    fn single_command_encoding_removes_record_separators_and_percent_markers() {
+        let encoded = format_command_field(&["codex\tline\n%\"\\".to_owned()]);
+
+        assert_eq!(encoded, "\"codex%09line%0A%25%22%5C\"");
         assert!(!encoded.contains('\t'));
         assert!(!encoded.contains('\n'));
     }

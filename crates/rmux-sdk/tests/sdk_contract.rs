@@ -22,7 +22,7 @@ fn current_contract_has_stable_versions_and_complete_statuses() {
     assert_eq!(contract.kind(), SdkCapabilityContractKind::SdkStatic);
     assert_eq!(contract.package().name(), SDK_PACKAGE_NAME);
     assert_eq!(contract.package().version(), SDK_PACKAGE_VERSION);
-    assert_eq!(SDK_PACKAGE_VERSION, "0.8.1");
+    assert_eq!(SDK_PACKAGE_VERSION, "0.9.0");
     assert_eq!(contract.capabilities().len(), 20);
 
     for status in [

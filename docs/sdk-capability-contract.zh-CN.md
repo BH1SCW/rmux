@@ -1,6 +1,6 @@
 # 版本化 SDK 能力契约（R-003）
 
-`rmux-sdk 0.8.1` 提供机器可读的静态能力声明，供 git-ai-chat 的保守
+`rmux-sdk 0.9.0` 提供机器可读的静态能力声明，供 git-ai-chat 的保守
 observe-only RMUX 适配器判断可使用的公共 SDK 表面。该声明描述编译进 crate
 的能力，而不是某次连接所对应 daemon 的实时能力。
 
@@ -47,7 +47,7 @@ JSON 顶层结构为：
   "contract": "rmux-sdk-capabilities",
   "contract_version": 1,
   "kind": "sdk_static",
-  "package": { "name": "rmux-sdk", "version": "0.8.1" },
+  "package": { "name": "rmux-sdk", "version": "0.9.0" },
   "capabilities": []
 }
 ```

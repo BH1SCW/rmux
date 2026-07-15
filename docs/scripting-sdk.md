@@ -13,7 +13,7 @@ start browser shares.
 
 ```toml
 [dependencies]
-rmux-sdk = "0.8.1"
+rmux-sdk = "0.9.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
@@ -52,7 +52,7 @@ SDK clients should call `rmux capabilities --json` or use
 `Rmux::capabilities()` to negotiate daemon features. `rmux diagnose --json`
 reports build, platform, and runtime support details for debugging.
 
-`rmux-sdk 0.8.1` also exposes `sdk_capability_contract()` for the versioned,
+`rmux-sdk 0.9.0` also exposes `sdk_capability_contract()` for the versioned,
 static SDK surface. It does not replace daemon negotiation. See the
 [versioned SDK capability contract](sdk-capability-contract.md).
 
