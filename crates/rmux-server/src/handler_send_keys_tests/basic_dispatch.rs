@@ -98,15 +98,20 @@ async fn guarded_pane_input_writes_nothing_on_revision_mismatch_then_submits_onc
     let alpha = session_name("alpha");
     create_send_keys_test_session(&handler, &alpha).await;
     let target = PaneTarget::new(alpha.clone(), 0);
-    let pane_id = {
+    let (pane_id, generation) = {
         let state = handler.state.lock().await;
-        state
+        let pane_id = state
             .sessions
             .session(&alpha)
             .and_then(|session| session.window_at(0))
             .and_then(|window| window.pane(0))
             .map(rmux_core::Pane::id)
-            .expect("test pane has stable id")
+            .expect("test pane has stable id");
+        let generation = state
+            .pane_lifecycle(pane_id)
+            .expect("test pane has lifecycle")
+            .generation;
+        (pane_id, generation)
     };
     let revision = match handler
         .handle(Request::PaneSnapshot(rmux_proto::PaneSnapshotRequest {
@@ -123,10 +128,28 @@ async fn guarded_pane_input_writes_nothing_on_revision_mismatch_then_submits_onc
     };
     let capture = RawPaneInputProbe::start(&handler, &alpha, "guarded-input", 1).await;
 
+    let stale_generation = handler
+        .handle(Request::GuardedPaneInput(
+            rmux_proto::GuardedPaneInputRequest {
+                target: pane_ref.clone(),
+                expected_generation: generation.saturating_add(1),
+                expected_revision: revision,
+                text: "review inbox".to_owned(),
+            },
+        ))
+        .await;
+    assert!(matches!(
+        stale_generation,
+        Response::Error(ErrorResponse {
+            error: RmuxError::PaneGenerationChanged { .. }
+        })
+    ));
+
     let stale = handler
         .handle(Request::GuardedPaneInput(
             rmux_proto::GuardedPaneInputRequest {
                 target: pane_ref.clone(),
+                expected_generation: generation,
                 expected_revision: revision.saturating_add(1),
                 text: "review inbox".to_owned(),
             },
@@ -147,6 +170,7 @@ async fn guarded_pane_input_writes_nothing_on_revision_mismatch_then_submits_onc
         .handle(Request::GuardedPaneInput(
             rmux_proto::GuardedPaneInputRequest {
                 target: pane_ref,
+                expected_generation: generation,
                 expected_revision: revision,
                 text: "review inbox".to_owned(),
             },

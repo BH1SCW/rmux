@@ -46,6 +46,9 @@ pub(super) fn redact_environment_error(
         RmuxError::PaneRevisionChanged { expected, actual } => {
             RmuxError::PaneRevisionChanged { expected, actual }
         }
+        RmuxError::PaneGenerationChanged { expected, actual } => {
+            RmuxError::PaneGenerationChanged { expected, actual }
+        }
         RmuxError::ProcessStillRunning { message } => RmuxError::ProcessStillRunning { message },
         RmuxError::SpawnFailed { message } => RmuxError::SpawnFailed {
             message: redact_environment_message(&message, environment),

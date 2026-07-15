@@ -56,6 +56,22 @@ impl RequestHandler {
                 Ok(pane_id) => pane_id,
                 Err(error) => return Response::Error(ErrorResponse { error }),
             };
+            let actual_generation = match state.pane_lifecycle(pane_id) {
+                Some(lifecycle) => lifecycle.generation,
+                None => {
+                    return Response::Error(ErrorResponse {
+                        error: RmuxError::pane_not_found(target.session_name().clone(), pane_id),
+                    });
+                }
+            };
+            if actual_generation != request.expected_generation {
+                return Response::Error(ErrorResponse {
+                    error: RmuxError::pane_generation_changed(
+                        request.expected_generation,
+                        actual_generation,
+                    ),
+                });
+            }
             if state.pane_input_is_disabled(pane_id) {
                 return Response::Error(ErrorResponse {
                     error: RmuxError::Message("guarded input is disabled for pane".to_owned()),

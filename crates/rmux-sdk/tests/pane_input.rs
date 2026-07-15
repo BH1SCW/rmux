@@ -110,11 +110,17 @@ async fn guarded_text_and_enter_requires_the_exact_snapshot_revision() -> TestRe
     let indexed = session.pane(0, 0);
     let pane_id = indexed.id().await?.expect("pane has stable id");
     let pane = session.pane_by_id(pane_id).await?;
+    let generation = pane
+        .info()
+        .await?
+        .pane(pane_id)
+        .expect("pane info contains stable id")
+        .generation;
     let marker = "sdk_guarded_input_42";
     let command = format!("printf '{marker}\\n'");
 
     let stale = pane
-        .send_guarded_text_and_enter(0, &command)
+        .send_guarded_text_and_enter(generation, 0, &command)
         .await
         .expect_err("stale revision must fail before input");
     assert!(stale.to_string().contains("snapshot changed"));
@@ -122,7 +128,7 @@ async fn guarded_text_and_enter_requires_the_exact_snapshot_revision() -> TestRe
     let ready = pane.snapshot().await?;
     assert!(!ready.visible_text().contains(marker));
 
-    pane.send_guarded_text_and_enter(ready.revision, command)
+    pane.send_guarded_text_and_enter(generation, ready.revision, command)
         .await?;
     wait_for_revision_and_text(&pane, ready.revision, marker).await?;
 

@@ -450,10 +450,12 @@ impl Pane {
     /// transcript guard. A revision mismatch writes no bytes.
     pub async fn send_guarded_text_and_enter(
         &self,
+        expected_generation: u64,
         expected_revision: u64,
         text: impl AsRef<str>,
     ) -> Result<()> {
-        send_guarded_text_and_enter(self, expected_revision, text.as_ref()).await
+        send_guarded_text_and_enter(self, expected_generation, expected_revision, text.as_ref())
+            .await
     }
 
     /// Requests an absolute pane size through the daemon.

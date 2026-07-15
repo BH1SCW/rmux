@@ -448,6 +448,8 @@ pub struct PaneInputRequest {
 pub struct GuardedPaneInputRequest {
     /// Stable pane-id target. Slot targets are rejected by the SDK surface.
     pub target: PaneTargetRef,
+    /// Exact pane lifecycle generation observed by the caller.
+    pub expected_generation: u64,
     /// Exact revision returned by the snapshot used to authorize this input.
     pub expected_revision: u64,
     /// Literal UTF-8 text written before the Enter key.

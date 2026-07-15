@@ -131,6 +131,16 @@ pub enum RmuxError {
         /// Revision observed by the daemon before writing.
         actual: u64,
     },
+    /// A guarded input no longer matches the pane lifecycle generation.
+    #[error(
+        "pane generation changed before guarded input: expected generation {expected}, current generation {actual}"
+    )]
+    PaneGenerationChanged {
+        /// Generation supplied by the caller.
+        expected: u64,
+        /// Generation observed by the daemon before writing.
+        actual: u64,
+    },
 }
 
 impl RmuxError {
@@ -156,6 +166,12 @@ impl RmuxError {
     #[must_use]
     pub const fn pane_revision_changed(expected: u64, actual: u64) -> Self {
         Self::PaneRevisionChanged { expected, actual }
+    }
+
+    /// Creates a typed guarded-input generation mismatch.
+    #[must_use]
+    pub const fn pane_generation_changed(expected: u64, actual: u64) -> Self {
+        Self::PaneGenerationChanged { expected, actual }
     }
 
     /// Creates a typed spawn failure.
@@ -378,6 +394,7 @@ mod tests {
             20
         );
         assert_eq!(bincode_tag(&RmuxError::pane_revision_changed(1, 2)), 21);
+        assert_eq!(bincode_tag(&RmuxError::pane_generation_changed(1, 2)), 22);
     }
 
     #[test]

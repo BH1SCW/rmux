@@ -68,6 +68,7 @@ pub(super) async fn send_key(pane: &Pane, key: String) -> Result<()> {
 
 pub(super) async fn send_guarded_text_and_enter(
     pane: &Pane,
+    expected_generation: u64,
     expected_revision: u64,
     text: &str,
 ) -> Result<()> {
@@ -88,6 +89,7 @@ pub(super) async fn send_guarded_text_and_enter(
         .transport()
         .request(Request::GuardedPaneInput(GuardedPaneInputRequest {
             target: pane.proto_target_ref(),
+            expected_generation,
             expected_revision,
             text: text.to_owned(),
         }))

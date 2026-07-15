@@ -84,6 +84,14 @@ pub enum RmuxError {
         /// Revision observed by the daemon.
         actual: u64,
     },
+    /// A guarded input was rejected before writing because its pane generation changed.
+    #[non_exhaustive]
+    PaneGenerationChanged {
+        /// Generation supplied by the caller.
+        expected: u64,
+        /// Generation observed by the daemon.
+        actual: u64,
+    },
     /// The pane still has a running process and replacement was not requested.
     #[non_exhaustive]
     ProcessStillRunning {
@@ -218,6 +226,7 @@ impl RmuxError {
             Self::Transport { .. } => Some(TRANSPORT_HINT),
             Self::PaneNotFound { .. }
             | Self::PaneRevisionChanged { .. }
+            | Self::PaneGenerationChanged { .. }
             | Self::ProcessStillRunning { .. }
             | Self::SpawnFailed { .. }
             | Self::InvalidRegex { .. }
@@ -242,6 +251,7 @@ impl RmuxError {
             | Self::WaitTimeout { .. }
             | Self::PaneNotFound { .. }
             | Self::PaneRevisionChanged { .. }
+            | Self::PaneGenerationChanged { .. }
             | Self::ProcessStillRunning { .. }
             | Self::SpawnFailed { .. }
             | Self::InvalidRegex { .. }
@@ -261,6 +271,9 @@ fn map_known_protocol_error(source: rmux_proto::RmuxError) -> RmuxError {
         },
         rmux_proto::RmuxError::PaneRevisionChanged { expected, actual } => {
             RmuxError::PaneRevisionChanged { expected, actual }
+        }
+        rmux_proto::RmuxError::PaneGenerationChanged { expected, actual } => {
+            RmuxError::PaneGenerationChanged { expected, actual }
         }
         rmux_proto::RmuxError::ProcessStillRunning => RmuxError::ProcessStillRunning {
             message: rmux_proto::RmuxError::ProcessStillRunning.to_string(),
@@ -421,6 +434,10 @@ impl fmt::Display for RmuxError {
                 formatter,
                 "pane snapshot changed before guarded input: expected revision {expected}, current revision {actual}"
             ),
+            Self::PaneGenerationChanged { expected, actual } => write!(
+                formatter,
+                "pane generation changed before guarded input: expected generation {expected}, current generation {actual}"
+            ),
             Self::ProcessStillRunning { message } => {
                 write!(formatter, "pane process still running: {message}")
             }
@@ -446,6 +463,7 @@ impl Error for RmuxError {
             Self::WaitTimeout { source } => Some(source),
             Self::PaneNotFound { .. }
             | Self::PaneRevisionChanged { .. }
+            | Self::PaneGenerationChanged { .. }
             | Self::ProcessStillRunning { .. }
             | Self::SpawnFailed { .. }
             | Self::InvalidRegex { .. }
