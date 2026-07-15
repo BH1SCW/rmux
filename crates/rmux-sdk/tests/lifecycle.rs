@@ -13,8 +13,9 @@ use std::time::Duration;
 
 use rmux_proto::{encode_frame, FrameDecoder, HasSessionRequest, Request, Response};
 use rmux_sdk::{
-    CleanupPolicy, EnsureSession, LeaseState, PaneCloseOutcome, PaneInfo, PaneProcessState,
-    PaneRespawnOptions, ProcessSpec, RmuxBuilder, RmuxError, SessionName, SplitDirection,
+    CleanupPolicy, EnsureSession, LeaseState, PaneCloseOutcome, PaneInfo, PaneLaunchMode,
+    PaneProcessState, PaneRespawnOptions, ProcessSpec, RmuxBuilder, RmuxError, SessionName,
+    SplitDirection,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -195,11 +196,19 @@ async fn spawn_single_argv_binary_is_direct_and_shell_is_explicit() -> TestResul
         .keep_alive_on_exit(true)
         .await?;
     wait_for_visible_text(&pane, "sdk_direct_single_argv").await?;
+    assert_eq!(
+        only_pane_info(&pane.info().await?).launch_mode,
+        PaneLaunchMode::Argv
+    );
 
     pane.shell("printf 'sdk_explicit_shell\\n'; sleep 2")
         .kill_existing(true)
         .await?;
     wait_for_visible_text(&pane, "sdk_explicit_shell").await?;
+    assert_eq!(
+        only_pane_info(&pane.info().await?).launch_mode,
+        PaneLaunchMode::Shell
+    );
 
     harness.finish().await
 }

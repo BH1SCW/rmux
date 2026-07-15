@@ -367,6 +367,7 @@ impl FormatVariables for RuntimeFormatContext<'_> {
                 .pane_copy_mode_summary()
                 .map(|summary| summary.pane_search_string),
             "pane_start_command" => self.pane_start_command(),
+            "pane_start_command_mode" => self.pane_start_command_mode(),
             "pane_start_path" => self
                 .pane_start_path()
                 .or_else(|| self.environment_value_by_name("PWD"))

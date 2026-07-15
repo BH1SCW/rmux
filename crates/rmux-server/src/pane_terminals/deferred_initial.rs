@@ -75,6 +75,7 @@ impl HandlerState {
             window_id,
             pane_id: pane.id,
             command: spawn.command.map(ProcessCommand::display_command),
+            process_command: spawn.command.cloned(),
             working_directory: Some(lifecycle_cwd),
             private_environment: spawn.environment_overrides.map(<[String]>::to_vec),
             dimensions: terminal_size_from_geometry(pane.geometry),

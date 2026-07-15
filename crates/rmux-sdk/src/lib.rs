@@ -108,7 +108,10 @@ pub use handles::{
     PaneRespawnOptions, PaneSpawnBuilder, PaneSplitBuilder, Rmux, RmuxBuilder, Session,
     SplitDirection, Window, WindowCloseOutcome, WindowPane,
 };
-pub use info::{InfoSnapshot, PaneExitState, PaneInfo, PaneProcessState, SessionInfo, WindowInfo};
+pub use info::{
+    InfoSnapshot, PaneExitState, PaneInfo, PaneLaunchMode, PaneProcessState, SessionInfo,
+    WindowInfo,
+};
 pub use input::{
     DetachChord, DetachDetector, DetachOutcome, KeyCode, KeyConversionError, KeyEvent, KeyModifiers,
 };

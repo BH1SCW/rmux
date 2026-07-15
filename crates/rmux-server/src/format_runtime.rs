@@ -199,6 +199,10 @@ impl<'a> RuntimeFormatContext<'a> {
         self.pane_lifecycle()?.encoded_command()
     }
 
+    fn pane_start_command_mode(&self) -> Option<String> {
+        self.pane_lifecycle()?.command_mode().map(str::to_owned)
+    }
+
     fn pane_start_path(&self) -> Option<String> {
         self.pane_lifecycle()?
             .working_directory()

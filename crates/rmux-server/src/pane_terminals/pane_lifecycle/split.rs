@@ -222,6 +222,7 @@ impl HandlerState {
             window_id,
             pane_id: new_pane_id,
             command: command.map(ProcessCommand::display_command),
+            process_command: command.cloned(),
             working_directory: Some(lifecycle_cwd),
             private_environment: environment_overrides.map(<[String]>::to_vec),
             dimensions: terminal_size_from_geometry(new_pane_geometry),

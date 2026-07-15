@@ -20,7 +20,7 @@ use rmux_proto::{
 use tokio::time::sleep;
 
 const COMMAND_SURFACE_COUNT: usize = 79;
-const INTERNAL_REQUEST_COMMANDS: [&str; 43] = [
+const INTERNAL_REQUEST_COMMANDS: [&str; 44] = [
     "attach-session-ext",
     "attach-session-ext2",
     "attach-session-ext3",
@@ -30,6 +30,7 @@ const INTERNAL_REQUEST_COMMANDS: [&str; 43] = [
     "daemon-status",
     "detach-client-ext",
     "display-message-ext",
+    "guarded-pane-input",
     "handshake",
     "new-session-ext",
     "create-session-lease",

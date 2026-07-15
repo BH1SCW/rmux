@@ -618,11 +618,11 @@ async fn expect_list_windows(peer: &mut Peer) -> TestResult {
 }
 
 fn exited_details_line(code: i32) -> String {
-    format!("%1\t\t1\t{code}\t0\t80\t24\t0\t0\t1\t0\t0\t0\t\t1\t2\t3\t/tmp\n")
+    format!("%1\t\t1\t{code}\t0\t80\t24\t0\t0\t1\t0\t0\t0\t\t1\t2\t3\targv\t/tmp\n")
 }
 
 fn running_details_line() -> String {
-    "%1\t1234\t0\t\t\t80\t24\t0\t0\t1\t0\t0\t0\t\t1\t2\t3\t/tmp\n".to_owned()
+    "%1\t1234\t0\t\t\t80\t24\t0\t0\t1\t0\t0\t0\t\t1\t2\t3\targv\t/tmp\n".to_owned()
 }
 
 fn snapshot_response() -> PaneSnapshotResponse {

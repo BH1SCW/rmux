@@ -15,7 +15,7 @@
 //! Pane metadata in this module deliberately omits any `env` /
 //! `environment` field: per-pane process environment is not part of the
 //! sticky info surface and is never exposed to public SDK consumers. The
-//! [`PaneInfo`] vocabulary therefore covers `command`, `working_directory`,
+//! [`PaneInfo`] vocabulary therefore covers `command`, `launch_mode`, `working_directory`,
 //! `tags`, `size`, `process` state, `generation`, `revision`,
 //! `output_sequence`, and `exit_state` — but not `env`.
 //!
@@ -182,6 +182,10 @@ pub struct PaneInfo {
     /// rewrite argv on its way through the wire.
     #[serde(default)]
     pub command: Option<Vec<String>>,
+    /// Explicit launch mode recorded by the daemon. Older daemons and panes
+    /// without lifecycle provenance report [`PaneLaunchMode::Unknown`].
+    #[serde(default)]
+    pub launch_mode: PaneLaunchMode,
     /// Process working directory at the moment of the snapshot, when the
     /// daemon could resolve one.
     #[serde(default)]
@@ -221,6 +225,7 @@ impl PaneInfo {
             session_id,
             index: 0,
             command: None,
+            launch_mode: PaneLaunchMode::Unknown,
             working_directory: None,
             tags: Vec::new(),
             size: TerminalSizeSpec::default(),
@@ -231,6 +236,20 @@ impl PaneInfo {
             exit_state: None,
         }
     }
+}
+
+/// Provenance of the command used to launch a pane process.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum PaneLaunchMode {
+    /// The daemon or older protocol surface did not provide launch provenance.
+    #[default]
+    Unknown,
+    /// The process was launched directly from structured argv.
+    Argv,
+    /// The process was launched through shell command text.
+    Shell,
 }
 
 /// Sticky process-state vocabulary for a captured pane.

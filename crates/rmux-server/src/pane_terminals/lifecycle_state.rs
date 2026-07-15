@@ -2,7 +2,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use rmux_core::{PaneGeometry, PaneId};
-use rmux_proto::{SessionId, SessionName, TerminalSize, WindowId};
+use rmux_proto::{ProcessCommand, SessionId, SessionName, TerminalSize, WindowId};
 
 use super::{HandlerState, PaneExitMetadata};
 
@@ -64,6 +64,7 @@ pub(crate) struct PaneLifecycleState {
     pub(crate) window_id: WindowId,
     pub(crate) pane_id: PaneId,
     command: Option<Vec<String>>,
+    process_command: Option<ProcessCommand>,
     working_directory: Option<PathBuf>,
     private_environment: PrivatePaneEnvironment,
     tags: Vec<String>,
@@ -83,6 +84,7 @@ impl fmt::Debug for PaneLifecycleState {
             .field("window_id", &self.window_id)
             .field("pane_id", &self.pane_id)
             .field("command", &self.command)
+            .field("process_command", &self.process_command)
             .field("working_directory", &self.working_directory)
             .field("private_environment", &self.private_environment)
             .field("tags", &self.tags)
@@ -104,6 +106,14 @@ impl PaneLifecycleState {
 
     pub(crate) fn encoded_command(&self) -> Option<String> {
         self.command.as_deref().map(format_command_field)
+    }
+
+    pub(crate) fn command_mode(&self) -> Option<&'static str> {
+        self.process_command.as_ref().map(|command| match command {
+            ProcessCommand::Argv(_) => "argv",
+            ProcessCommand::Shell(_) => "shell",
+            _ => "unknown",
+        })
     }
 
     pub(crate) fn working_directory(&self) -> Option<&Path> {
@@ -131,6 +141,7 @@ pub(in crate::pane_terminals) struct PaneLifecycleSpawn {
     pub(in crate::pane_terminals) window_id: WindowId,
     pub(in crate::pane_terminals) pane_id: PaneId,
     pub(in crate::pane_terminals) command: Option<Vec<String>>,
+    pub(in crate::pane_terminals) process_command: Option<ProcessCommand>,
     pub(in crate::pane_terminals) working_directory: Option<PathBuf>,
     pub(in crate::pane_terminals) private_environment: Option<Vec<String>>,
     pub(in crate::pane_terminals) dimensions: TerminalSize,
@@ -180,6 +191,7 @@ impl HandlerState {
                 window_id: spawn.window_id,
                 pane_id: spawn.pane_id,
                 command: spawn.command,
+                process_command: spawn.process_command,
                 working_directory: spawn.working_directory,
                 private_environment: PrivatePaneEnvironment::new(
                     spawn.private_environment.as_deref(),

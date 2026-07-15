@@ -24,8 +24,8 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use rmux_sdk::{
-    InfoSnapshot, PaneExitState, PaneId, PaneInfo, PaneProcessState, SessionId, SessionInfo,
-    SessionName, TerminalSizeSpec, WindowId, WindowInfo,
+    InfoSnapshot, PaneExitState, PaneId, PaneInfo, PaneLaunchMode, PaneProcessState, SessionId,
+    SessionInfo, SessionName, TerminalSizeSpec, WindowId, WindowInfo,
 };
 
 fn assert_send<T: Send>() {}
@@ -158,6 +158,7 @@ fn populated_pane() -> PaneInfo {
             "bash".to_owned(),
             "-l".to_owned(),
         ]),
+        launch_mode: PaneLaunchMode::Argv,
         working_directory: Some("/srv/work/repo".to_owned()),
         tags: vec!["focus".to_owned(), "build".to_owned()],
         size: TerminalSizeSpec::new(120, 32),
@@ -336,6 +337,7 @@ fn info_snapshot_aggregates_sessions_windows_and_panes() {
                 session_id: SessionId::new(7),
                 index: 1,
                 command: None,
+                launch_mode: PaneLaunchMode::Unknown,
                 working_directory: None,
                 tags: Vec::new(),
                 size: TerminalSizeSpec::new(60, 32),
@@ -691,6 +693,7 @@ fn info_dto_field_sets_pin_the_v1_metadata_surface() {
             "session_id",
             "index",
             "command",
+            "launch_mode",
             "working_directory",
             "tags",
             "size",

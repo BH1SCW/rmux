@@ -330,7 +330,7 @@ async fn sticky_lifecycle_state_is_id_keyed_and_redacts_spawn_env() {
     };
 
     let list_format = concat!(
-        "#{pane_id}\t#{pane_start_command}\t#{pane_start_path}\t",
+        "#{pane_id}\t#{pane_start_command}\t#{pane_start_command_mode}\t#{pane_start_path}\t",
         "#{pane_lifecycle_generation}\t#{pane_output_sequence}\t",
         "#{RMUX_PRIVATE_INITIAL}\t#{RMUX_PRIVATE_SPLIT}\t#{RMUX_PRIVATE_RESPAWN}"
     )
@@ -350,6 +350,7 @@ async fn sticky_lifecycle_state_is_id_keyed_and_redacts_spawn_env() {
     };
     assert!(list_stdout.contains(&initial_pane_id.to_string()));
     assert!(list_stdout.contains(&split_pane_id.to_string()));
+    assert!(list_stdout.contains("\tshell\t"));
     assert!(!list_stdout.contains(&initial_secret));
     assert!(!list_stdout.contains(&split_secret));
 
@@ -458,7 +459,7 @@ async fn sticky_lifecycle_state_is_id_keyed_and_redacts_spawn_env() {
             target_window_index: Some(0),
             format: Some(
                 concat!(
-                    "#{pane_id}\t#{pane_start_command}\t#{pane_start_path}\t",
+                    "#{pane_id}\t#{pane_start_command}\t#{pane_start_command_mode}\t#{pane_start_path}\t",
                     "#{pane_lifecycle_generation}\t#{pane_output_sequence}\t",
                     "dead=#{pane_dead_status}\t#{RMUX_PRIVATE_INITIAL}\t",
                     "#{RMUX_PRIVATE_SPLIT}\t#{RMUX_PRIVATE_RESPAWN}"

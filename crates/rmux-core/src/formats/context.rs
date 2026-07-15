@@ -35,7 +35,7 @@ pub const DEFAULT_DISPLAY_MESSAGE_FORMAT: &str =
     "[#{session_name}] #{window_index}:#{window_name}, current pane #{pane_index} - (%H:%M %d-%b-%y)";
 
 /// The frozen tmux `format_table[]` variable inventory from the reference source.
-pub const TMUX_FORMAT_TABLE_NAMES: [&str; 192] = [
+pub const TMUX_FORMAT_TABLE_NAMES: [&str; 193] = [
     "active_window_index",
     "alternate_on",
     "alternate_saved_x",
@@ -146,6 +146,7 @@ pub const TMUX_FORMAT_TABLE_NAMES: [&str; 192] = [
     "pane_right",
     "pane_search_string",
     "pane_start_command",
+    "pane_start_command_mode",
     "pane_start_path",
     "pane_synchronized",
     "pane_tabs",

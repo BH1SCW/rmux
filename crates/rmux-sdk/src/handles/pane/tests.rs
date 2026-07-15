@@ -5,7 +5,8 @@ use super::info::{
 use super::snapshot::{cell_from_wire, snapshot_from_response};
 use super::target::{is_already_closed_error, TargetSelector};
 use crate::{
-    PaneAttributes, PaneColor, PaneId, PaneProcessState, PaneRef, RmuxError, TerminalSizeSpec,
+    PaneAttributes, PaneColor, PaneId, PaneLaunchMode, PaneProcessState, PaneRef, RmuxError,
+    TerminalSizeSpec,
 };
 use rmux_proto::{PaneSnapshotCell, PaneSnapshotCursor, PaneSnapshotResponse};
 
@@ -32,7 +33,7 @@ fn revision_from_details_is_never_zero() {
 
 #[test]
 fn parse_details_line_handles_empty_optional_fields() {
-    let line = "%2\t1234\t0\t\t\t80\t24\t10\t5\t1\t0\t128\t4\t\t0\t0\t0\t/tmp";
+    let line = "%2\t1234\t0\t\t\t80\t24\t10\t5\t1\t0\t128\t4\t\t0\t0\t0\t\t/tmp";
     let details = parse_details_line(line).expect("parses");
     assert_eq!(details.pane_id.unwrap().to_string(), "%2");
     assert_eq!(details.pid, Some(1234));
@@ -63,7 +64,8 @@ fn parse_details_line_returns_default_for_blank_or_short_input() {
 
 #[test]
 fn parse_details_line_preserves_tabs_inside_current_path() {
-    let line = "%2\t1234\t0\t\t\t80\t24\t10\t5\t1\t0\t128\t4\t\t0\t0\t0\t/tmp/odd\tdir\twith\ttabs";
+    let line =
+        "%2\t1234\t0\t\t\t80\t24\t10\t5\t1\t0\t128\t4\t\t0\t0\t0\targv\t/tmp/odd\tdir\twith\ttabs";
     let details = parse_details_line(line).expect("parses");
     assert_eq!(
         details.current_path.as_deref(),
@@ -74,7 +76,7 @@ fn parse_details_line_preserves_tabs_inside_current_path() {
 #[test]
 fn parse_details_line_decodes_sticky_lifecycle_fields_without_env() {
     let line = "%2\t1234\t0\t\t\t80\t24\t10\t5\t1\t0\t128\t4\tprintf\x1falpha%09beta%25\
-             \t3\t5\t7\t/tmp/start";
+             \t3\t5\t7\targv\t/tmp/start";
     let details = parse_details_line(line).expect("parses");
     assert_eq!(
         details.start_command.as_deref(),
@@ -83,23 +85,25 @@ fn parse_details_line_decodes_sticky_lifecycle_fields_without_env() {
     assert_eq!(details.generation, 3);
     assert_eq!(details.lifecycle_revision, 5);
     assert_eq!(details.output_sequence, 7);
+    assert_eq!(details.launch_mode, PaneLaunchMode::Argv);
     assert_eq!(details.current_path.as_deref(), Some("/tmp/start"));
 }
 
 #[test]
 fn parse_details_line_decodes_tmux_quoted_shell_command() {
     let line = "%2\t1234\t0\t\t\t80\t24\t10\t5\t1\t0\t128\t4\t\"sleep 60\"\
-             \t3\t5\t7\t/tmp/start";
+             \t3\t5\t7\tshell\t/tmp/start";
     let details = parse_details_line(line).expect("parses");
     assert_eq!(
         details.start_command.as_deref(),
         Some(["sleep 60".to_owned()].as_slice())
     );
+    assert_eq!(details.launch_mode, PaneLaunchMode::Shell);
 }
 
 #[test]
 fn parse_details_line_rejects_malformed_encoded_command() {
-    let line = "%2\t1234\t0\t\t\t80\t24\t10\t5\t1\t0\t128\t4\tbad%XX\t1\t1\t1\t/tmp";
+    let line = "%2\t1234\t0\t\t\t80\t24\t10\t5\t1\t0\t128\t4\tbad%XX\t1\t1\t1\targv\t/tmp";
     assert!(parse_details_line(line).is_err());
 }
 
@@ -240,13 +244,13 @@ fn pane_size_uses_details_when_present() {
 
 #[test]
 fn parse_details_line_rejects_malformed_pane_id_prefix() {
-    let line = "no-prefix\t1\t0\t\t\t1\t1\t0\t0\t1\t0\t0\t0\t\t0\t0\t0\t/tmp";
+    let line = "no-prefix\t1\t0\t\t\t1\t1\t0\t0\t1\t0\t0\t0\t\t0\t0\t0\t\t/tmp";
     assert!(parse_details_line(line).is_err());
 }
 
 #[test]
 fn parse_details_line_treats_unset_cursor_visibility_as_visible() {
-    let line = "%1\t1\t0\t\t\t1\t1\t0\t0\t\t0\t0\t0\t\t0\t0\t0\t/tmp";
+    let line = "%1\t1\t0\t\t\t1\t1\t0\t0\t\t0\t0\t0\t\t0\t0\t0\t\t/tmp";
     let details = parse_details_line(line).expect("parses");
     assert!(details.cursor_visible);
 }

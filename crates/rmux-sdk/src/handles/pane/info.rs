@@ -4,8 +4,8 @@ use std::hash::{Hash, Hasher};
 use crate::handles::session::unexpected_response;
 use crate::transport::TransportClient;
 use crate::{
-    InfoSnapshot, PaneExitState, PaneId, PaneInfo, PaneProcessState, PaneRef, Result, RmuxError,
-    SessionId, SessionInfo, TerminalSizeSpec, WindowId, WindowInfo,
+    InfoSnapshot, PaneExitState, PaneId, PaneInfo, PaneLaunchMode, PaneProcessState, PaneRef,
+    Result, RmuxError, SessionId, SessionInfo, TerminalSizeSpec, WindowId, WindowInfo,
 };
 use rmux_proto::{
     DisplayMessageRequest, ListPanesRequest, ListSessionsRequest, ListWindowsRequest, Request,
@@ -21,7 +21,7 @@ const PANE_INFO_FORMAT: &str =
      \t#{pane_width}\t#{pane_height}\t#{cursor_x}\t#{cursor_y}\t#{cursor_flag}\
      \t#{cursor_shape}\t#{history_bytes}\t#{history_size}\t#{pane_start_command}\
      \t#{pane_lifecycle_generation}\t#{pane_lifecycle_revision}\t#{pane_output_sequence}\
-     \t#{pane_start_path}";
+     \t#{pane_start_command_mode}\t#{pane_start_path}";
 
 #[derive(Debug, Clone)]
 pub(super) struct ListedPane {
@@ -60,6 +60,7 @@ pub(super) struct LiveDetails {
     pub(super) history_bytes: u64,
     pub(super) history_size: u64,
     pub(super) start_command: Option<Vec<String>>,
+    pub(super) launch_mode: PaneLaunchMode,
     pub(super) generation: u64,
     pub(super) lifecycle_revision: u64,
     pub(super) output_sequence: u64,
@@ -109,6 +110,7 @@ pub(super) async fn pane_info_snapshot(
     pane_info.process = derive_process_state(&details);
     pane_info.exit_state = derive_exit_state(&details);
     pane_info.command = details.start_command.clone();
+    pane_info.launch_mode = details.launch_mode;
     pane_info.working_directory = details.current_path.clone();
     pane_info.generation = details.generation;
     pane_info.revision = if details.lifecycle_revision == 0 {
@@ -170,6 +172,7 @@ pub(super) fn revision_from_details(details: &LiveDetails) -> u64 {
     details.history_bytes.hash(&mut hasher);
     details.history_size.hash(&mut hasher);
     details.start_command.hash(&mut hasher);
+    details.launch_mode.hash(&mut hasher);
     details.generation.hash(&mut hasher);
     details.lifecycle_revision.hash(&mut hasher);
     details.output_sequence.hash(&mut hasher);
@@ -361,8 +364,8 @@ pub(super) fn parse_details_line(line: &str) -> Result<LiveDetails> {
     // anchors the leading separators with `splitn` and treats the
     // remainder as the path verbatim instead of dropping characters past
     // an embedded tab.
-    let fields: Vec<&str> = line.splitn(18, '\t').collect();
-    if fields.len() < 18 {
+    let fields: Vec<&str> = line.splitn(19, '\t').collect();
+    if fields.len() < 19 {
         return Ok(LiveDetails::default());
     }
 
@@ -384,8 +387,17 @@ pub(super) fn parse_details_line(line: &str) -> Result<LiveDetails> {
         generation: parse_optional_u64(fields[14]).unwrap_or(0),
         lifecycle_revision: parse_optional_u64(fields[15]).unwrap_or(0),
         output_sequence: parse_optional_u64(fields[16]).unwrap_or(0),
-        current_path: optional_string(fields[17]),
+        launch_mode: parse_launch_mode(fields[17]),
+        current_path: optional_string(fields[18]),
     })
+}
+
+fn parse_launch_mode(value: &str) -> PaneLaunchMode {
+    match value {
+        "argv" => PaneLaunchMode::Argv,
+        "shell" => PaneLaunchMode::Shell,
+        _ => PaneLaunchMode::Unknown,
+    }
 }
 
 fn parse_session_line(line: &str) -> Result<ListedSession> {
