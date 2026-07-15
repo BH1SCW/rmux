@@ -113,6 +113,12 @@ async fn guarded_pane_input_writes_nothing_on_revision_mismatch_then_submits_onc
             .generation;
         (pane_id, generation)
     };
+    {
+        let mut state = handler.state.lock().await;
+        state
+            .append_bytes_to_pane_transcript_for_test(&alpha, 0, 0, b"\x1b[?2004h")
+            .expect("bracketed paste mode transcript update");
+    }
     let revision = match handler
         .handle(Request::PaneSnapshot(rmux_proto::PaneSnapshotRequest {
             target: target.clone(),
@@ -180,7 +186,9 @@ async fn guarded_pane_input_writes_nothing_on_revision_mismatch_then_submits_onc
         submitted,
         Response::SendKeys(SendKeysResponse { key_count: 2 })
     );
-    capture.assert_contents(&handler, b"review inbox\r").await;
+    capture
+        .assert_contents(&handler, b"\x1b[200~review inbox\x1b[201~\r")
+        .await;
 }
 
 #[tokio::test]

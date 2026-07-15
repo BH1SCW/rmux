@@ -81,12 +81,14 @@ impl RequestHandler {
                 Ok(inputs) => inputs,
                 Err(error) => return Response::Error(ErrorResponse { error }),
             };
-            let mut bytes = request.text.into_bytes();
             let enter = match encode_tokens_for_target(&state, &target, &["Enter".to_owned()]) {
                 Ok(enter) => enter,
                 Err(error) => return Response::Error(ErrorResponse { error }),
             };
-            bytes.extend(enter);
+            let bracketed_paste = state
+                .pane_screen_state(target.session_name(), pane_id)
+                .is_some_and(|screen| screen.mode & rmux_core::input::mode::MODE_BRACKETPASTE != 0);
+            let bytes = guarded_text_and_enter_bytes(&request.text, &enter, bracketed_paste);
 
             self.with_locked_pane_snapshot_revision(&inputs, |actual_revision| {
                 if actual_revision != request.expected_revision {
@@ -535,6 +537,27 @@ impl RequestHandler {
     }
 }
 
+fn guarded_text_and_enter_bytes(text: &str, enter: &[u8], bracketed_paste: bool) -> Vec<u8> {
+    const BRACKETED_PASTE_START: &[u8] = b"\x1b[200~";
+    const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
+
+    let framing_len = if bracketed_paste {
+        BRACKETED_PASTE_START.len() + BRACKETED_PASTE_END.len()
+    } else {
+        0
+    };
+    let mut bytes = Vec::with_capacity(text.len() + enter.len() + framing_len);
+    if bracketed_paste {
+        bytes.extend_from_slice(BRACKETED_PASTE_START);
+    }
+    bytes.extend_from_slice(text.as_bytes());
+    if bracketed_paste {
+        bytes.extend_from_slice(BRACKETED_PASTE_END);
+    }
+    bytes.extend_from_slice(enter);
+    bytes
+}
+
 pub(crate) fn resolve_pane_target_ref(
     state: &HandlerState,
     target: &PaneTargetRef,
@@ -575,4 +598,25 @@ fn resolve_pane_id(
         window_index,
         pane_index,
     ))
+}
+
+#[cfg(test)]
+mod guarded_input_tests {
+    use super::guarded_text_and_enter_bytes;
+
+    #[test]
+    fn guarded_input_frames_text_as_paste_before_enter_when_supported() {
+        assert_eq!(
+            guarded_text_and_enter_bytes("review inbox", b"\r", true),
+            b"\x1b[200~review inbox\x1b[201~\r"
+        );
+    }
+
+    #[test]
+    fn guarded_input_keeps_plain_terminal_encoding() {
+        assert_eq!(
+            guarded_text_and_enter_bytes("review inbox", b"\r", false),
+            b"review inbox\r"
+        );
+    }
 }
