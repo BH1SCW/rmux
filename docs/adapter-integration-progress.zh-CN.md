@@ -1,16 +1,16 @@
 # 外部适配器集成进度
 
-最后更新：2026-07-15
+最后更新：2026-07-16
 
 | Goal | 状态 | 证据 / 决策 |
 | --- | --- | --- |
 | R-001 能力基线 | 已完成并合并 | 实现提交 `9114299d836b`，个人 fork PR #1；Rust SDK 足以支持保守 observe-only 集成。 |
 | R-002 协议/API 缺口 | 未触发 | daemon identity、任意 cursor、typed terminal reason 和统一 lifecycle stream 仅在 A-002 证明存在通用需求时启动。 |
 | R-003 版本化 SDK 声明 | 已完成并合并 | `rmux-sdk 0.8.1`，契约版本 1，实现提交 `453554633ca2`，个人 fork 合并提交 `f9861cac31eb`；已具备严格 JSON 校验、打包门禁和隔离消费者。 |
-| R-004 guarded pane input | 已在个人 fork 分支完成 | 分支 `codex/r-004-guarded-pane-input`，实现提交 `8db74827cd5f`，Codex TUI 兼容修复 `edb0318ea113`；新增 capability-gated、generation/revision 双门禁的单次文本加 Enter 请求。未提交到上游。 |
+| R-004 guarded pane input | 已快进进入个人 fork `main` | `main` 提交 `ce097da51273`，包含 generation/revision 双门禁、bracketed paste 和 daemon 记录的 launch provenance；只推送 `BH1SCW/rmux`，未提交到上游。 |
 | A-001 适配器 mock | 下游已完成 | 独立适配器仓库已固定 R-001 能力语义。 |
 | A-002 真实 observe-only 适配器 | 下游已完成并合并 | adapter `main` 提交 `56017857c10c`；已消费 R-003，并通过 macOS CI 和真实双 daemon 验收。 |
-| A-005 Codex 安全唤醒 | 下游已实现并通过真实演示 | Adapter 提交 `c03856a8f721` 固定 R-004 SDK `8db74827cd5f`；130 项回归、独立复审和 Otty + RMUX + global bus 真实闭环通过，尚未合并或发布。 |
+| A-005 Codex 安全唤醒 | 下游已合并并通过真实演示 | Adapter `main` 提交 `e7cf5bf4197c` 固定 R-004 SDK `ce097da51273`；回归、独立复审和 Otty + RMUX + global bus 真实闭环通过，尚未发布独立新版本。 |
 
 ## A-002 依赖方式
 
@@ -56,7 +56,7 @@ Adapter 仍为 unsupported。PTY `write_all` 失败仍可能产生部分写入�
 
 ```toml
 [dependencies]
-rmux-sdk = { git = "https://github.com/BH1SCW/rmux.git", rev = "8db74827cd5f", version = "0.8.1", default-features = false }
+rmux-sdk = { git = "https://github.com/BH1SCW/rmux.git", rev = "ce097da51273", version = "0.9.0", default-features = false }
 ```
 
 真实 Codex TUI 会把同一 PTY 字节批次中的普通文本加 Enter 解释为多行编辑，而不是提交。
