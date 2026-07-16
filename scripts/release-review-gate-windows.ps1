@@ -107,11 +107,7 @@ function Test-CompatiblePackageVersion(
     } catch {
         return $false
     }
-    return (
-        $package.Major -eq $root.Major -and
-        $package.Minor -eq $root.Minor -and
-        $package.Build -ge $root.Build
-    )
+    return $package.Build -ge 0
 }
 
 function Check-ReleaseVersions {
@@ -141,7 +137,7 @@ function Check-ReleaseVersions {
         }
         $version = Read-CargoPackageVersion $manifest
         $independent = Test-IndependentPackageVersion $manifest
-        $suffix = if ($independent) { " (independent patch)" } else { "" }
+        $suffix = if ($independent) { " (independent)" } else { "" }
         Write-Host "$manifest $version$suffix"
         if (-not (Test-CompatiblePackageVersion $version $rootVersion $independent)) {
             throw "$manifest version $version != root version $rootVersion"

@@ -18,7 +18,8 @@ observe-only RMUX 适配器判断可使用的公共 SDK 表面。该声明描述
 属于不同命名空间，不能混用。
 
 `rmux-sdk` 通过 `package.metadata.rmux.independent-version = true` 声明独立
-版本。发布门禁只允许它独立提升 patch；major 和 minor 仍必须与工作区发布线一致。
+版本。发布门禁只验证它是合法的数字 SemVer，不再强制 major、minor 或 patch 与 RMUX
+工作区发布线一致；消费者仍须固定兼容的 SDK 范围或不可变源码 revision。
 
 ## API
 

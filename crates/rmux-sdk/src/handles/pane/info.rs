@@ -529,23 +529,32 @@ fn decode_command_field(value: &str) -> Result<Option<Vec<String>>> {
     if value.is_empty() {
         return Ok(None);
     }
-    let mut command = value
-        .split('\x1f')
+    let fields = value.split('\x1f').collect::<Vec<_>>();
+    if let [field] = fields.as_slice() {
+        return Ok(Some(vec![decode_single_command_field(field)?]));
+    }
+    let command = fields
+        .into_iter()
         .map(percent_decode_string)
         .collect::<Result<Vec<_>>>()?;
-    if command.len() == 1 {
-        command[0] = unquote_tmux_shell_command(&command[0]);
-    }
     Ok(Some(command))
 }
 
-fn unquote_tmux_shell_command(value: &str) -> String {
+fn decode_single_command_field(value: &str) -> Result<String> {
     let Some(inner) = value
         .strip_prefix('"')
         .and_then(|value| value.strip_suffix('"'))
     else {
-        return value.to_owned();
+        return percent_decode_string(value);
     };
+
+    // Current servers percent-encode every character that could be mistaken
+    // for legacy tmux quote escaping. Preserve old quoted fields that predate
+    // that encoding while never unescaping newly decoded backslashes.
+    if inner.contains('%') {
+        return percent_decode_string(inner);
+    }
+
     let mut unquoted = String::with_capacity(inner.len());
     let mut escaped = false;
     for character in inner.chars() {
@@ -561,7 +570,7 @@ fn unquote_tmux_shell_command(value: &str) -> String {
     if escaped {
         unquoted.push('\\');
     }
-    unquoted
+    percent_decode_string(&unquoted)
 }
 
 fn percent_decode_string(value: &str) -> Result<String> {

@@ -20,8 +20,9 @@ operation. Static IDs such as `pane.snapshot` are deliberately separate from
 daemon handshake IDs such as `protocol.capabilities`.
 
 `rmux-sdk` declares `package.metadata.rmux.independent-version = true`. Release
-gates therefore allow only its patch component to advance independently; its
-major and minor components must still match the workspace release line.
+gates therefore validate it as a numeric SemVer release without forcing its
+major, minor, or patch components to match the RMUX workspace release line.
+Consumers must still pin a compatible SDK range or immutable source revision.
 
 ## API
 

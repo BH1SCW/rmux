@@ -102,6 +102,17 @@ fn parse_details_line_decodes_tmux_quoted_shell_command() {
 }
 
 #[test]
+fn parse_details_line_round_trips_encoded_single_command_special_characters() {
+    let line = "%2\t1234\t0\t\t\t80\t24\t10\t5\t1\t0\t128\t4\t\"a%5Cb%09c%0A%25%22\"\
+             \t3\t5\t7\tshell\t/tmp/start";
+    let details = parse_details_line(line).expect("parses");
+    assert_eq!(
+        details.start_command.as_deref(),
+        Some(["a\\b\tc\n%\"".to_owned()].as_slice())
+    );
+}
+
+#[test]
 fn parse_details_line_rejects_malformed_encoded_command() {
     let line = "%2\t1234\t0\t\t\t80\t24\t10\t5\t1\t0\t128\t4\tbad%XX\t1\t1\t1\targv\t/tmp";
     assert!(parse_details_line(line).is_err());

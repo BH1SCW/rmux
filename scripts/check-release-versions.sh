@@ -8,7 +8,7 @@ Usage: scripts/check-release-versions.sh [--binary PATH]
 Verify that release-facing versions agree:
   - workspace.package.version in Cargo.toml
   - every RMUX workspace crate version from cargo metadata; packages marked
-    package.metadata.rmux.independent-version may advance patch versions only
+    package.metadata.rmux.independent-version use their own numeric SemVer line
   - snap/snapcraft.yaml, when present
   - rmux.1 release-facing version
   - SECURITY.md signed-checksum verification regex
@@ -107,13 +107,8 @@ for package in metadata["packages"]:
         independent = package_rmux_metadata.get("independent-version") is True
         if package_version != expected:
             package_triplet = numeric_triplet(package_version)
-            compatible_patch = (
-                independent
-                and package_triplet is not None
-                and package_triplet[:2] == expected_triplet[:2]
-                and package_triplet[2] >= expected_triplet[2]
-            )
-            if not compatible_patch:
+            compatible_independent = independent and package_triplet is not None
+            if not compatible_independent:
                 bad.append(f"{name}={package_version}")
 if bad:
     print("version mismatch: " + ", ".join(sorted(bad)), file=sys.stderr)
@@ -126,7 +121,7 @@ for package in sorted(
     key=lambda package: package["name"],
 ):
     independent = rmux_metadata(package).get("independent-version") is True
-    suffix = " (independent patch)" if independent else ""
+    suffix = " (independent)" if independent else ""
     print(f"{package['name']} {package['version']}{suffix}")
 PY
 
