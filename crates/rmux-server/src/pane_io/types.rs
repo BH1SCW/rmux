@@ -795,16 +795,19 @@ impl PaneOutputReceiver {
             items.push(item);
         }
 
-        let remaining = limit.saturating_sub(items.len());
-        if remaining == 0 {
+        // A retained gap must be reported in a later response. Mixing it after
+        // fast-path events lets a lag-only response discard those consumed
+        // events before the client can observe them.
+        if !items.is_empty() {
             return items;
         }
+
         let mut retained = self
             .inner
             .state
             .lock()
             .expect("pane output state mutex must not be poisoned")
-            .poll_cursor_batch(&mut self.cursor, self.passthrough_floor_sequence, remaining);
+            .poll_cursor_batch(&mut self.cursor, self.passthrough_floor_sequence, limit);
         items.append(&mut retained);
         items
     }
@@ -1138,6 +1141,47 @@ mod tests {
             receiver.try_recv().is_none(),
             "batching fast output must not replay the same retained events"
         );
+    }
+
+    #[test]
+    fn live_batch_returns_fast_events_before_a_retained_gap() {
+        let sender = pane_output_channel_with_limits(4, 64);
+        let mut receiver = sender.subscribe_live_from_sequence(0);
+        let total = FAST_PANE_OUTPUT_CHANNEL_CAPACITY + 16;
+
+        for index in 0..total {
+            sender.send(vec![u8::try_from(index % 256).expect("bounded byte")]);
+        }
+
+        let fast = receiver.try_recv_batch(total);
+        assert_eq!(fast.len(), FAST_PANE_OUTPUT_CHANNEL_CAPACITY);
+        for (expected, item) in fast.into_iter().enumerate() {
+            let OutputCursorItem::Event(event) = item else {
+                panic!("fast response must not replace consumed events with a gap");
+            };
+            assert_eq!(event.sequence(), expected as u64);
+        }
+
+        let lag = receiver.try_recv_batch(total);
+        assert_eq!(lag.len(), 1);
+        let OutputCursorItem::Gap(gap) = &lag[0] else {
+            panic!("the next response must report the retained gap");
+        };
+        assert_eq!(
+            gap.expected_sequence(),
+            FAST_PANE_OUTPUT_CHANNEL_CAPACITY as u64
+        );
+        assert_eq!(gap.resume_sequence(), (total - 4) as u64);
+        assert_eq!(gap.missed_events(), 12);
+
+        let retained = receiver.try_recv_batch(total);
+        assert_eq!(retained.len(), 4);
+        for (offset, item) in retained.into_iter().enumerate() {
+            let OutputCursorItem::Event(event) = item else {
+                panic!("retained replay must continue after the gap");
+            };
+            assert_eq!(event.sequence(), (total - 4 + offset) as u64);
+        }
     }
 
     #[tokio::test]
