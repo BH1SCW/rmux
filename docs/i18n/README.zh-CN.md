@@ -34,7 +34,7 @@
   <a href="#verification"><img src="https://img.shields.io/badge/unsafe-restricted-success.svg" alt="Unsafe policy"></a>
   <a href="https://github.com/Helvesec/rmux/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://img.shields.io/github/actions/workflow/status/Helvesec/rmux/ci.yml?branch=main&amp;event=push&amp;label=CI" alt="CI"></a>
   <a href="https://www.bestpractices.dev/projects/13290"><img src="https://www.bestpractices.dev/projects/13290/badge" alt="OpenSSF Best Practices"></a>
-  <a href="https://github.com/Helvesec/rmux/releases/tag/v0.8.0"><img src="https://img.shields.io/badge/rmux-0.8.0-informational.svg" alt="rmux 0.8.0"></a>
+  <a href="https://github.com/Helvesec/rmux/releases/tag/v0.9.0"><img src="https://img.shields.io/badge/rmux-0.9.0-informational.svg" alt="rmux 0.9.0"></a>
 </p>
 
 </div>
@@ -73,7 +73,7 @@ RMUX 是一个现代、异步、类型化的 Rust <strong>复用器</strong>，�
 - 公共 Rust SDK，用于类型化自动化和终端状态断言。
 - Ratatui widget，用于在 Rust 终端应用中渲染 RMUX pane。
 - 浏览器 Web Share，提供混合后量子端到端加密。
-- 面向 GitHub Releases、APT、RPM、Homebrew、WinGet、Scoop、Chocolatey 和 crates.io 的发布打包。
+- 面向 GitHub Releases、APT、RPM、Homebrew、WinGet、Scoop、Chocolatey 和 crates.io 公共 SDK crates 的发布打包。
 
 <a id="quick-start"></a>
 
@@ -117,7 +117,6 @@ rmux web-share --help
 | 平台 / 管理器 | 命令 |
 | :--- | :--- |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="../install/apple.svg"><img src="../install/apple-light.svg" width="28" alt="macOS"></picture> / Homebrew | `brew install rmux` |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="../install/windows.svg"><img src="../install/windows-light.svg" width="28" alt="Windows"></picture> / installer | `irm https://rmux.io/install.ps1 \| iex` |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="../install/windows.svg"><img src="../install/windows-light.svg" width="28" alt="Windows"></picture> / WinGet | `winget install rmux` |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="../install/windows.svg"><img src="../install/windows-light.svg" width="28" alt="Windows"></picture> / Scoop | `scoop bucket add rmux https://github.com/Helvesec/scoop-rmux && scoop install rmux` |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="../install/windows.svg"><img src="../install/windows-light.svg" width="28" alt="Windows"></picture> / Chocolatey | `choco install rmux` |
@@ -126,9 +125,13 @@ rmux web-share --help
 | <picture><source media="(prefers-color-scheme: dark)" srcset="../install/linux.svg"><img src="../install/linux-light.svg" width="28" alt="Linux"></picture> <picture><source media="(prefers-color-scheme: dark)" srcset="../install/apple.svg"><img src="../install/apple-light.svg" width="28" alt="macOS"></picture> / Nix | `nix profile install github:Helvesec/rmux` |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="../install/rust.svg"><img src="../install/rust-light.svg" width="28" alt="Rust"></picture> / Cargo | `cargo install rmux --locked` |
 
-直接下载（`.tar.gz`、`.deb`、`.rpm`、`.zip`）可在 [v0.8.0 GitHub Release](https://github.com/helvesec/rmux/releases/tag/v0.8.0) 获取。
+直接下载（`.tar.gz`、`.deb`、`.rpm`、`.zip`）可在 [v0.9.0 GitHub Release](https://github.com/Helvesec/rmux/releases/tag/v0.9.0) 获取。
 
-包管理器在注册表审核新版本时可能会滞后；直接下载和 rmux.io 安装器会跟随当前 GitHub Release。
+包管理器在注册表审核新版本时可能会滞后；在管理器更新前，请使用固定版本的 GitHub Release 下载。
+
+在 Windows 上，请解压完整的 `.zip`，并将解压后的包根目录加入
+`PATH`。`rmux.exe`、`rmux-daemon.exe` 和 `libexec/rmux/rmux.exe`
+必须保持在同一包布局中；仅复制公开可执行文件并不是有效安装。
 
 对于 Unix `.tar.gz` 直接下载，请在解压后的归档目录中运行
 `./install.sh --prefix ~/.local`。该安装器会保留所需的 `bin/` 和
@@ -280,9 +283,9 @@ fn render(snapshot: PaneSnapshot, area: Rect, buffer: &mut Buffer) {
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://rmux.io/rmux-architecture-dark.png?v=0.8.0-web-share">
-  <source media="(prefers-color-scheme: light)" srcset="https://rmux.io/rmux-architecture-light.png?v=0.8.0-web-share">
-  <img src="https://rmux.io/rmux-architecture-dark.png?v=0.8.0-web-share" alt="RMUX 运行时架构" width="800">
+  <source media="(prefers-color-scheme: dark)" srcset="https://rmux.io/rmux-architecture-dark.png?v=0.9.0-web-share">
+  <source media="(prefers-color-scheme: light)" srcset="https://rmux.io/rmux-architecture-light.png?v=0.9.0-web-share">
+  <img src="https://rmux.io/rmux-architecture-dark.png?v=0.9.0-web-share" alt="RMUX 运行时架构" width="800">
 </picture>
 
 </div>

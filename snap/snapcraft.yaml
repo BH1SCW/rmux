@@ -1,6 +1,6 @@
 name: rmux
 title: RMUX
-version: "0.8.0"
+version: "0.9.0"
 summary: Rust terminal multiplexer with tmux-style commands
 description: |
   RMUX is a terminal multiplexer with a tmux-style command line, daemon-backed
@@ -31,7 +31,7 @@ parts:
     build-packages:
       - curl
     override-pull: |
-      curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+      curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.96.1
       . "$HOME/.cargo/env"
       ln -sf "$HOME/.cargo/bin/cargo" /usr/local/bin/cargo
       ln -sf "$HOME/.cargo/bin/rustc" /usr/local/bin/rustc

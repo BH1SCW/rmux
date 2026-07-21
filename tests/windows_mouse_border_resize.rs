@@ -1,7 +1,7 @@
 #![cfg(windows)]
 
 use std::error::Error;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -10,11 +10,12 @@ use rmux_pty::{write_windows_console_mouse_drag, ChildCommand, SpawnedPty, Termi
 #[path = "support/windows_cli_serial.rs"]
 mod windows_cli_serial;
 
-const ATTACH_READY_DELAY: Duration = Duration::from_millis(700);
+const ATTACH_READY_TIMEOUT: Duration = Duration::from_secs(8);
 const MOUSE_SETTLE_DELAY: Duration = Duration::from_millis(900);
 const MOUSE_GEOMETRY_CHANGE_TIMEOUT: Duration = Duration::from_secs(6);
 const ATTACH_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 const RMUX_MOUSE_BORDER_RMUX_BIN_ENV: &str = "RMUX_MOUSE_BORDER_RMUX_BIN";
+const RMUX_MOUSE_BORDER_RMUX_DAEMON_BIN_ENV: &str = "RMUX_MOUSE_BORDER_RMUX_DAEMON_BIN";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PaneGeometry {
@@ -30,7 +31,7 @@ fn mouse_drag_on_vertical_border_resizes_horizontal_split_through_attach_binding
 ) -> Result<(), Box<dyn Error>> {
     let _serial_guard = windows_cli_serial::acquire("mouse-border-resize-horizontal")?;
     let label = unique_label("mouse-border-resize-h")?;
-    let _server = ServerGuard::new(label.clone());
+    let _server = ServerGuard::new(label.clone())?;
     let session = "i70h";
 
     create_split_session(&label, session, "-h")?;
@@ -64,11 +65,49 @@ fn mouse_drag_on_vertical_border_resizes_horizontal_split_through_attach_binding
 }
 
 #[test]
+fn mouse_drag_on_vertical_border_shrinks_horizontal_split_through_attach_binding(
+) -> Result<(), Box<dyn Error>> {
+    let _serial_guard = windows_cli_serial::acquire("mouse-border-resize-horizontal-shrink")?;
+    let label = unique_label("mouse-border-resize-h-shrink")?;
+    let _server = ServerGuard::new(label.clone())?;
+    let session = "i70hs";
+
+    create_split_session(&label, session, "-h")?;
+    let before = pane_geometries(&label, session)?;
+    let left = pane_by_index(&before, 0)?;
+    let right = pane_by_index(&before, 1)?;
+    let border_x = left.left.saturating_add(left.width);
+    let y = left.top.saturating_add(1);
+
+    let mut attach = AttachGuard::spawn(&label, session, false)?;
+    let after = drag_until_geometry_changes(
+        &mut attach,
+        &label,
+        session,
+        &before,
+        MouseDrag::new(border_x, y, border_x.saturating_sub(5), y),
+    )?;
+    let resized_left = pane_by_index(&after, 0)?;
+    let resized_right = pane_by_index(&after, 1)?;
+
+    assert!(
+        resized_left.width < left.width,
+        "left pane should shrink after dragging the vertical border left; before={before:?} after={after:?}"
+    );
+    assert!(
+        resized_right.left < right.left,
+        "right pane should move left after border drag; before={before:?} after={after:?}"
+    );
+
+    Ok(())
+}
+
+#[test]
 fn mouse_drag_on_horizontal_border_resizes_vertical_split_through_attach_binding(
 ) -> Result<(), Box<dyn Error>> {
     let _serial_guard = windows_cli_serial::acquire("mouse-border-resize-vertical")?;
     let label = unique_label("mouse-border-resize-v")?;
-    let _server = ServerGuard::new(label.clone());
+    let _server = ServerGuard::new(label.clone())?;
     let session = "i70v";
 
     create_split_session(&label, session, "-v")?;
@@ -102,10 +141,48 @@ fn mouse_drag_on_horizontal_border_resizes_vertical_split_through_attach_binding
 }
 
 #[test]
+fn mouse_drag_on_horizontal_border_shrinks_vertical_split_through_attach_binding(
+) -> Result<(), Box<dyn Error>> {
+    let _serial_guard = windows_cli_serial::acquire("mouse-border-resize-vertical-shrink")?;
+    let label = unique_label("mouse-border-resize-v-shrink")?;
+    let _server = ServerGuard::new(label.clone())?;
+    let session = "i70vs";
+
+    create_split_session(&label, session, "-v")?;
+    let before = pane_geometries(&label, session)?;
+    let top = pane_by_index(&before, 0)?;
+    let bottom = pane_by_index(&before, 1)?;
+    let x = top.left.saturating_add(1);
+    let border_y = top.top.saturating_add(top.height);
+
+    let mut attach = AttachGuard::spawn(&label, session, false)?;
+    let after = drag_until_geometry_changes(
+        &mut attach,
+        &label,
+        session,
+        &before,
+        MouseDrag::new(x, border_y, x, border_y.saturating_sub(3)),
+    )?;
+    let resized_top = pane_by_index(&after, 0)?;
+    let resized_bottom = pane_by_index(&after, 1)?;
+
+    assert!(
+        resized_top.height < top.height,
+        "top pane should shrink after dragging the horizontal border up; before={before:?} after={after:?}"
+    );
+    assert!(
+        resized_bottom.top < bottom.top,
+        "bottom pane should move up after border drag; before={before:?} after={after:?}"
+    );
+
+    Ok(())
+}
+
+#[test]
 fn mouse_drag_border_does_not_resize_when_mouse_option_is_off() -> Result<(), Box<dyn Error>> {
     let _serial_guard = windows_cli_serial::acquire("mouse-border-resize-mouse-off")?;
     let label = unique_label("mouse-border-resize-off")?;
-    let _server = ServerGuard::new(label.clone());
+    let _server = ServerGuard::new(label.clone())?;
     let session = "i70off";
 
     create_split_session_with_mouse(&label, session, "-h", false)?;
@@ -131,7 +208,7 @@ fn mouse_drag_border_does_not_resize_when_mouse_option_is_off() -> Result<(), Bo
 fn mouse_drag_border_does_not_resize_when_binding_is_unbound() -> Result<(), Box<dyn Error>> {
     let _serial_guard = windows_cli_serial::acquire("mouse-border-resize-unbound")?;
     let label = unique_label("mouse-border-resize-unbound")?;
-    let _server = ServerGuard::new(label.clone());
+    let _server = ServerGuard::new(label.clone())?;
     let session = "i70unbound";
 
     create_split_session(&label, session, "-h")?;
@@ -164,7 +241,7 @@ fn mouse_drag_border_does_not_resize_when_binding_is_unbound() -> Result<(), Box
 fn mouse_drag_border_read_only_attach_does_not_resize() -> Result<(), Box<dyn Error>> {
     let _serial_guard = windows_cli_serial::acquire("mouse-border-resize-read-only")?;
     let label = unique_label("mouse-border-resize-readonly")?;
-    let _server = ServerGuard::new(label.clone());
+    let _server = ServerGuard::new(label.clone())?;
     let session = "i70readonly";
 
     create_split_session(&label, session, "-h")?;
@@ -190,7 +267,7 @@ fn mouse_drag_border_read_only_attach_does_not_resize() -> Result<(), Box<dyn Er
 fn mouse_drag_border_binding_pipeline_preserves_mouse_event() -> Result<(), Box<dyn Error>> {
     let _serial_guard = windows_cli_serial::acquire("mouse-border-resize-binding-pipeline")?;
     let label = unique_label("mouse-border-resize-pipeline")?;
-    let _server = ServerGuard::new(label.clone());
+    let _server = ServerGuard::new(label.clone())?;
     let session = "i70pipeline";
 
     create_split_session(&label, session, "-h")?;
@@ -231,7 +308,7 @@ fn mouse_drag_border_binding_pipeline_preserves_mouse_event() -> Result<(), Box<
 fn mouse_drag_border_resizes_inside_three_pane_layout() -> Result<(), Box<dyn Error>> {
     let _serial_guard = windows_cli_serial::acquire("mouse-border-resize-three-pane")?;
     let label = unique_label("mouse-border-resize-three")?;
-    let _server = ServerGuard::new(label.clone());
+    let _server = ServerGuard::new(label.clone())?;
     let session = "i70three";
 
     create_split_session(&label, session, "-h")?;
@@ -270,7 +347,7 @@ fn mouse_drag_border_resizes_inside_three_pane_layout() -> Result<(), Box<dyn Er
 fn malformed_mouse_sgr_does_not_resize_or_crash_attach() -> Result<(), Box<dyn Error>> {
     let _serial_guard = windows_cli_serial::acquire("mouse-border-resize-malformed")?;
     let label = unique_label("mouse-border-resize-malformed")?;
-    let _server = ServerGuard::new(label.clone());
+    let _server = ServerGuard::new(label.clone())?;
     let session = "i70malformed";
 
     create_split_session(&label, session, "-h")?;
@@ -470,11 +547,8 @@ struct AttachGuard {
 
 impl AttachGuard {
     fn spawn(label: &str, session: &str, read_only: bool) -> Result<Self, Box<dyn Error>> {
-        let mut args = vec![
-            "-L".to_owned(),
-            label.to_owned(),
-            "attach-session".to_owned(),
-        ];
+        let mut args = rmux_endpoint_args(label);
+        args.push("attach-session".to_owned());
         if read_only {
             args.push("-r".to_owned());
         }
@@ -483,7 +557,7 @@ impl AttachGuard {
             .args(args)
             .size(TerminalSize::new(80, 24))
             .spawn()?;
-        wait_for_attach_client(label, session, ATTACH_READY_DELAY)?;
+        wait_for_attach_client(label, session, ATTACH_READY_TIMEOUT)?;
         Ok(Self {
             label: label.to_owned(),
             child,
@@ -553,11 +627,41 @@ impl Drop for AttachGuard {
 
 struct ServerGuard {
     label: String,
+    daemon: Option<Child>,
 }
 
 impl ServerGuard {
-    fn new(label: String) -> Self {
-        Self { label }
+    fn new(label: String) -> Result<Self, Box<dyn Error>> {
+        let daemon = match std::env::var_os(RMUX_MOUSE_BORDER_RMUX_DAEMON_BIN_ENV) {
+            Some(binary) => {
+                let ready = rmux_os::daemon::StartupReadyEvent::new()?;
+                let mut child = Command::new(binary)
+                    .arg("--__internal-daemon")
+                    .arg(package_pipe_name(&label)?)
+                    .arg("--startup-ready-event")
+                    .arg(ready.name())
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()?;
+                match ready.wait(Duration::from_secs(15)) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err("packaged mouse smoke daemon did not become ready".into());
+                    }
+                    Err(error) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(error.into());
+                    }
+                }
+                Some(child)
+            }
+            None => None,
+        };
+        Ok(Self { label, daemon })
     }
 }
 
@@ -569,13 +673,48 @@ impl Drop for ServerGuard {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+        if let Some(mut daemon) = self.daemon.take() {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                match daemon.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => thread::sleep(Duration::from_millis(25)),
+                    Err(_) => break,
+                }
+            }
+            let _ = daemon.kill();
+            let _ = daemon.wait();
+        }
     }
 }
 
 fn rmux_command(label: &str) -> Command {
     let mut command = Command::new(rmux_binary());
-    command.args(["-L", label]);
+    command.args(rmux_endpoint_args(label));
     command
+}
+
+fn rmux_endpoint_args(label: &str) -> Vec<String> {
+    vec!["-L".to_owned(), label.to_owned()]
+}
+
+fn package_pipe_name(label: &str) -> Result<String, Box<dyn Error>> {
+    let output = assert_success(
+        Command::new(rmux_binary())
+            .args(["-L", label, "diagnose", "--json"])
+            .stdin(Stdio::null())
+            .output()?,
+        "resolve packaged mouse smoke endpoint",
+    )?;
+    let diagnostics: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let pipe_name = diagnostics
+        .get("socket_path")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("diagnose output omitted socket_path")?;
+    if !pipe_name.starts_with(r"\\.\pipe\rmux-") || !pipe_name.contains("-il-") {
+        return Err(format!("diagnose returned a non-canonical Windows pipe: {pipe_name}").into());
+    }
+    Ok(pipe_name.to_owned())
 }
 
 fn rmux_binary() -> std::path::PathBuf {

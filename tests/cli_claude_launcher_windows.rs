@@ -76,6 +76,7 @@ fn run_attached_probe(
         .env("TMUX", r"\\.\pipe\outer-tmux,123,0")
         .env("RMUX_PANE", "%outer")
         .env("TMUX_PANE", "%outer")
+        .allow_explicit_job_breakaway()
         .size(TerminalSize::new(100, 30));
     if mode == FakeClaudeMode::CreateMateThroughTmuxInheritance {
         command = command.env("RMUX_CLAUDE_TEST_CREATE_SWARM_FALLBACK", "1");
@@ -97,7 +98,7 @@ fn run_attached_probe(
 
     let output = wait_for_needles_or_error(&mut attached, &needles, Duration::from_secs(45))?;
 
-    let _ = wait_for_needles_or_terminate(&mut attached, &[b"[exited]"], Duration::from_secs(6))?;
+    let _ = wait_for_needles_or_terminate(&mut attached, &[b"[exited]"], Duration::from_secs(1))?;
     terminate_spawned(&mut attached);
     let fake_log = fs::read_to_string(&fake_claude_log).unwrap_or_default();
 
@@ -152,6 +153,7 @@ use std::time::Duration;
 
 fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
+    let create_mate = std::env::var_os("RMUX_CLAUDE_TEST_CREATE_SWARM_FALLBACK").is_some();
     let tmux_env = std::env::var("TMUX").unwrap_or_default();
     let tmux_pane_env = std::env::var("TMUX_PANE").unwrap_or_default();
     let shell_env = std::env::var("SHELL").unwrap_or_default();
@@ -194,7 +196,7 @@ fn main() {
         writeln!(file, "tmux_version_stdout={}", version.trim()).expect("append version");
     }
     let _ = io::stdout().flush();
-    if std::env::var_os("RMUX_CLAUDE_TEST_CREATE_SWARM_FALLBACK").is_some() {
+    if create_mate {
         let default_shell = Command::new("tmux")
             .arg("show-options")
             .arg("-gqv")
@@ -264,7 +266,14 @@ fn main() {
         }
         let _ = io::stdout().flush();
     }
-    thread::sleep(Duration::from_millis(750));
+    // A detached mate becomes visible only after the lead exits. Keep both
+    // panes alive concurrently without racing their equal-duration sleeps.
+    let lead_hold = if create_mate {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_secs(30)
+    };
+    thread::sleep(lead_hold);
 }
 "##,
     )?;

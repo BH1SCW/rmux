@@ -18,6 +18,10 @@ impl PrivatePaneEnvironment {
     pub(crate) fn as_slice(&self) -> &[String] {
         &self.0
     }
+
+    fn to_vec(&self) -> Vec<String> {
+        self.0.clone()
+    }
 }
 
 impl fmt::Debug for PrivatePaneEnvironment {
@@ -66,7 +70,9 @@ pub(crate) struct PaneLifecycleState {
     command: Option<Vec<String>>,
     process_command: Option<ProcessCommand>,
     working_directory: Option<PathBuf>,
+    respawn_shell: PathBuf,
     private_environment: PrivatePaneEnvironment,
+    respawn_environment: PrivatePaneEnvironment,
     tags: Vec<String>,
     dimensions: TerminalSize,
     pub(crate) process: PaneLifecycleProcessState,
@@ -84,7 +90,6 @@ impl fmt::Debug for PaneLifecycleState {
             .field("window_id", &self.window_id)
             .field("pane_id", &self.pane_id)
             .field("command", &self.command)
-            .field("process_command", &self.process_command)
             .field("working_directory", &self.working_directory)
             .field("private_environment", &self.private_environment)
             .field("tags", &self.tags)
@@ -104,6 +109,11 @@ impl PaneLifecycleState {
         self.command.as_deref()
     }
 
+    #[cfg(test)]
+    pub(crate) fn process_command(&self) -> Option<&ProcessCommand> {
+        self.process_command.as_ref()
+    }
+
     pub(crate) fn encoded_command(&self) -> Option<String> {
         self.command.as_deref().map(format_command_field)
     }
@@ -121,6 +131,11 @@ impl PaneLifecycleState {
     }
 
     #[cfg(test)]
+    pub(crate) fn respawn_shell(&self) -> &Path {
+        &self.respawn_shell
+    }
+
+    #[cfg(test)]
     pub(crate) fn tags(&self) -> &[String] {
         &self.tags
     }
@@ -134,16 +149,34 @@ impl PaneLifecycleState {
     pub(crate) fn private_environment(&self) -> &[String] {
         self.private_environment.as_slice()
     }
+
+    #[cfg(test)]
+    pub(crate) fn respawn_environment(&self) -> &[String] {
+        self.respawn_environment.as_slice()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct PaneRespawnProvenance {
+    pub(crate) process_command: Option<ProcessCommand>,
+    pub(crate) working_directory: Option<PathBuf>,
+    pub(crate) shell: PathBuf,
+    pub(crate) private_environment: Vec<String>,
 }
 
 pub(in crate::pane_terminals) struct PaneLifecycleSpawn {
     pub(in crate::pane_terminals) session_id: SessionId,
     pub(in crate::pane_terminals) window_id: WindowId,
     pub(in crate::pane_terminals) pane_id: PaneId,
-    pub(in crate::pane_terminals) command: Option<Vec<String>>,
     pub(in crate::pane_terminals) process_command: Option<ProcessCommand>,
     pub(in crate::pane_terminals) working_directory: Option<PathBuf>,
+    pub(in crate::pane_terminals) respawn_shell: PathBuf,
     pub(in crate::pane_terminals) private_environment: Option<Vec<String>>,
+    /// Overrides the private environment retained for later command-less
+    /// respawns. `None` records the current private environment as the
+    /// baseline; respawn paths pass `Some` to keep the original baseline when
+    /// `-e` applies only to the replacement process.
+    pub(in crate::pane_terminals) respawn_environment: Option<Vec<String>>,
     pub(in crate::pane_terminals) dimensions: TerminalSize,
     pub(in crate::pane_terminals) pid: Option<u32>,
 }
@@ -152,6 +185,14 @@ impl HandlerState {
     #[cfg(windows)]
     pub(crate) fn pane_start_command_for_id(&self, pane_id: PaneId) -> Option<&[String]> {
         self.pane_lifecycle.get(&pane_id)?.command.as_deref()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn pane_start_process_command_for_id(
+        &self,
+        pane_id: PaneId,
+    ) -> Option<&ProcessCommand> {
+        self.pane_lifecycle.get(&pane_id)?.process_command.as_ref()
     }
 
     #[cfg(windows)]
@@ -175,7 +216,24 @@ impl HandlerState {
         spawn: PaneLifecycleSpawn,
         process: PaneLifecycleProcessState,
     ) -> u64 {
-        let previous = self.pane_lifecycle.remove(&spawn.pane_id);
+        let PaneLifecycleSpawn {
+            session_id,
+            window_id,
+            pane_id,
+            process_command,
+            working_directory,
+            respawn_shell,
+            private_environment,
+            respawn_environment,
+            dimensions,
+            pid: _,
+        } = spawn;
+        let command = process_command
+            .as_ref()
+            .map(ProcessCommand::display_command);
+        let respawn_environment =
+            respawn_environment.unwrap_or_else(|| private_environment.clone().unwrap_or_default());
+        let previous = self.pane_lifecycle.remove(&pane_id);
         let generation = previous
             .as_ref()
             .map_or(1, |state| state.generation.saturating_add(1));
@@ -185,19 +243,19 @@ impl HandlerState {
         let output_sequence = previous.as_ref().map_or(0, |state| state.output_sequence);
 
         self.pane_lifecycle.insert(
-            spawn.pane_id,
+            pane_id,
             PaneLifecycleState {
-                session_id: spawn.session_id,
-                window_id: spawn.window_id,
-                pane_id: spawn.pane_id,
-                command: spawn.command,
-                process_command: spawn.process_command,
-                working_directory: spawn.working_directory,
-                private_environment: PrivatePaneEnvironment::new(
-                    spawn.private_environment.as_deref(),
-                ),
+                session_id,
+                window_id,
+                pane_id,
+                command,
+                process_command,
+                working_directory,
+                respawn_shell,
+                private_environment: PrivatePaneEnvironment::new(private_environment.as_deref()),
+                respawn_environment: PrivatePaneEnvironment::new(Some(&respawn_environment)),
                 tags: Vec::new(),
-                dimensions: spawn.dimensions,
+                dimensions,
                 process,
                 generation,
                 revision,
@@ -313,6 +371,16 @@ impl HandlerState {
     pub(crate) fn pane_lifecycle(&self, pane_id: PaneId) -> Option<&PaneLifecycleState> {
         self.pane_lifecycle.get(&pane_id)
     }
+
+    pub(crate) fn pane_respawn_provenance(&self, pane_id: PaneId) -> Option<PaneRespawnProvenance> {
+        let lifecycle = self.pane_lifecycle.get(&pane_id)?;
+        Some(PaneRespawnProvenance {
+            process_command: lifecycle.process_command.clone(),
+            working_directory: lifecycle.working_directory.clone(),
+            shell: lifecycle.respawn_shell.clone(),
+            private_environment: lifecycle.respawn_environment.to_vec(),
+        })
+    }
 }
 
 pub(crate) fn terminal_size_from_geometry(geometry: PaneGeometry) -> TerminalSize {
@@ -330,11 +398,10 @@ fn format_command_field(command: &[String]) -> String {
 }
 
 fn quote_single_shell_command(command: &str) -> String {
-    let encoded = percent_encode(command.as_bytes());
     if !command.contains(char::is_whitespace) && !command.contains('"') && !command.contains('\\') {
-        return encoded;
+        return command.to_owned();
     }
-    format!("\"{encoded}\"")
+    format!("\"{}\"", command.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 fn encode_command_field(command: &[String]) -> String {
@@ -368,7 +435,7 @@ fn percent_encode(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{encode_command_field, format_command_field, terminal_size_from_geometry};
+    use super::{encode_command_field, terminal_size_from_geometry};
     use rmux_core::PaneGeometry;
     use rmux_proto::TerminalSize;
 
@@ -380,15 +447,6 @@ mod tests {
         ]);
 
         assert_eq!(encoded, "printf\u{1f}alpha%09beta%0Asecret%1Fgamma%25");
-        assert!(!encoded.contains('\t'));
-        assert!(!encoded.contains('\n'));
-    }
-
-    #[test]
-    fn single_command_encoding_removes_record_separators_and_percent_markers() {
-        let encoded = format_command_field(&["codex\tline\n%\"\\".to_owned()]);
-
-        assert_eq!(encoded, "\"codex%09line%0A%25%22%5C\"");
         assert!(!encoded.contains('\t'));
         assert!(!encoded.contains('\n'));
     }
