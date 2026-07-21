@@ -265,6 +265,8 @@ impl Pane {
         pane
     }
 
+    // Used by optional SDK modules that are compiled by the all-targets test surface.
+    #[allow(dead_code)]
     pub(crate) fn proto_target_ref(&self) -> rmux_proto::PaneTargetRef {
         match self.stable_id {
             Some(pane_id) => {
