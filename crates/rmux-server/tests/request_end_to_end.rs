@@ -24,7 +24,7 @@ const HANDLER_DISPATCH_ANCHORS: [&str; 2] = [
     "async fn dispatch_request(",
     "async fn dispatch_request_inner(",
 ];
-const INTERNAL_REQUEST_COMMANDS: [&str; 50] = [
+const INTERNAL_REQUEST_COMMANDS: [&str; 51] = [
     "attach-session-ext",
     "attach-session-ext2",
     "attach-session-ext3",
@@ -34,6 +34,7 @@ const INTERNAL_REQUEST_COMMANDS: [&str; 50] = [
     "daemon-status",
     "detach-client-ext",
     "display-message-ext",
+    "guarded-pane-input",
     "handshake",
     "new-session-ext",
     "create-session-lease",

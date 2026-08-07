@@ -477,11 +477,11 @@ fn tmux_format_table_names_sorted_invariant() {
             pair[1]
         );
     }
-    assert_eq!(TMUX_FORMAT_TABLE_NAMES.len(), 192);
+    assert_eq!(TMUX_FORMAT_TABLE_NAMES.len(), 193);
 }
 
 #[test]
-fn is_known_covers_all_192_table_entries() {
+fn is_known_covers_all_193_table_entries() {
     use rmux_core::formats::TMUX_FORMAT_TABLE_NAMES;
     for name in TMUX_FORMAT_TABLE_NAMES {
         assert!(

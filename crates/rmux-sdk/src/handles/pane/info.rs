@@ -4,8 +4,8 @@ use std::hash::{Hash, Hasher};
 use crate::handles::session::unexpected_response;
 use crate::transport::TransportClient;
 use crate::{
-    InfoSnapshot, PaneExitState, PaneId, PaneInfo, PaneProcessState, PaneRef, Result, RmuxError,
-    SessionId, SessionInfo, TerminalSizeSpec, WindowId, WindowInfo,
+    InfoSnapshot, PaneExitState, PaneId, PaneInfo, PaneLaunchMode, PaneProcessState, PaneRef,
+    Result, RmuxError, SessionId, SessionInfo, TerminalSizeSpec, WindowId, WindowInfo,
 };
 use rmux_proto::{ListPanesRequest, ListSessionsRequest, ListWindowsRequest, Request, Response};
 
@@ -30,7 +30,7 @@ const PANE_INFO_FORMAT: &str =
     "#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{pane_dead_status}\t#{pane_dead_signal}\
      \t#{pane_width}\t#{pane_height}\t#{cursor_x}\t#{cursor_y}\t#{cursor_flag}\
      \t#{cursor_shape}\t#{history_bytes}\t#{history_size}\t#{pane_start_command}\
-     \t#{pane_lifecycle_generation}\t#{pane_lifecycle_revision}\t#{pane_output_sequence}\
+     \t#{pane_start_command_mode}\t#{pane_lifecycle_generation}\t#{pane_lifecycle_revision}\t#{pane_output_sequence}\
      \t#{pane_start_path}";
 const PANE_TITLE_FORMAT: &str = "#{pane_id}\t#{pane_title}";
 
@@ -85,6 +85,7 @@ pub(super) struct LiveDetails {
     pub(super) history_bytes: u64,
     pub(super) history_size: u64,
     pub(super) start_command: Option<Vec<String>>,
+    pub(super) launch_mode: PaneLaunchMode,
     pub(super) generation: u64,
     pub(super) lifecycle_revision: u64,
     pub(super) output_sequence: u64,
@@ -173,6 +174,7 @@ async fn pane_info_snapshot_at_target(
     pane_info.process = derive_process_state(&details);
     pane_info.exit_state = derive_exit_state(&details);
     pane_info.command = details.start_command.clone();
+    pane_info.launch_mode = details.launch_mode;
     pane_info.working_directory = details.current_path.clone();
     pane_info.generation = details.generation;
     pane_info.revision = if details.lifecycle_revision == 0 {

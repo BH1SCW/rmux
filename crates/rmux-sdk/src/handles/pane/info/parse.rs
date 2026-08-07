@@ -1,4 +1,4 @@
-use crate::{PaneId, Result, RmuxError, SessionId, WindowId};
+use crate::{PaneId, PaneLaunchMode, Result, RmuxError, SessionId, WindowId};
 
 use super::super::target::parse_error;
 use super::{ListedPane, ListedSession, LiveDetails, PaneInfoLocation, PaneInfoParentIdentity};
@@ -12,8 +12,8 @@ pub(crate) fn parse_details_line(line: &str) -> Result<LiveDetails> {
     // anchors the leading separators with `splitn` and treats the
     // remainder as the path verbatim instead of dropping characters past
     // an embedded tab.
-    let fields: Vec<&str> = line.splitn(18, '\t').collect();
-    if fields.len() < 18 {
+    let fields: Vec<&str> = line.splitn(19, '\t').collect();
+    if fields.len() < 19 {
         return Ok(LiveDetails::default());
     }
 
@@ -32,11 +32,20 @@ pub(crate) fn parse_details_line(line: &str) -> Result<LiveDetails> {
         history_bytes: parse_optional_u64(fields[11]).unwrap_or(0),
         history_size: parse_optional_u64(fields[12]).unwrap_or(0),
         start_command: decode_command_field(fields[13])?,
-        generation: parse_optional_u64(fields[14]).unwrap_or(0),
-        lifecycle_revision: parse_optional_u64(fields[15]).unwrap_or(0),
-        output_sequence: parse_optional_u64(fields[16]).unwrap_or(0),
-        current_path: optional_string(fields[17]),
+        launch_mode: parse_launch_mode(fields[14]),
+        generation: parse_optional_u64(fields[15]).unwrap_or(0),
+        lifecycle_revision: parse_optional_u64(fields[16]).unwrap_or(0),
+        output_sequence: parse_optional_u64(fields[17]).unwrap_or(0),
+        current_path: optional_string(fields[18]),
     })
+}
+
+fn parse_launch_mode(value: &str) -> PaneLaunchMode {
+    match value {
+        "argv" => PaneLaunchMode::Argv,
+        "shell" => PaneLaunchMode::Shell,
+        _ => PaneLaunchMode::Unknown,
+    }
 }
 
 pub(super) fn parse_session_line(line: &str) -> Result<ListedSession> {

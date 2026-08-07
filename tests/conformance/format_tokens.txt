@@ -108,6 +108,7 @@ pane_pipe_pid
 pane_right
 pane_search_string
 pane_start_command
+pane_start_command_mode
 pane_start_path
 pane_synchronized
 pane_tabs

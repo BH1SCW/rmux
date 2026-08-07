@@ -581,6 +581,7 @@
     "scripts/verify-package.sh",
     "scripts/verify-release-ref.sh",
     "scripts/verify-release-tag-protection.sh",
+    "scripts/verify-rmux-sdk-package-consumer.sh",
     "scripts/verify-rpm-package.sh",
     "scripts/windows_ctrl_matrix.ps1",
     "snap/snapcraft.yaml",
