@@ -39,11 +39,16 @@ impl PaneAlertCoalescer {
             .and_modify(|pending| {
                 pending.bell_count = pending.bell_count.saturating_add(event.bell_count);
                 pending.title_changed |= event.title_changed;
+                pending.path_changed |= event.path_changed;
                 pending.clipboard_set |= event.clipboard_set;
                 pending
                     .clipboard_writes
                     .extend(event.clipboard_writes.iter().cloned());
+                pending
+                    .clipboard_queries
+                    .extend(event.clipboard_queries.iter().copied());
                 pending.mouse_mode_changed |= event.mouse_mode_changed;
+                pending.alternate_mode_changed |= event.alternate_mode_changed;
                 pending.queue_activity_alert |= event.queue_activity_alert;
             })
             .or_insert(event);
@@ -83,9 +88,12 @@ mod tests {
             bell_count,
             title_changed: false,
             title_change: None,
+            path_changed: false,
             clipboard_set: false,
             clipboard_writes: Vec::new(),
+            clipboard_queries: Vec::new(),
             mouse_mode_changed: false,
+            alternate_mode_changed: false,
             queue_activity_alert: true,
             generation,
         }
@@ -95,6 +103,14 @@ mod tests {
         PaneAlertEvent {
             title_changed: true,
             title_change: None,
+            queue_activity_alert: false,
+            ..alert_event(pane_id, generation, 0)
+        }
+    }
+
+    fn path_event(pane_id: u32, generation: Option<u64>) -> PaneAlertEvent {
+        PaneAlertEvent {
+            path_changed: true,
             queue_activity_alert: false,
             ..alert_event(pane_id, generation, 0)
         }
@@ -111,6 +127,14 @@ mod tests {
     fn mouse_mode_event(pane_id: u32, generation: Option<u64>) -> PaneAlertEvent {
         PaneAlertEvent {
             mouse_mode_changed: true,
+            queue_activity_alert: false,
+            ..alert_event(pane_id, generation, 0)
+        }
+    }
+
+    fn alternate_mode_event(pane_id: u32, generation: Option<u64>) -> PaneAlertEvent {
+        PaneAlertEvent {
+            alternate_mode_changed: true,
             queue_activity_alert: false,
             ..alert_event(pane_id, generation, 0)
         }
@@ -156,6 +180,25 @@ mod tests {
         assert!(first.queue_activity_alert);
     }
 
+    /// A coalesced OSC 7 change must survive the same way a title change does:
+    /// dropping it would leave the outer terminal on the previous directory
+    /// with no later event to correct it (issue #182).
+    #[test]
+    fn pane_alert_callback_state_preserves_coalesced_path_changes() {
+        let mut state = PaneAlertCoalescer::default();
+
+        assert!(state.push(alert_event(1, Some(7), 0)));
+        assert!(!state.push(path_event(1, Some(7))));
+
+        let events = state.take_pending();
+        let first = events
+            .iter()
+            .find(|event| event.pane_id == PaneId::new(1))
+            .expect("first pane event");
+        assert!(first.path_changed);
+        assert!(first.queue_activity_alert);
+    }
+
     #[test]
     fn pane_alert_callback_state_preserves_coalesced_clipboard_events() {
         let mut state = PaneAlertCoalescer::default();
@@ -185,6 +228,22 @@ mod tests {
             .find(|event| event.pane_id == PaneId::new(1))
             .expect("first pane event");
         assert!(first.mouse_mode_changed);
+        assert!(first.queue_activity_alert);
+    }
+
+    #[test]
+    fn pane_alert_callback_state_preserves_coalesced_alternate_mode_changes() {
+        let mut state = PaneAlertCoalescer::default();
+
+        assert!(state.push(alert_event(1, Some(7), 0)));
+        assert!(!state.push(alternate_mode_event(1, Some(7))));
+
+        let events = state.take_pending();
+        let first = events
+            .iter()
+            .find(|event| event.pane_id == PaneId::new(1))
+            .expect("first pane event");
+        assert!(first.alternate_mode_changed);
         assert!(first.queue_activity_alert);
     }
 

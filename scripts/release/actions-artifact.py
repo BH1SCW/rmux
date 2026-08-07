@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import time
 from datetime import datetime, timedelta, timezone
@@ -17,6 +18,9 @@ DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 SHA = re.compile(r"[0-9a-f]{40}")
 REPOSITORY = "Helvesec/rmux"
 REPOSITORY_ID = 1239918790
+ACTIVE_RUN_STATUSES = frozenset(
+    {"queued", "in_progress", "requested", "waiting", "pending"}
+)
 
 
 def artifact_timestamp(value: Any, label: str) -> str:
@@ -73,6 +77,13 @@ def verify_run_identity(args: argparse.Namespace) -> None:
         args.expected_event,
         args.expected_head_branch,
     )
+    allows_non_success = (
+        args.allow_running_current_run or args.allow_completed_failed_run
+    )
+    if allows_non_success and all(value is None for value in expected):
+        raise ValueError(
+            "non-success artifact verification requires exact run identity"
+        )
     if all(value is None for value in expected):
         return
     if any(value is None for value in expected):
@@ -92,8 +103,6 @@ def verify_run_identity(args: argparse.Namespace) -> None:
         "run_attempt": 1,
         "head_sha": args.expected_source_sha,
         "head_branch": args.expected_head_branch,
-        "status": "completed",
-        "conclusion": "success",
     }
     for field, value in wanted.items():
         if run.get(field) != value:
@@ -103,6 +112,31 @@ def verify_run_identity(args: argparse.Namespace) -> None:
         or run.get("head_repository", {}).get("id") != REPOSITORY_ID
     ):
         raise ValueError("workflow run repository identity mismatch")
+    if args.allow_running_current_run:
+        current_run = os.environ.get("GITHUB_RUN_ID")
+        current_attempt = os.environ.get("GITHUB_RUN_ATTEMPT")
+        if current_run != str(args.run_id) or current_attempt != "1":
+            raise ValueError(
+                "running artifact verification is not the current attempt-1 run"
+            )
+        if (
+            os.environ.get("GITHUB_SHA") != args.expected_source_sha
+            or os.environ.get("GITHUB_REF_NAME") != args.expected_head_branch
+            or os.environ.get("GITHUB_EVENT_NAME") != args.expected_event
+        ):
+            raise ValueError(
+                "running artifact verification differs from the current context"
+            )
+        if (
+            run.get("status") not in ACTIVE_RUN_STATUSES
+            or run.get("conclusion") is not None
+        ):
+            raise ValueError("current workflow run is not actively in progress")
+    elif args.allow_completed_failed_run:
+        if run.get("status") != "completed" or run.get("conclusion") != "failure":
+            raise ValueError("workflow run is not a completed failed run")
+    elif run.get("status") != "completed" or run.get("conclusion") != "success":
+        raise ValueError("workflow run is not completed successfully")
 
 
 def load_artifacts(args: argparse.Namespace) -> list[dict[str, Any]]:
@@ -216,6 +250,9 @@ def parse_args() -> argparse.Namespace:
             "--expected-event", choices=("workflow_call", "workflow_dispatch")
         )
         command.add_argument("--expected-head-branch")
+        run_mode = command.add_mutually_exclusive_group()
+        run_mode.add_argument("--allow-running-current-run", action="store_true")
+        run_mode.add_argument("--allow-completed-failed-run", action="store_true")
         command.add_argument("--include-retention", action="store_true")
         if name in {"resolve-id", "verify"}:
             command.add_argument("--artifact-id", type=int, required=True)

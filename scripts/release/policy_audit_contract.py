@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Validate the disarmed policy-audit configuration and its schemas."""
+"""Validate the authority-gated policy-audit configuration and its schemas."""
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 from pathlib import Path
 from typing import Any
+
+from release_authority import validate_activation
 
 REPOSITORY = "Helvesec/rmux"
 REPOSITORY_ID = 1239918790
@@ -24,6 +27,20 @@ AUDIT_WORKFLOW_STATE_KEYS = {
     ".github/workflows/release-promotion-simulation.yml": "policy_simulation_workflow",
 }
 GITHUB_ACTIONS_APP_ID = 15368
+POLICY_BUNDLE_PATHS = (
+    ".github/release/policy-audit-contract.json",
+    ".github/release/release-activation.json",
+    ".github/release/schemas/policy-audit-predicate.schema.json",
+    ".github/release/schemas/policy-audit-reference.schema.json",
+    ".rmux-policy-audit/release-policy-root.json",
+    "scripts/release/actions-artifact.py",
+    "scripts/release/github_actions.py",
+    "scripts/release/policy-audit.py",
+    "scripts/release/policy_audit_contract.py",
+    "scripts/release/policy_audit_live_state.py",
+    "scripts/release/policy_audit_model.py",
+    "scripts/release/release_authority.py",
+)
 REQUIRED_CHECK_CONTEXTS = (
     "Cross-target Windows build check",
     "Linux SDK v1 daemon smoke",
@@ -63,14 +80,30 @@ API_GETS = (
     ),
     ("release_environment", "/repos/Helvesec/rmux/environments/release"),
     (
+        "release_environment_policies",
+        "/repos/Helvesec/rmux/environments/release/deployment-branch-policies?per_page=100&page=1",
+    ),
+    (
         "release_policy_audit",
         "/repos/Helvesec/rmux/environments/release-policy-audit",
+    ),
+    (
+        "release_policy_audit_policies",
+        "/repos/Helvesec/rmux/environments/release-policy-audit/deployment-branch-policies?per_page=100&page=1",
     ),
     (
         "release_publication",
         "/repos/Helvesec/rmux/environments/release-publication",
     ),
+    (
+        "release_publication_policies",
+        "/repos/Helvesec/rmux/environments/release-publication/deployment-branch-policies?per_page=100&page=1",
+    ),
     ("release_tagging", "/repos/Helvesec/rmux/environments/release-tagging"),
+    (
+        "release_tagging_policies",
+        "/repos/Helvesec/rmux/environments/release-tagging/deployment-branch-policies?per_page=100&page=1",
+    ),
     ("repository", "/repositories/1239918790"),
     (
         "self_hosted_runners",
@@ -82,14 +115,6 @@ API_GETS = (
         "/repos/Helvesec/rmux/rulesets/18792083",
     ),
 )
-CAPABILITIES = {
-    "downstream_channels",
-    "github_release_publication",
-    "policy_audit",
-    "promotion_authorization",
-    "publication_receipt",
-    "signed_tag_creation",
-}
 
 
 def read_object(path: Path, label: str) -> dict[str, Any]:
@@ -107,37 +132,10 @@ def _positive(value: Any, label: str) -> None:
         raise ValueError(f"{label} must be a positive integer")
 
 
-def validate_activation(value: dict[str, Any]) -> None:
-    expected_keys = {
-        "schema_version",
-        "status",
-        "description",
-        "cutover_pr",
-        "runtime_override_allowed",
-        "capabilities",
-    }
-    if set(value) != expected_keys:
-        raise ValueError("release activation ledger keys changed")
-    if (
-        value["schema_version"] != 1
-        or value["status"] != "disarmed"
-        or value["cutover_pr"] != "PR8"
-        or value["runtime_override_allowed"] is not False
-        or not isinstance(value["description"], str)
-        or not value["description"]
-    ):
-        raise ValueError("release activation ledger is not fail-closed")
-    capabilities = value["capabilities"]
-    if not isinstance(capabilities, dict) or set(capabilities) != CAPABILITIES:
-        raise ValueError("release activation capabilities changed")
-    if any(capabilities[name] is not False for name in CAPABILITIES):
-        raise ValueError("every release capability must remain false before PR8")
-
-
-def validate_contract(value: dict[str, Any], *, require_disarmed: bool) -> None:
+def validate_contract(value: dict[str, Any], *, require_configured: bool) -> None:
     if (
         value.get("schema_version") != 1
-        or value.get("status") != "review-only-disarmed"
+        or value.get("status") != "active-authority-gated"
         or value.get("repository")
         != {
             "id": REPOSITORY_ID,
@@ -150,7 +148,7 @@ def validate_contract(value: dict[str, Any], *, require_disarmed: bool) -> None:
     if value.get("activation") != {
         "ledger": ".github/release/release-activation.json",
         "capability": "policy_audit",
-        "required_value": False,
+        "required_value": True,
         "runtime_override_allowed": False,
     }:
         raise ValueError("policy audit activation binding changed")
@@ -163,7 +161,7 @@ def validate_contract(value: dict[str, Any], *, require_disarmed: bool) -> None:
         "preparer_job": "prepare-policy-audit",
         "privileged_action": PRIVILEGED_ACTION_PATH,
         "privileged_job": "policy-audit",
-        "privileged_job_condition": "disabled-in-promoter",
+        "privileged_job_condition": "release-activation-ledger",
         "environment": "release-policy-audit",
         "runner_image": "ubuntu-22.04",
         "workflow_id": 316425885,
@@ -193,7 +191,7 @@ def validate_contract(value: dict[str, Any], *, require_disarmed: bool) -> None:
             raise ValueError("policy audit App slug is invalid")
     elif identity != (None, None, None):
         raise ValueError("unconfigured policy audit App cannot carry an identity")
-    if require_disarmed and configured is not True:
+    if require_configured and configured is not True:
         raise ValueError("repository contract must bind the installed audit App")
     lifecycle = value.get("token_lifecycle")
     if not isinstance(lifecycle, dict) or lifecycle.get("collector_methods") != ["GET"]:
@@ -257,30 +255,91 @@ def _job_block(workflow: str, name: str, next_name: str) -> str:
     return workflow.split(marker, 1)[1].split(next_marker, 1)[0]
 
 
+def _policy_bundle_paths(workflow: str) -> tuple[str, ...]:
+    step_marker = "      - id: bundle\n"
+    path_marker = "          path: |\n"
+    end_marker = "          if-no-files-found: error\n"
+    if workflow.count(step_marker) != 1:
+        raise ValueError("policy audit bundle step boundary changed")
+    step = workflow.split(step_marker, 1)[1].split("\n      - ", 1)[0]
+    if step.count(path_marker) != 1 or step.count(end_marker) != 1:
+        raise ValueError("policy audit bundle path boundary changed")
+    block = step.split(path_marker, 1)[1].split(end_marker, 1)[0]
+    paths: list[str] = []
+    for line in block.splitlines():
+        if not line.startswith("            "):
+            raise ValueError("policy audit bundle path indentation changed")
+        path = line.strip()
+        if not path or path in paths:
+            raise ValueError("policy audit bundle contains an empty or duplicate path")
+        paths.append(path)
+    return tuple(paths)
+
+
+def _validate_policy_bundle_imports(root: Path, paths: tuple[str, ...]) -> None:
+    bundled_python = {
+        path
+        for path in paths
+        if path.startswith("scripts/release/") and path.endswith(".py")
+    }
+    local_modules = {
+        candidate.stem: candidate.relative_to(root).as_posix()
+        for candidate in (root / "scripts" / "release").glob("*.py")
+        if candidate.stem.isidentifier()
+    }
+    for relative_path in sorted(bundled_python):
+        source_path = root / relative_path
+        try:
+            tree = ast.parse(source_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, SyntaxError) as error:
+            raise ValueError(
+                f"policy audit bundle Python source is invalid: {relative_path}"
+            ) from error
+        imported_modules: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported_modules.update(
+                    alias.name.split(".", 1)[0] for alias in node.names
+                )
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                imported_modules.add(node.module.split(".", 1)[0])
+        for module in sorted(imported_modules & local_modules.keys()):
+            dependency = local_modules[module]
+            if dependency not in bundled_python:
+                raise ValueError(
+                    f"policy audit bundle omits local import {dependency} "
+                    f"required by {relative_path}"
+                )
+
+
 def validate_repository_contracts(root: Path) -> None:
     release = root / ".github" / "release"
     activation = read_object(release / "release-activation.json", "activation ledger")
     contract = read_object(release / "policy-audit-contract.json", "audit contract")
     validate_activation(activation)
-    validate_contract(contract, require_disarmed=True)
+    validate_contract(contract, require_configured=True)
     candidate_workflow = read_object(
         release / "candidate-workflow-contract.json", "candidate workflow contract"
     )
     if candidate_workflow.get("policy_audit") != {
         "activation_ledger": ".github/release/release-activation.json",
-        "capability_enabled": False,
+        "capability_enabled": True,
         "contract": ".github/release/policy-audit-contract.json",
         "audit_app_configured": True,
         "preparer_workflow": PREPARER_WORKFLOW_PATH,
         "preparer_callers": 2,
         "privileged_action": PRIVILEGED_ACTION_PATH,
-        "privileged_job_condition": "disabled-in-promoter",
+        "privileged_job_condition": "release-activation-ledger",
         "pat_fallback": False,
         "authorizes_publication": False,
     }:
         raise ValueError("candidate workflow policy audit binding changed")
     workflow_path = root / PREPARER_WORKFLOW_PATH
     workflow = workflow_path.read_text(encoding="utf-8")
+    bundle_paths = _policy_bundle_paths(workflow)
+    if bundle_paths != POLICY_BUNDLE_PATHS:
+        raise ValueError("policy audit bundle differs from the exact path allowlist")
+    _validate_policy_bundle_imports(root, bundle_paths)
     if "on:\n  workflow_call:" not in workflow:
         raise ValueError("policy audit must remain workflow_call-only")
     for trigger in (
@@ -312,7 +371,9 @@ def validate_repository_contracts(root: Path) -> None:
         "PAT_TOKEN",
     ):
         if authority in workflow:
-            raise ValueError(f"policy audit preparer gained forbidden authority {authority}")
+            raise ValueError(
+                f"policy audit preparer gained forbidden authority {authority}"
+            )
     caller_paths: list[str] = []
     for candidate in sorted((root / ".github" / "workflows").glob("*.y*ml")):
         if candidate == workflow_path:
@@ -351,9 +412,9 @@ def validate_repository_contracts(root: Path) -> None:
     promote = (root / ".github/workflows/release-promote.yml").read_text(
         encoding="utf-8"
     )
-    simulation = (root / ".github/workflows/release-promotion-simulation.yml").read_text(
-        encoding="utf-8"
-    )
+    simulation = (
+        root / ".github/workflows/release-promotion-simulation.yml"
+    ).read_text(encoding="utf-8")
     promote_prepare = _job_block(promote, "prepare-policy-audit", "policy-audit")
     promote_audit = _job_block(promote, "policy-audit", "authorize-promotion")
     simulation_prepare = _job_block(simulation, "prepare-policy-audit", "policy-audit")
@@ -377,6 +438,10 @@ def validate_repository_contracts(root: Path) -> None:
     for caller_name, prepare, audit, workflow_id, caller_path in caller_contracts:
         if prepare.count("uses: ./.github/workflows/release-policy-audit.yml") != 1:
             raise ValueError(f"policy preparer call changed in {caller_name}")
+        if "      contents: read" not in prepare:
+            raise ValueError(
+                f"policy preparer caller lacks contents read in {caller_name}"
+            )
         required_audit = (
             "environment: release-policy-audit",
             "runs-on: ubuntu-22.04",
@@ -389,9 +454,13 @@ def validate_repository_contracts(root: Path) -> None:
         if any(marker not in audit for marker in required_audit):
             raise ValueError(f"privileged audit boundary changed in {caller_name}")
         if "secrets: inherit" in prepare or "secrets: inherit" in audit:
-            raise ValueError(f"policy audit secret inheritance appeared in {caller_name}")
-    if "if: ${{ false }}" not in promote_prepare or "if: ${{ false }}" not in promote_audit:
-        raise ValueError("release promoter policy audit must remain disabled")
+            raise ValueError(
+                f"policy audit secret inheritance appeared in {caller_name}"
+            )
+    if "if: ${{ false }}" in promote_prepare or "if: ${{ false }}" in promote_audit:
+        raise ValueError(
+            "release promoter policy audit remains disabled after cut-over"
+        )
     if (
         "on:\n  workflow_dispatch:" not in simulation
         or "\n  workflow_call:" in simulation
@@ -406,17 +475,28 @@ def validate_repository_contracts(root: Path) -> None:
         "attestations: write",
     ):
         if authority in simulation:
-            raise ValueError(f"release simulation gained forbidden authority {authority}")
-    schema_names = (
+            raise ValueError(
+                f"release simulation gained forbidden authority {authority}"
+            )
+    activation_schema = read_object(
+        release / "schemas" / "release-activation.schema.json",
         "release-activation.schema.json",
+    )
+    if (
+        activation_schema.get("x-rmux-status") != "atomic-authority-ledger"
+        or activation_schema.get("additionalProperties") is not False
+        or len(activation_schema.get("oneOf", [])) != 2
+    ):
+        raise ValueError("release activation schema lost its atomic authority states")
+    for name in (
         "policy-audit-predicate.schema.json",
         "policy-audit-reference.schema.json",
-    )
-    for name in schema_names:
+    ):
         schema = read_object(release / "schemas" / name, name)
         if (
-            schema.get("x-rmux-status") != "disarmed-non-authoritative"
+            schema.get("x-rmux-status") != "policy-audit-non-authoritative"
             or schema.get("additionalProperties") is not False
-            or "MUST NOT authorize publication" not in schema.get("description", "")
+            or "does not authorize publication by itself"
+            not in schema.get("description", "")
         ):
-            raise ValueError(f"{name} is not explicitly disarmed")
+            raise ValueError(f"{name} lost its non-authoritative boundary")

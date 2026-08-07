@@ -1,4 +1,4 @@
-name: Disarmed release policy input preparer
+name: Release policy input preparer
 
 on:
   workflow_call:
@@ -61,7 +61,7 @@ permissions: {}
 
 jobs:
   prepare-policy-audit:
-    name: Refuse policy audit until explicit PR8 activation
+    name: Prepare exact policy audit inputs
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     permissions:
@@ -244,6 +244,7 @@ jobs:
             scripts/release/policy_audit_contract.py
             scripts/release/policy_audit_live_state.py
             scripts/release/policy_audit_model.py
+            scripts/release/release_authority.py
           if-no-files-found: error
           retention-days: 1
           compression-level: 0

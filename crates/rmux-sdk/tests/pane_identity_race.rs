@@ -7,17 +7,22 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rmux_proto::{
-    encode_frame, CommandOutput, ErrorResponse, FrameDecoder, HandshakeResponse, ListPanesResponse,
-    ListSessionsResponse, ListWindowsResponse, PaneOutputCursor, PaneOutputCursorResponse,
-    PaneOutputEvent, PaneOutputSubscriptionId, PaneOutputSubscriptionStart, PaneSnapshotCell,
+    encode_frame, CommandOutput, ErrorResponse, FrameDecoder, HandshakeResponse, KillPaneResponse,
+    ListPanesResponse, ListSessionsResponse, ListWindowsResponse, PaneOutputCursor,
+    PaneOutputCursorResponse, PaneOutputEvent, PaneOutputLagNotice, PaneOutputLagResponse,
+    PaneOutputSubscriptionId, PaneOutputSubscriptionStart, PaneRecentOutput, PaneSnapshotCell,
     PaneSnapshotCursor, PaneSnapshotResponse, PaneStateSnapshot, PaneStateSubscriptionId,
-    PaneTarget, PaneTargetRef, Request, ResizePaneAdjustment, ResizePaneResponse, Response,
-    SubscribePaneOutputResponse, SubscribePaneStateResponse, TerminalSize, WindowListEntry,
+    PaneStreamCursorResponse, PaneStreamEvent, PaneStreamLifecycleEvent, PaneStreamMode,
+    PaneSurfaceFrame, PaneSurfaceSnapshot, PaneTarget, PaneTargetRef, Request,
+    ResizePaneAdjustment, ResizePaneResponse, RespawnPaneResponse, Response, SelectPaneResponse,
+    SendKeysResponse, SubscribePaneOutputResponse, SubscribePaneStateResponse,
+    SubscribePaneStreamResponse, TerminalSize, UnsubscribePaneOutputResponse, WindowListEntry,
     WindowTarget, CAPABILITY_HANDSHAKE,
 };
 use rmux_sdk::{
-    LayoutName, Pane, PaneId, PaneRef, PaneStateEvent, PaneStateEventsOptions, RmuxBuilder,
-    RmuxError, SessionId, SessionName, TerminalSizeSpec, WindowId,
+    LayoutName, Pane, PaneCloseOutcome, PaneId, PaneOutputStart, PaneRef, PaneStateEvent,
+    PaneStateEventsOptions, RmuxBuilder, RmuxError, SessionId, SessionName, TerminalLoadState,
+    TerminalSizeSpec, WindowId,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -25,6 +30,10 @@ use tokio::net::{UnixListener, UnixStream};
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
 static UNIQUE_ID: AtomicUsize = AtomicUsize::new(0);
+
+/// Request timeout for tests that must distinguish a stalled render future
+/// from a transport that gives up on an unanswered cursor poll.
+const STALL_PROOF_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[tokio::test]
 async fn stable_id_id_retries_reverse_after_inter_session_move_overlaps_scan() -> TestResult {
@@ -70,6 +79,7 @@ async fn stable_id_snapshot_never_defaults_when_inter_session_move_overlaps_scan
 async fn stable_id_render_stream_survives_inter_session_move_overlapping_open() -> TestResult {
     let socket = TestSocket::new("render-move-race")?;
     let listener = UnixListener::bind(socket.path())?;
+    let (finish_server, server_finished) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let mut peer = accept_peer(&listener).await?;
         expect_initial_preferred_lookup(&mut peer).await?;
@@ -80,13 +90,16 @@ async fn stable_id_render_stream_survives_inter_session_move_overlapping_open() 
         expect_by_id_handshake(&mut peer).await?;
         let subscription_id = expect_output_subscription(&mut peer).await?;
 
-        // The baseline and output-driven snapshots both resolve the new B
-        // location and must never inherit the stale A slot.
+        // The shared surface subscription resolves the new B location and
+        // must never inherit the stale A slot.
         expect_direct_beta_resolution(&mut peer).await?;
-        expect_snapshot(&mut peer, 41, "base").await?;
-        expect_output_event(&mut peer, subscription_id).await?;
-        expect_direct_beta_resolution(&mut peer).await?;
-        expect_snapshot(&mut peer, 42, "updated").await?;
+        let surface_id =
+            expect_surface_subscription(&mut peer, resolved_target(), resolved_slot(), 41, "base")
+                .await?;
+        expect_render_surface_update(&mut peer, subscription_id, surface_id, 42, "updated").await?;
+        server_finished
+            .await
+            .map_err(|_| "render test completion signal dropped")?;
         TestResult::Ok(())
     });
 
@@ -98,7 +111,1305 @@ async fn stable_id_render_stream_survives_inter_session_move_overlapping_open() 
         .expect("output produces a render update");
     assert_eq!(update.snapshot().revision, 42);
     assert_eq!(update.snapshot().visible_text(), "updated");
+    let _ = finish_server.send(());
     drop(render);
+    drop(pane);
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn render_stream_correlates_lag_that_arrives_after_its_surface_frame() -> TestResult {
+    let socket = TestSocket::new("render-surface-before-lag")?;
+    let listener = UnixListener::bind(socket.path())?;
+    let server = tokio::spawn(async move {
+        let mut peer = accept_peer(&listener).await?;
+        expect_initial_preferred_lookup(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        expect_by_id_handshake(&mut peer).await?;
+        let output_id = expect_output_subscription(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        let surface_id =
+            expect_surface_subscription(&mut peer, resolved_target(), resolved_slot(), 41, "base")
+                .await?;
+
+        loop {
+            match peer.expect_request().await? {
+                Request::PaneOutputCursor(request) if request.subscription_id == output_id => {
+                    write_empty_output_cursor(&mut peer, output_id).await?;
+                }
+                Request::PaneStreamCursor(request) if request.subscription_id == surface_id => {
+                    peer.write_response(Response::PaneStreamCursor(Box::new(
+                        PaneStreamCursorResponse {
+                            subscription_id: surface_id,
+                            events: vec![PaneStreamEvent::SurfacePatch(Box::new(
+                                surface_frame_at("updated", 42, 2, 2),
+                            ))],
+                            limited: false,
+                        },
+                    )))
+                    .await?;
+                    break;
+                }
+                request => {
+                    return Err(format!("expected render cursor request, got {request:?}").into());
+                }
+            }
+        }
+        let request = peer.expect_request().await?;
+        let Request::PaneOutputCursor(request) = request else {
+            return Err(format!("expected correlated output drain, got {request:?}").into());
+        };
+        assert_eq!(request.subscription_id, output_id);
+        peer.write_response(Response::PaneOutputLag(Box::new(PaneOutputLagResponse {
+            subscription_id: output_id,
+            cursor: PaneOutputCursor {
+                next_sequence: 2,
+                missed_events: 1,
+            },
+            lag: PaneOutputLagNotice {
+                expected_sequence: 1,
+                resume_sequence: 2,
+                missed_events: 1,
+                newest_sequence: 1,
+                recent: PaneRecentOutput {
+                    bytes: Vec::new(),
+                    oldest_sequence: None,
+                    newest_sequence: None,
+                },
+            },
+        })))
+        .await?;
+        TestResult::Ok(())
+    });
+
+    let pane = pane_by_id(socket.path()).await?;
+    let mut render = pane.render_stream().await?.with_debounce(Duration::ZERO);
+    let update = render.next().await?.expect("surface update");
+    let lag = update
+        .lag()
+        .expect("the lag preceding the surface boundary is correlated");
+    assert_eq!(lag.expected_sequence, 1);
+    assert_eq!(lag.resume_sequence, 2);
+    drop(render);
+    drop(pane);
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn render_stream_reopens_lag_tracking_after_respawn() -> TestResult {
+    let socket = TestSocket::new("render-output-eof-respawn")?;
+    let listener = UnixListener::bind(socket.path())?;
+    let (finish_server, server_finished) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut peer = accept_peer(&listener).await?;
+        expect_initial_preferred_lookup(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        expect_by_id_handshake(&mut peer).await?;
+        let output_id = expect_output_subscription(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        let surface_id =
+            expect_surface_subscription(&mut peer, resolved_target(), resolved_slot(), 41, "base")
+                .await?;
+
+        let mut eof_sent = false;
+        let mut lifecycle_sent = false;
+        while !eof_sent || !lifecycle_sent {
+            match peer.expect_request().await? {
+                Request::PaneStreamCursor(request) if request.subscription_id == surface_id => {
+                    peer.write_response(Response::PaneStreamCursor(Box::new(
+                        PaneStreamCursorResponse {
+                            subscription_id: surface_id,
+                            events: vec![PaneStreamEvent::Lifecycle(
+                                PaneStreamLifecycleEvent::ProcessExited {
+                                    output_sequence: Some(1),
+                                },
+                            )],
+                            limited: false,
+                        },
+                    )))
+                    .await?;
+                    lifecycle_sent = true;
+                }
+                Request::PaneOutputCursor(request) if request.subscription_id == output_id => {
+                    write_output_eof(&mut peer, output_id, 1).await?;
+                    eof_sent = true;
+                }
+                request => {
+                    return Err(format!("expected render cursor request, got {request:?}").into());
+                }
+            }
+        }
+
+        let request = peer.expect_request().await?;
+        let Request::PaneStreamCursor(request) = request else {
+            return Err(format!("expected respawn surface reset, got {request:?}").into());
+        };
+        assert_eq!(request.subscription_id, surface_id);
+        peer.write_response(Response::PaneStreamCursor(Box::new(
+            PaneStreamCursorResponse {
+                subscription_id: surface_id,
+                events: vec![PaneStreamEvent::SurfaceReset(Box::new(
+                    surface_frame_at_epoch("respawned", 42, 2, 2, 2),
+                ))],
+                limited: false,
+            },
+        )))
+        .await?;
+
+        expect_direct_beta_resolution(&mut peer).await?;
+        let request = peer.expect_request().await?;
+        let Request::SubscribePaneOutputRef(request) = request else {
+            return Err(
+                format!("expected first respawn output subscription, got {request:?}").into(),
+            );
+        };
+        assert_eq!(request.target, resolved_target());
+        assert_eq!(request.start, PaneOutputSubscriptionStart::Now);
+        peer.write_response(Response::Error(ErrorResponse {
+            error: rmux_proto::RmuxError::Server(
+                "temporary respawn subscription failure".to_owned(),
+            ),
+        }))
+        .await?;
+
+        expect_direct_beta_resolution(&mut peer).await?;
+        let reopened_output_id = PaneOutputSubscriptionId::new(29);
+        expect_output_subscription_at_cursor(
+            &mut peer,
+            resolved_target(),
+            resolved_slot(),
+            reopened_output_id,
+            2,
+        )
+        .await?;
+
+        let mut lag_sent = false;
+        let mut patch_sent = false;
+        while !patch_sent {
+            match peer.expect_request().await? {
+                Request::UnsubscribePaneOutput(request) if request.subscription_id == output_id => {
+                    peer.write_response(Response::UnsubscribePaneOutput(
+                        UnsubscribePaneOutputResponse {
+                            subscription_id: output_id,
+                            removed: true,
+                        },
+                    ))
+                    .await?;
+                }
+                Request::PaneOutputCursor(request)
+                    if request.subscription_id == reopened_output_id =>
+                {
+                    peer.write_response(Response::PaneOutputLag(Box::new(PaneOutputLagResponse {
+                        subscription_id: reopened_output_id,
+                        cursor: PaneOutputCursor {
+                            next_sequence: 3,
+                            missed_events: 1,
+                        },
+                        lag: PaneOutputLagNotice {
+                            expected_sequence: 2,
+                            resume_sequence: 3,
+                            missed_events: 1,
+                            newest_sequence: 2,
+                            recent: PaneRecentOutput {
+                                bytes: Vec::new(),
+                                oldest_sequence: None,
+                                newest_sequence: None,
+                            },
+                        },
+                    })))
+                    .await?;
+                    lag_sent = true;
+                }
+                Request::PaneStreamCursor(request) if request.subscription_id == surface_id => {
+                    if lag_sent {
+                        peer.write_response(Response::PaneStreamCursor(Box::new(
+                            PaneStreamCursorResponse {
+                                subscription_id: surface_id,
+                                events: vec![PaneStreamEvent::SurfacePatch(Box::new(
+                                    surface_frame_at_epoch("live-again", 43, 3, 3, 2),
+                                ))],
+                                limited: false,
+                            },
+                        )))
+                        .await?;
+                        patch_sent = true;
+                    } else {
+                        write_empty_surface_cursor(&mut peer, surface_id).await?;
+                    }
+                }
+                request => {
+                    return Err(format!("expected reopened render request, got {request:?}").into());
+                }
+            }
+        }
+        server_finished
+            .await
+            .map_err(|_| "render respawn completion signal dropped")?;
+        TestResult::Ok(())
+    });
+
+    let pane = pane_by_id(socket.path()).await?;
+    let mut render = pane.render_stream().await?.with_debounce(Duration::ZERO);
+    let error = render
+        .next()
+        .await
+        .expect_err("the first respawn subscription failure must propagate");
+    assert!(
+        error
+            .to_string()
+            .contains("temporary respawn subscription failure"),
+        "{error}"
+    );
+    let update = render
+        .next()
+        .await?
+        .expect("the retained surface remains live after output EOF");
+    assert_eq!(update.snapshot().revision, 42);
+    assert_eq!(update.snapshot().visible_text(), "respawned");
+    assert!(update.lag().is_none());
+
+    let update = render
+        .next()
+        .await?
+        .expect("lag tracking resumes for the respawned generation");
+    assert_eq!(update.snapshot().revision, 43);
+    assert_eq!(update.snapshot().visible_text(), "live-again");
+    let lag = update
+        .lag()
+        .expect("the reopened output stream reports the new generation lag");
+    assert_eq!(lag.expected_sequence, 2);
+    assert_eq!(lag.resume_sequence, 3);
+    let _ = finish_server.send(());
+    drop(render);
+    drop(pane);
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn render_stream_does_not_reopen_after_eof_and_reset_without_lifecycle() -> TestResult {
+    let socket = TestSocket::new("render-output-eof-reset-only")?;
+    let listener = UnixListener::bind(socket.path())?;
+    let server = tokio::spawn(async move {
+        let mut peer = accept_peer(&listener).await?;
+        expect_initial_preferred_lookup(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        expect_by_id_handshake(&mut peer).await?;
+        let output_id = expect_output_subscription(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        let surface_id =
+            expect_surface_subscription(&mut peer, resolved_target(), resolved_slot(), 41, "base")
+                .await?;
+
+        loop {
+            match peer.expect_request().await? {
+                Request::PaneOutputCursor(request) if request.subscription_id == output_id => {
+                    write_output_eof(&mut peer, output_id, 1).await?;
+                    break;
+                }
+                Request::PaneStreamCursor(request) if request.subscription_id == surface_id => {
+                    write_empty_surface_cursor(&mut peer, surface_id).await?;
+                }
+                request => {
+                    return Err(format!("expected render cursor request, got {request:?}").into());
+                }
+            }
+        }
+
+        let request = peer.expect_request().await?;
+        let Request::PaneStreamCursor(request) = request else {
+            return Err(format!("EOF alone unexpectedly armed a resubscribe: {request:?}").into());
+        };
+        assert_eq!(request.subscription_id, surface_id);
+        peer.write_response(Response::PaneStreamCursor(Box::new(
+            PaneStreamCursorResponse {
+                subscription_id: surface_id,
+                events: vec![PaneStreamEvent::SurfaceReset(Box::new(
+                    surface_frame_at_epoch("reset-only", 42, 2, 2, 2),
+                ))],
+                limited: false,
+            },
+        )))
+        .await?;
+
+        let request = peer.expect_request().await?;
+        let Request::PaneStreamCursor(request) = request else {
+            return Err(format!("reset without lifecycle reopened output: {request:?}").into());
+        };
+        assert_eq!(request.subscription_id, surface_id);
+        peer.write_response(Response::PaneStreamCursor(Box::new(
+            PaneStreamCursorResponse {
+                subscription_id: surface_id,
+                events: vec![PaneStreamEvent::End(
+                    rmux_proto::PaneStreamEndReason::PaneRemoved,
+                )],
+                limited: false,
+            },
+        )))
+        .await?;
+        TestResult::Ok(())
+    });
+
+    let pane = pane_by_id(socket.path()).await?;
+    let mut render = pane.render_stream().await?.with_debounce(Duration::ZERO);
+    let update = render
+        .next()
+        .await?
+        .expect("the reset-only surface remains observable");
+    assert_eq!(update.snapshot().revision, 42);
+    assert_eq!(update.snapshot().visible_text(), "reset-only");
+    assert!(render.next().await?.is_none());
+    drop(render);
+    drop(pane);
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn render_stream_emits_the_final_frame_when_output_eof_precedes_the_debounce() -> TestResult {
+    let socket = TestSocket::new("render-eof-then-frame")?;
+    let listener = UnixListener::bind(socket.path())?;
+    let (release_end, end_released) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut peer = accept_peer(&listener).await?;
+        expect_initial_preferred_lookup(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        expect_by_id_handshake(&mut peer).await?;
+        let output_id = expect_output_subscription(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        let surface_id =
+            expect_surface_subscription(&mut peer, resolved_target(), resolved_slot(), 41, "base")
+                .await?;
+
+        // The pane process exits: the daemon publishes the zero-length output
+        // EOF first, then the last surface frame it produced.
+        let mut eof_sent = false;
+        loop {
+            match peer.expect_request().await? {
+                Request::PaneOutputCursor(request) if request.subscription_id == output_id => {
+                    write_output_eof(&mut peer, output_id, 1).await?;
+                    eof_sent = true;
+                }
+                Request::PaneStreamCursor(request) if request.subscription_id == surface_id => {
+                    if eof_sent {
+                        write_surface_cursor(&mut peer, surface_id, 42, "final").await?;
+                        break;
+                    }
+                    write_empty_surface_cursor(&mut peer, surface_id).await?;
+                }
+                request => {
+                    return Err(format!("expected render cursor request, got {request:?}").into());
+                }
+            }
+        }
+
+        // `remain-on-exit-format ""` produces no dead-pane reset, so nothing but
+        // the armed debounce can release the pending snapshot.
+        let request = peer.expect_request().await?;
+        let Request::PaneStreamCursor(request) = request else {
+            return Err(format!("expected a surface cursor poll, got {request:?}").into());
+        };
+        assert_eq!(request.subscription_id, surface_id);
+        end_released
+            .await
+            .map_err(|_| "render test completion signal dropped")?;
+        peer.write_response(Response::PaneStreamCursor(Box::new(
+            PaneStreamCursorResponse {
+                subscription_id: surface_id,
+                events: vec![PaneStreamEvent::End(
+                    rmux_proto::PaneStreamEndReason::PaneRemoved,
+                )],
+                limited: false,
+            },
+        )))
+        .await?;
+        TestResult::Ok(())
+    });
+
+    let pane = pane_by_id_with_timeout(socket.path(), STALL_PROOF_REQUEST_TIMEOUT).await?;
+    let mut render = pane
+        .render_stream()
+        .await?
+        .with_debounce(Duration::from_millis(250));
+    let started = std::time::Instant::now();
+    let update = tokio::time::timeout(Duration::from_secs(10), render.next())
+        .await
+        .map_err(|_| "render stream stalled after output EOF instead of honoring its debounce")??
+        .expect("the debounce releases the last frame after output EOF");
+    assert_eq!(update.snapshot().revision, 42);
+    assert_eq!(update.snapshot().visible_text(), "final");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the last frame must be released by the debounce, not by an unrelated timeout: {:?}",
+        started.elapsed()
+    );
+
+    // The forced emit must leave the stream usable: the surface end still ends it.
+    let _ = release_end.send(());
+    assert!(tokio::time::timeout(Duration::from_secs(10), render.next())
+        .await
+        .map_err(|_| "render stream stalled instead of observing its surface end")??
+        .is_none());
+    drop(render);
+    drop(pane);
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn render_stream_emits_the_final_frame_when_output_eof_lands_inside_the_debounce(
+) -> TestResult {
+    let socket = TestSocket::new("render-frame-then-eof")?;
+    let listener = UnixListener::bind(socket.path())?;
+    let (finish_server, server_finished) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut peer = accept_peer(&listener).await?;
+        expect_initial_preferred_lookup(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        expect_by_id_handshake(&mut peer).await?;
+        let output_id = expect_output_subscription(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        let surface_id =
+            expect_surface_subscription(&mut peer, resolved_target(), resolved_slot(), 41, "base")
+                .await?;
+
+        // Mirror ordering: the last surface frame arms the debounce first, then
+        // the zero-length output EOF lands while that debounce is still armed.
+        let mut frame_sent = false;
+        loop {
+            match peer.expect_request().await? {
+                Request::PaneOutputCursor(request) if request.subscription_id == output_id => {
+                    if frame_sent {
+                        write_output_eof(&mut peer, output_id, 1).await?;
+                        break;
+                    }
+                    write_empty_output_cursor(&mut peer, output_id).await?;
+                }
+                Request::PaneStreamCursor(request) if request.subscription_id == surface_id => {
+                    if frame_sent {
+                        write_empty_surface_cursor(&mut peer, surface_id).await?;
+                    } else {
+                        write_surface_cursor(&mut peer, surface_id, 42, "final").await?;
+                        frame_sent = true;
+                    }
+                }
+                request => {
+                    return Err(format!("expected render cursor request, got {request:?}").into());
+                }
+            }
+        }
+
+        server_finished
+            .await
+            .map_err(|_| "render test completion signal dropped")?;
+        TestResult::Ok(())
+    });
+
+    let pane = pane_by_id_with_timeout(socket.path(), STALL_PROOF_REQUEST_TIMEOUT).await?;
+    let mut render = pane
+        .render_stream()
+        .await?
+        .with_debounce(Duration::from_millis(250));
+    let started = std::time::Instant::now();
+    let update = tokio::time::timeout(Duration::from_secs(10), render.next())
+        .await
+        .map_err(|_| "render stream stalled after output EOF instead of honoring its debounce")??
+        .expect("the debounce releases the last frame after output EOF");
+    assert_eq!(update.snapshot().revision, 42);
+    assert_eq!(update.snapshot().visible_text(), "final");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the last frame must be released by the debounce, not by an unrelated timeout: {:?}",
+        started.elapsed()
+    );
+    let _ = finish_server.send(());
+    drop(render);
+    drop(pane);
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn render_stream_emits_pending_frame_when_output_closes_before_surface_end() -> TestResult {
+    let socket = TestSocket::new("render-output-close-before-end")?;
+    let listener = UnixListener::bind(socket.path())?;
+    let server = tokio::spawn(async move {
+        let mut peer = accept_peer(&listener).await?;
+        expect_initial_preferred_lookup(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        expect_by_id_handshake(&mut peer).await?;
+        let output_id = expect_output_subscription(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        let surface_id =
+            expect_surface_subscription(&mut peer, resolved_target(), resolved_slot(), 41, "base")
+                .await?;
+
+        let mut frame_sent = false;
+        loop {
+            match peer.expect_request().await? {
+                Request::PaneOutputCursor(request) if request.subscription_id == output_id => {
+                    if frame_sent {
+                        write_output_subscription_closed(&mut peer).await?;
+                        break;
+                    }
+                    write_empty_output_cursor(&mut peer, output_id).await?;
+                }
+                Request::PaneStreamCursor(request) if request.subscription_id == surface_id => {
+                    if frame_sent {
+                        write_empty_surface_cursor(&mut peer, surface_id).await?;
+                    } else {
+                        write_surface_cursor(&mut peer, surface_id, 42, "final").await?;
+                        frame_sent = true;
+                    }
+                }
+                request => {
+                    return Err(format!("expected render cursor request, got {request:?}").into());
+                }
+            }
+        }
+
+        let request = peer.expect_request().await?;
+        let Request::PaneStreamCursor(request) = request else {
+            return Err(format!("expected surface end poll, got {request:?}").into());
+        };
+        assert_eq!(request.subscription_id, surface_id);
+        write_surface_end(&mut peer, surface_id).await?;
+        TestResult::Ok(())
+    });
+
+    let pane = pane_by_id_with_timeout(socket.path(), STALL_PROOF_REQUEST_TIMEOUT).await?;
+    let mut render = pane
+        .render_stream()
+        .await?
+        .with_debounce(Duration::from_secs(30));
+    let update = tokio::time::timeout(Duration::from_secs(10), render.next())
+        .await
+        .map_err(|_| "render stream stalled after output closure")??
+        .expect("the pending frame survives output closure");
+    assert_eq!(update.snapshot().revision, 42);
+    assert_eq!(update.snapshot().visible_text(), "final");
+    assert!(render.next().await?.is_none());
+    drop(render);
+    drop(pane);
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn render_stream_emits_pending_frame_when_surface_end_precedes_output_close() -> TestResult {
+    let socket = TestSocket::new("render-end-before-output-close")?;
+    let listener = UnixListener::bind(socket.path())?;
+    let server = tokio::spawn(async move {
+        let mut peer = accept_peer(&listener).await?;
+        expect_initial_preferred_lookup(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        expect_by_id_handshake(&mut peer).await?;
+        let output_id = expect_output_subscription(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        let surface_id =
+            expect_surface_subscription(&mut peer, resolved_target(), resolved_slot(), 41, "base")
+                .await?;
+
+        loop {
+            match peer.expect_request().await? {
+                Request::PaneOutputCursor(request) if request.subscription_id == output_id => {
+                    write_empty_output_cursor(&mut peer, output_id).await?;
+                }
+                Request::PaneStreamCursor(request) if request.subscription_id == surface_id => {
+                    peer.write_response(Response::PaneStreamCursor(Box::new(
+                        PaneStreamCursorResponse {
+                            subscription_id: surface_id,
+                            events: vec![
+                                PaneStreamEvent::SurfacePatch(Box::new(surface_frame_at(
+                                    "final", 42, 2, 2,
+                                ))),
+                                PaneStreamEvent::End(rmux_proto::PaneStreamEndReason::PaneRemoved),
+                            ],
+                            limited: false,
+                        },
+                    )))
+                    .await?;
+                    break;
+                }
+                request => {
+                    return Err(format!("expected render cursor request, got {request:?}").into());
+                }
+            }
+        }
+
+        let request = peer.expect_request().await?;
+        let Request::PaneOutputCursor(request) = request else {
+            return Err(format!("expected correlated output drain, got {request:?}").into());
+        };
+        assert_eq!(request.subscription_id, output_id);
+        write_output_subscription_closed(&mut peer).await?;
+        TestResult::Ok(())
+    });
+
+    let pane = pane_by_id_with_timeout(socket.path(), STALL_PROOF_REQUEST_TIMEOUT).await?;
+    let mut render = pane
+        .render_stream()
+        .await?
+        .with_debounce(Duration::from_secs(30));
+    let update = tokio::time::timeout(Duration::from_secs(10), render.next())
+        .await
+        .map_err(|_| "render stream stalled while draining after surface end")??
+        .expect("the pending frame survives output closure");
+    assert_eq!(update.snapshot().revision, 42);
+    assert_eq!(update.snapshot().visible_text(), "final");
+    assert!(render.next().await?.is_none());
+    drop(render);
+    drop(pane);
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn render_stream_retains_final_lag_when_output_closes_after_surface_end() -> TestResult {
+    let socket = TestSocket::new("render-final-lag-output-close")?;
+    let listener = UnixListener::bind(socket.path())?;
+    let server = tokio::spawn(async move {
+        let mut peer = accept_peer(&listener).await?;
+        expect_initial_preferred_lookup(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        expect_by_id_handshake(&mut peer).await?;
+        let output_id = expect_output_subscription(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        let surface_id =
+            expect_surface_subscription(&mut peer, resolved_target(), resolved_slot(), 41, "base")
+                .await?;
+
+        loop {
+            match peer.expect_request().await? {
+                Request::PaneOutputCursor(request) if request.subscription_id == output_id => {
+                    write_empty_output_cursor(&mut peer, output_id).await?;
+                }
+                Request::PaneStreamCursor(request) if request.subscription_id == surface_id => {
+                    peer.write_response(Response::PaneStreamCursor(Box::new(
+                        PaneStreamCursorResponse {
+                            subscription_id: surface_id,
+                            events: vec![
+                                PaneStreamEvent::SurfacePatch(Box::new(surface_frame_at(
+                                    "final", 42, 3, 3,
+                                ))),
+                                PaneStreamEvent::End(rmux_proto::PaneStreamEndReason::PaneRemoved),
+                            ],
+                            limited: false,
+                        },
+                    )))
+                    .await?;
+                    break;
+                }
+                request => {
+                    return Err(format!("expected render cursor request, got {request:?}").into());
+                }
+            }
+        }
+
+        let request = peer.expect_request().await?;
+        let Request::PaneOutputCursor(request) = request else {
+            return Err(format!("expected final lag drain, got {request:?}").into());
+        };
+        assert_eq!(request.subscription_id, output_id);
+        peer.write_response(Response::PaneOutputLag(Box::new(PaneOutputLagResponse {
+            subscription_id: output_id,
+            cursor: PaneOutputCursor {
+                next_sequence: 2,
+                missed_events: 1,
+            },
+            lag: PaneOutputLagNotice {
+                expected_sequence: 1,
+                resume_sequence: 2,
+                missed_events: 1,
+                newest_sequence: 1,
+                recent: PaneRecentOutput {
+                    bytes: Vec::new(),
+                    oldest_sequence: None,
+                    newest_sequence: None,
+                },
+            },
+        })))
+        .await?;
+
+        let request = peer.expect_request().await?;
+        let Request::PaneOutputCursor(request) = request else {
+            return Err(format!("expected output close poll, got {request:?}").into());
+        };
+        assert_eq!(request.subscription_id, output_id);
+        write_output_subscription_closed(&mut peer).await?;
+        TestResult::Ok(())
+    });
+
+    let pane = pane_by_id_with_timeout(socket.path(), STALL_PROOF_REQUEST_TIMEOUT).await?;
+    let mut render = pane
+        .render_stream()
+        .await?
+        .with_debounce(Duration::from_secs(30));
+    let update = tokio::time::timeout(Duration::from_secs(10), render.next())
+        .await
+        .map_err(|_| "render stream stalled while draining its final lag")??
+        .expect("the final frame and lag survive output closure");
+    assert_eq!(update.snapshot().revision, 42);
+    assert_eq!(update.snapshot().visible_text(), "final");
+    let lag = update
+        .lag()
+        .expect("the lag drained before output closure remains observable");
+    assert_eq!(lag.expected_sequence, 1);
+    assert_eq!(lag.resume_sequence, 2);
+    assert!(render.next().await?.is_none());
+    drop(render);
+    drop(pane);
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn render_stream_ends_normally_after_output_and_surface_close() -> TestResult {
+    let socket = TestSocket::new("render-normal-close")?;
+    let listener = UnixListener::bind(socket.path())?;
+    let server = tokio::spawn(async move {
+        let mut peer = accept_peer(&listener).await?;
+        expect_initial_preferred_lookup(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        expect_by_id_handshake(&mut peer).await?;
+        let output_id = expect_output_subscription(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        let surface_id =
+            expect_surface_subscription(&mut peer, resolved_target(), resolved_slot(), 41, "base")
+                .await?;
+
+        loop {
+            match peer.expect_request().await? {
+                Request::PaneOutputCursor(request) if request.subscription_id == output_id => {
+                    write_output_subscription_closed(&mut peer).await?;
+                    break;
+                }
+                Request::PaneStreamCursor(request) if request.subscription_id == surface_id => {
+                    write_empty_surface_cursor(&mut peer, surface_id).await?;
+                }
+                request => {
+                    return Err(format!("expected render cursor request, got {request:?}").into());
+                }
+            }
+        }
+
+        let request = peer.expect_request().await?;
+        let Request::PaneStreamCursor(request) = request else {
+            return Err(format!("expected surface close poll, got {request:?}").into());
+        };
+        assert_eq!(request.subscription_id, surface_id);
+        write_surface_end(&mut peer, surface_id).await?;
+        TestResult::Ok(())
+    });
+
+    let pane = pane_by_id_with_timeout(socket.path(), STALL_PROOF_REQUEST_TIMEOUT).await?;
+    let mut render = pane.render_stream().await?;
+    assert!(tokio::time::timeout(Duration::from_secs(10), render.next())
+        .await
+        .map_err(|_| "render stream stalled during normal closure")??
+        .is_none());
+    assert!(render.next().await?.is_none());
+    drop(render);
+    drop(pane);
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn render_stream_still_rejects_open_output_cursor_drift() -> TestResult {
+    let socket = TestSocket::new("render-open-output-drift")?;
+    let listener = UnixListener::bind(socket.path())?;
+    let server = tokio::spawn(async move {
+        let mut peer = accept_peer(&listener).await?;
+        expect_initial_preferred_lookup(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        expect_by_id_handshake(&mut peer).await?;
+        let output_id = expect_output_subscription(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        let surface_id =
+            expect_surface_subscription(&mut peer, resolved_target(), resolved_slot(), 41, "base")
+                .await?;
+
+        loop {
+            match peer.expect_request().await? {
+                Request::PaneOutputCursor(request) if request.subscription_id == output_id => {
+                    write_empty_output_cursor(&mut peer, output_id).await?;
+                }
+                Request::PaneStreamCursor(request) if request.subscription_id == surface_id => {
+                    peer.write_response(Response::PaneStreamCursor(Box::new(
+                        PaneStreamCursorResponse {
+                            subscription_id: surface_id,
+                            events: vec![
+                                PaneStreamEvent::SurfacePatch(Box::new(surface_frame_at(
+                                    "invalid", 42, 2, 2,
+                                ))),
+                                PaneStreamEvent::End(rmux_proto::PaneStreamEndReason::PaneRemoved),
+                            ],
+                            limited: false,
+                        },
+                    )))
+                    .await?;
+                    break;
+                }
+                request => {
+                    return Err(format!("expected render cursor request, got {request:?}").into());
+                }
+            }
+        }
+
+        for _ in 0..2 {
+            let request = peer.expect_request().await?;
+            let Request::PaneOutputCursor(request) = request else {
+                return Err(format!("expected stale output drain, got {request:?}").into());
+            };
+            assert_eq!(request.subscription_id, output_id);
+            write_empty_output_cursor(&mut peer, output_id).await?;
+        }
+        TestResult::Ok(())
+    });
+
+    let pane = pane_by_id_with_timeout(socket.path(), STALL_PROOF_REQUEST_TIMEOUT).await?;
+    let mut render = pane
+        .render_stream()
+        .await?
+        .with_debounce(Duration::from_secs(30));
+    let error = render
+        .next()
+        .await
+        .expect_err("an open output cursor behind the surface boundary must remain an error");
+    match error {
+        RmuxError::Protocol {
+            source: rmux_proto::RmuxError::Server(message),
+            ..
+        } => assert_eq!(
+            message,
+            "pane surface advanced beyond its correlated output cursor"
+        ),
+        other => return Err(format!("expected protocol drift error, got {other:?}").into()),
+    }
+    drop(render);
+    drop(pane);
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn render_stream_reports_pending_lag_before_surface_end() -> TestResult {
+    let socket = TestSocket::new("render-lag-before-end")?;
+    let listener = UnixListener::bind(socket.path())?;
+    let (finish_server, server_finished) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut peer = accept_peer(&listener).await?;
+        expect_initial_preferred_lookup(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        expect_by_id_handshake(&mut peer).await?;
+        let output_id = expect_output_subscription(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        let surface_id =
+            expect_surface_subscription(&mut peer, resolved_target(), resolved_slot(), 41, "base")
+                .await?;
+
+        loop {
+            match peer.expect_request().await? {
+                Request::PaneStreamCursor(request) if request.subscription_id == surface_id => {
+                    write_empty_surface_cursor(&mut peer, surface_id).await?;
+                }
+                Request::PaneOutputCursor(request) if request.subscription_id == output_id => {
+                    peer.write_response(Response::PaneOutputLag(Box::new(PaneOutputLagResponse {
+                        subscription_id: output_id,
+                        cursor: PaneOutputCursor {
+                            next_sequence: 2,
+                            missed_events: 1,
+                        },
+                        lag: PaneOutputLagNotice {
+                            expected_sequence: 1,
+                            resume_sequence: 2,
+                            missed_events: 1,
+                            newest_sequence: 1,
+                            recent: PaneRecentOutput {
+                                bytes: Vec::new(),
+                                oldest_sequence: None,
+                                newest_sequence: None,
+                            },
+                        },
+                    })))
+                    .await?;
+                    break;
+                }
+                request => {
+                    return Err(format!("expected render cursor request, got {request:?}").into());
+                }
+            }
+        }
+
+        loop {
+            match peer.expect_request().await? {
+                Request::PaneOutputCursor(request) if request.subscription_id == output_id => {
+                    write_empty_output_cursor(&mut peer, output_id).await?;
+                }
+                Request::PaneStreamCursor(request) if request.subscription_id == surface_id => {
+                    peer.write_response(Response::PaneStreamCursor(Box::new(
+                        PaneStreamCursorResponse {
+                            subscription_id: surface_id,
+                            events: vec![PaneStreamEvent::End(
+                                rmux_proto::PaneStreamEndReason::PaneRemoved,
+                            )],
+                            limited: false,
+                        },
+                    )))
+                    .await?;
+                    break;
+                }
+                request => {
+                    return Err(
+                        format!("expected surface cursor after lag, got {request:?}").into(),
+                    );
+                }
+            }
+        }
+        server_finished
+            .await
+            .map_err(|_| "render test completion signal dropped")?;
+        TestResult::Ok(())
+    });
+
+    let pane = pane_by_id(socket.path()).await?;
+    let mut render = pane.render_stream().await?.with_debounce(Duration::ZERO);
+    let update = render
+        .next()
+        .await?
+        .expect("the final lag notice remains observable");
+    assert_eq!(update.snapshot().revision, 41);
+    let lag = update
+        .lag()
+        .expect("the final update carries the lag notice");
+    assert_eq!(lag.expected_sequence, 1);
+    assert_eq!(lag.resume_sequence, 2);
+    assert!(render.next().await?.is_none());
+    let _ = finish_server.send(());
+    drop(render);
+    drop(pane);
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn render_stream_resumes_a_wake_cancelled_during_debounce() -> TestResult {
+    let socket = TestSocket::new("render-cancel-debounce")?;
+    let listener = UnixListener::bind(socket.path())?;
+    let (event_sent, mut event_observed) = tokio::sync::oneshot::channel();
+    let (finish_server, server_finished) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut peer = accept_peer(&listener).await?;
+        expect_initial_preferred_lookup(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        expect_by_id_handshake(&mut peer).await?;
+        let subscription_id = expect_output_subscription(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        let surface_id =
+            expect_surface_subscription(&mut peer, resolved_target(), resolved_slot(), 41, "base")
+                .await?;
+        expect_render_surface_update(&mut peer, subscription_id, surface_id, 42, "updated").await?;
+        let _ = event_sent.send(());
+        server_finished
+            .await
+            .map_err(|_| "render test completion signal dropped")?;
+        TestResult::Ok(())
+    });
+
+    let pane = pane_by_id(socket.path()).await?;
+    let mut render = pane
+        .render_stream()
+        .await?
+        .with_debounce(Duration::from_secs(1));
+    let mut interrupted = Box::pin(render.next());
+    tokio::select! {
+        result = &mut interrupted => {
+            return Err(format!("render completed before debounce cancellation: {result:?}").into());
+        }
+        observed = &mut event_observed => observed.map_err(|_| "server dropped event signal")?,
+    }
+    tokio::select! {
+        result = &mut interrupted => {
+            return Err(format!("render completed inside debounce window: {result:?}").into());
+        }
+        () = tokio::time::sleep(Duration::from_millis(250)) => {}
+    }
+    drop(interrupted);
+
+    let debounce_armed = format!("{render:?}").contains("debouncing");
+    assert!(
+        debounce_armed,
+        "the output wake must arm a persistent debounce before cancellation"
+    );
+
+    let update = render
+        .next()
+        .await?
+        .expect("the consumed wake remains pending after cancellation");
+    assert_eq!(update.snapshot().revision, 42);
+    assert_eq!(update.snapshot().visible_text(), "updated");
+    let _ = finish_server.send(());
+    drop(render);
+    drop(pane);
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn render_stream_resumes_the_same_surface_cursor_after_cancellation() -> TestResult {
+    let socket = TestSocket::new("render-cancel-surface")?;
+    let listener = UnixListener::bind(socket.path())?;
+    let (cursor_started, cursor_observed) = tokio::sync::oneshot::channel();
+    let (release_cursor, release) = tokio::sync::oneshot::channel();
+    let (finish_server, server_finished) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut peer = accept_peer(&listener).await?;
+        expect_initial_preferred_lookup(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        expect_by_id_handshake(&mut peer).await?;
+        let subscription_id = expect_output_subscription(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        let surface_id =
+            expect_surface_subscription(&mut peer, resolved_target(), resolved_slot(), 41, "base")
+                .await?;
+        expect_cancellable_surface_cursor(
+            &mut peer,
+            subscription_id,
+            surface_id,
+            cursor_started,
+            release,
+            42,
+            "updated",
+        )
+        .await?;
+        server_finished
+            .await
+            .map_err(|_| "render test completion signal dropped")?;
+        TestResult::Ok(())
+    });
+
+    let pane = pane_by_id(socket.path()).await?;
+    let mut render = pane.render_stream().await?.with_debounce(Duration::ZERO);
+    let mut interrupted = Box::pin(render.next());
+    tokio::select! {
+        result = &mut interrupted => {
+            return Err(format!("render completed before surface-cursor cancellation: {result:?}").into());
+        }
+        observed = cursor_observed => observed.map_err(|_| "server dropped cursor signal")?,
+    }
+    drop(interrupted);
+    release_cursor
+        .send(())
+        .map_err(|_| "render stream dropped its pending surface cursor")?;
+
+    let update = render
+        .next()
+        .await?
+        .expect("the in-flight surface cursor remains pending after cancellation");
+    assert_eq!(update.snapshot().revision, 42);
+    assert_eq!(update.snapshot().visible_text(), "updated");
+    let _ = finish_server.send(());
+    drop(render);
+    drop(pane);
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn render_stream_resumes_an_output_cursor_cancelled_before_wake() -> TestResult {
+    let socket = TestSocket::new("render-cancel-output")?;
+    let listener = UnixListener::bind(socket.path())?;
+    let (cursor_started, cursor_observed) = tokio::sync::oneshot::channel();
+    let (release_cursor, release) = tokio::sync::oneshot::channel();
+    let (finish_server, server_finished) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut peer = accept_peer(&listener).await?;
+        expect_initial_preferred_lookup(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        expect_by_id_handshake(&mut peer).await?;
+        let subscription_id = expect_output_subscription(&mut peer).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        let surface_id =
+            expect_surface_subscription(&mut peer, resolved_target(), resolved_slot(), 41, "base")
+                .await?;
+        expect_cancellable_output_cursor(
+            &mut peer,
+            subscription_id,
+            surface_id,
+            cursor_started,
+            release,
+        )
+        .await?;
+        expect_render_surface_update(&mut peer, subscription_id, surface_id, 42, "updated").await?;
+        server_finished
+            .await
+            .map_err(|_| "render test completion signal dropped")?;
+        TestResult::Ok(())
+    });
+
+    let pane = pane_by_id(socket.path()).await?;
+    let mut render = pane.render_stream().await?.with_debounce(Duration::ZERO);
+    let mut interrupted = Box::pin(render.next());
+    tokio::select! {
+        result = &mut interrupted => {
+            return Err(format!("render completed before cursor cancellation: {result:?}").into());
+        }
+        observed = cursor_observed => observed.map_err(|_| "server dropped cursor signal")?,
+    }
+    drop(interrupted);
+    release_cursor
+        .send(())
+        .map_err(|_| "render stream dropped its output cursor")?;
+
+    let update = render
+        .next()
+        .await?
+        .expect("the in-flight output wake remains pending after cancellation");
+    assert_eq!(update.snapshot().revision, 42);
+    assert_eq!(update.snapshot().visible_text(), "updated");
+    let _ = finish_server.send(());
+    drop(render);
+    drop(pane);
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stable_id_close_re_resolves_after_an_inter_session_move() -> TestResult {
+    let socket = TestSocket::new("close-post-resolve-move")?;
+    let listener = UnixListener::bind(socket.path())?;
+    let server = tokio::spawn(async move {
+        let mut peer = accept_peer(&listener).await?;
+        expect_initial_preferred_lookup(&mut peer).await?;
+        expect_by_id_handshake(&mut peer).await?;
+        expect_initial_preferred_lookup(&mut peer).await?;
+        expect_pane_kill_stale(&mut peer, preferred_target()).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        expect_pane_kill_success(&mut peer, resolved_target()).await?;
+        TestResult::Ok(())
+    });
+
+    let pane = pane_by_id(socket.path()).await?;
+    let outcome = pane.close().await?;
+    assert!(matches!(
+        outcome,
+        PaneCloseOutcome::Closed {
+            window_destroyed: false,
+            ..
+        }
+    ));
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stable_id_close_confirms_global_absence_before_reporting_already_closed() -> TestResult {
+    let socket = TestSocket::new("close-confirm-global-absence")?;
+    let listener = UnixListener::bind(socket.path())?;
+    let server = tokio::spawn(async move {
+        let mut peer = accept_peer(&listener).await?;
+        expect_initial_preferred_lookup(&mut peer).await?;
+        expect_by_id_handshake(&mut peer).await?;
+        expect_initial_preferred_lookup(&mut peer).await?;
+        expect_pane_kill_stale(&mut peer, preferred_target()).await?;
+        expect_absent_global_resolution(&mut peer).await?;
+        TestResult::Ok(())
+    });
+
+    let pane = pane_by_id(socket.path()).await?;
+    let outcome = pane.close().await?;
+    assert!(matches!(outcome, PaneCloseOutcome::AlreadyClosed { .. }));
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stable_id_close_does_not_report_success_when_the_retry_target_moves_again() -> TestResult {
+    let socket = TestSocket::new("close-retry-moves-again")?;
+    let listener = UnixListener::bind(socket.path())?;
+    let server = tokio::spawn(async move {
+        let mut peer = accept_peer(&listener).await?;
+        expect_initial_preferred_lookup(&mut peer).await?;
+        expect_by_id_handshake(&mut peer).await?;
+        expect_initial_preferred_lookup(&mut peer).await?;
+        expect_pane_kill_stale(&mut peer, preferred_target()).await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        expect_pane_kill_stale(&mut peer, resolved_target()).await?;
+        expect_direct_source_resolution(&mut peer).await?;
+        TestResult::Ok(())
+    });
+
+    let pane = pane_by_id(socket.path()).await?;
+    let error = pane
+        .close()
+        .await
+        .expect_err("a second move must not succeed");
+    assert!(matches!(
+        error,
+        RmuxError::PaneNotFound {
+            ref session_name,
+            pane_id: missing_id,
+            ..
+        } if session_name == &destination_session() && missing_id == pane_id()
+    ));
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stable_id_set_title_re_resolves_after_an_inter_session_move() -> TestResult {
+    let socket = TestSocket::new("set-title-post-resolve-move")?;
+    let listener = UnixListener::bind(socket.path())?;
+    let server = tokio::spawn(async move {
+        let mut peer = accept_peer(&listener).await?;
+        expect_initial_preferred_lookup(&mut peer).await?;
+        expect_by_id_handshake(&mut peer).await?;
+        expect_initial_preferred_lookup(&mut peer).await?;
+        expect_pane_title_set_stale(&mut peer, preferred_target(), "renamed").await?;
+        expect_direct_beta_resolution(&mut peer).await?;
+        expect_pane_title_set_success(&mut peer, resolved_target(), "renamed").await?;
+        TestResult::Ok(())
+    });
+
+    let pane = pane_by_id(socket.path()).await?;
+    pane.set_title("renamed").await?;
+    drop(pane);
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stable_id_title_is_read_from_the_session_that_currently_contains_it() -> TestResult {
+    let socket = TestSocket::new("get-title-post-resolve-move")?;
+    let listener = UnixListener::bind(socket.path())?;
+    let server = tokio::spawn(async move {
+        let mut peer = accept_peer(&listener).await?;
+        expect_initial_preferred_lookup(&mut peer).await?;
+        expect_pane_title(&mut peer, &preferred_session(), None).await?;
+        expect_session_inventory(&mut peer).await?;
+        expect_pane_title(&mut peer, &destination_session(), Some("%7\tmoved\n")).await?;
+        TestResult::Ok(())
+    });
+
+    let pane = pane_by_id(socket.path()).await?;
+    assert_eq!(pane.title().await?.as_deref(), Some("moved"));
     drop(pane);
     server.await??;
     Ok(())
@@ -134,6 +1445,44 @@ async fn stable_id_output_stream_retries_a_move_after_resolution() -> TestResult
 }
 
 #[tokio::test]
+async fn stable_id_oldest_output_stream_uses_bound_identity_without_live_preflight() -> TestResult {
+    let socket = TestSocket::new("output-oldest-bound-id")?;
+    let listener = UnixListener::bind(socket.path())?;
+    let server = tokio::spawn(async move {
+        let mut peer = accept_peer(&listener).await?;
+        expect_initial_preferred_lookup(&mut peer).await?;
+        expect_by_id_handshake(&mut peer).await?;
+
+        let request = peer.expect_request().await?;
+        let Request::SubscribePaneOutputRef(request) = request else {
+            return Err(format!("expected bound-id oldest subscription, got {request:?}").into());
+        };
+        assert_eq!(request.target, preferred_target());
+        assert_eq!(request.start, PaneOutputSubscriptionStart::Oldest);
+        peer.write_response(Response::SubscribePaneOutput(SubscribePaneOutputResponse {
+            subscription_id: PaneOutputSubscriptionId::new(24),
+            target: PaneTarget::with_window(preferred_session(), 0, 0),
+            pane_id: pane_id(),
+            cursor: PaneOutputCursor {
+                next_sequence: 1,
+                missed_events: 0,
+            },
+        }))
+        .await?;
+        TestResult::Ok(())
+    });
+
+    let pane = pane_by_id(socket.path()).await?;
+    let output = pane
+        .output_stream_starting_at(PaneOutputStart::Oldest)
+        .await?;
+    drop(output);
+    drop(pane);
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn stable_id_render_stream_retries_an_output_move_after_resolution() -> TestResult {
     let socket = TestSocket::new("render-post-resolve")?;
     let listener = UnixListener::bind(socket.path())?;
@@ -153,7 +1502,8 @@ async fn stable_id_render_stream_retries_an_output_move_after_resolution() -> Te
         )
         .await?;
         expect_direct_source_resolution(&mut peer).await?;
-        expect_snapshot_at(&mut peer, source_target(), 43, "source").await?;
+        expect_surface_subscription(&mut peer, source_target(), source_slot(), 43, "source")
+            .await?;
         TestResult::Ok(())
     });
 
@@ -199,6 +1549,7 @@ async fn slot_resize_keeps_the_preflighted_pane_after_slot_replacement() -> Test
 async fn slot_render_stream_keeps_output_and_snapshots_on_one_identity() -> TestResult {
     let socket = TestSocket::new("render-slot-reuse")?;
     let listener = UnixListener::bind(socket.path())?;
+    let (finish_server, server_finished) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let mut peer = accept_peer(&listener).await?;
         expect_slot_lookup(&mut peer, "0:0:%7\n").await?;
@@ -213,10 +1564,18 @@ async fn slot_render_stream_keeps_output_and_snapshots_on_one_identity() -> Test
         )
         .await?;
         expect_list_panes(&mut peer, &preferred_session(), Some("0:0:%8\n0:1:%7\n")).await?;
-        expect_snapshot_at(&mut peer, preferred_target(), 41, "base").await?;
-        expect_output_event(&mut peer, subscription_id).await?;
-        expect_list_panes(&mut peer, &preferred_session(), Some("0:0:%8\n0:1:%7\n")).await?;
-        expect_snapshot_at(&mut peer, preferred_target(), 42, "updated").await?;
+        let surface_id = expect_surface_subscription(
+            &mut peer,
+            preferred_target(),
+            preferred_moved_slot(),
+            41,
+            "base",
+        )
+        .await?;
+        expect_render_surface_update(&mut peer, subscription_id, surface_id, 42, "updated").await?;
+        server_finished
+            .await
+            .map_err(|_| "render test completion signal dropped")?;
         TestResult::Ok(())
     });
 
@@ -228,6 +1587,7 @@ async fn slot_render_stream_keeps_output_and_snapshots_on_one_identity() -> Test
         .expect("output produces a render update");
     assert_eq!(update.snapshot().revision, 42);
     assert_eq!(update.snapshot().visible_text(), "updated");
+    let _ = finish_server.send(());
     drop(render);
     drop(pane);
     server.await??;
@@ -433,6 +1793,239 @@ async fn slot_wait_exit_finishes_for_original_after_reindex() -> TestResult {
 }
 
 #[tokio::test]
+async fn slot_visible_wait_never_matches_replacement_output() -> TestResult {
+    let socket = TestSocket::new("visible-wait-slot-reuse")?;
+    let listener = UnixListener::bind(socket.path())?;
+    let server = tokio::spawn(serve_slot_replacement_race(
+        listener,
+        SlotReplacementRace::VisibleWait,
+    ));
+
+    let pane = pane_at_slot_with_timeout(socket.path(), Duration::from_millis(80)).await?;
+    let error = pane
+        .expect_visible_text()
+        .to_contain("READY")
+        .poll_interval(Duration::from_millis(1))
+        .await
+        .expect_err("replacement output must not satisfy the visible wait");
+    assert_wait_deadline(error);
+    drop(pane);
+
+    let observation = server.await??;
+    assert_eq!(observation.slot_lookups, 1);
+    assert_eq!(observation.replacement_snapshots, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn vacant_slot_visible_wait_never_observes_a_later_replacement() -> TestResult {
+    let socket = TestSocket::new("visible-wait-vacant-slot-reuse")?;
+    let listener = UnixListener::bind(socket.path())?;
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(serve_vacant_slot_replacement(listener, done_rx));
+
+    let pane = pane_at_slot(socket.path()).await?;
+    let error = pane
+        .expect_visible_text()
+        .to_contain("READY")
+        .timeout(Duration::from_millis(20))
+        .poll_interval(Duration::from_millis(1))
+        .await
+        .expect_err("a slot vacant at preflight must stay vacant for the wait");
+    assert_wait_deadline(error);
+    let _ = done_tx.send(());
+    drop(pane);
+
+    assert!(!server.await??, "wait targeted the replacement pane");
+    Ok(())
+}
+
+#[tokio::test]
+async fn slot_load_state_keeps_the_first_pane_identity() -> TestResult {
+    let socket = TestSocket::new("load-state-slot-reuse")?;
+    let listener = UnixListener::bind(socket.path())?;
+    let server = tokio::spawn(serve_slot_replacement_race(
+        listener,
+        SlotReplacementRace::LoadState,
+    ));
+
+    let pane = pane_at_slot(socket.path()).await?;
+    let snapshot = pane
+        .wait_for_load_state(TerminalLoadState::Quiet)
+        .stable_for(Duration::from_millis(5))
+        .poll_interval(Duration::from_millis(1))
+        .timeout(Duration::from_millis(100))
+        .await?;
+    assert_eq!(snapshot.visible_text(), "original");
+    drop(pane);
+
+    let observation = server.await??;
+    assert_eq!(observation.slot_lookups, 1);
+    assert_eq!(observation.replacement_snapshots, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn vacant_slot_load_state_never_observes_a_later_replacement() -> TestResult {
+    let socket = TestSocket::new("load-state-vacant-slot-reuse")?;
+    let listener = UnixListener::bind(socket.path())?;
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(serve_vacant_slot_replacement(listener, done_rx));
+
+    let pane = pane_at_slot(socket.path()).await?;
+    let snapshot = pane
+        .wait_for_load_state(TerminalLoadState::Quiet)
+        .stable_for(Duration::from_millis(2))
+        .poll_interval(Duration::from_millis(1))
+        .timeout(Duration::from_millis(20))
+        .await?;
+    assert_eq!(snapshot.revision, 0);
+    let _ = done_tx.send(());
+    drop(pane);
+
+    assert!(!server.await??, "load-state wait read the replacement pane");
+    Ok(())
+}
+
+#[tokio::test]
+async fn slot_locator_fill_never_targets_a_replacement() -> TestResult {
+    let socket = TestSocket::new("locator-fill-slot-reuse")?;
+    let listener = UnixListener::bind(socket.path())?;
+    let server = tokio::spawn(serve_slot_replacement_race(
+        listener,
+        SlotReplacementRace::LocatorFill,
+    ));
+
+    let pane = pane_at_slot(socket.path()).await?;
+    let error = pane
+        .get_by_text("READY")
+        .timeout(Duration::from_millis(80))
+        .poll_interval(Duration::from_millis(1))
+        .fill("PAYLOAD")
+        .await
+        .expect_err("the locator must not follow a replacement pane");
+    assert_wait_deadline(error);
+    drop(pane);
+
+    let observation = server.await??;
+    assert_eq!(observation.slot_lookups, 1);
+    assert_eq!(observation.replacement_snapshots, 0);
+    assert!(observation.input_targets.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn vacant_slot_locator_fill_never_targets_a_later_replacement() -> TestResult {
+    let socket = TestSocket::new("locator-fill-vacant-slot-reuse")?;
+    let listener = UnixListener::bind(socket.path())?;
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(serve_vacant_slot_replacement(listener, done_rx));
+
+    let pane = pane_at_slot(socket.path()).await?;
+    let error = pane
+        .get_by_text("READY")
+        .timeout(Duration::from_millis(20))
+        .poll_interval(Duration::from_millis(1))
+        .fill("PAYLOAD")
+        .await
+        .expect_err("a slot vacant at preflight must stay vacant for the action");
+    assert_wait_deadline(error);
+    let _ = done_tx.send(());
+    drop(pane);
+
+    assert!(
+        !server.await??,
+        "locator action targeted the replacement pane"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn slot_locator_assertion_never_matches_a_replacement() -> TestResult {
+    let socket = TestSocket::new("locator-assert-slot-reuse")?;
+    let listener = UnixListener::bind(socket.path())?;
+    let server = tokio::spawn(serve_slot_replacement_race(
+        listener,
+        SlotReplacementRace::LocatorAssertion,
+    ));
+
+    let pane = pane_at_slot(socket.path()).await?;
+    let error = pane
+        .get_by_text("READY")
+        .timeout(Duration::from_millis(80))
+        .poll_interval(Duration::from_millis(1))
+        .expect()
+        .to_be_visible()
+        .await
+        .expect_err("the locator assertion must not follow a replacement pane");
+    assert_wait_deadline(error);
+    drop(pane);
+
+    let observation = server.await??;
+    assert_eq!(observation.slot_lookups, 1);
+    assert_eq!(observation.replacement_snapshots, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn slot_mouse_click_keeps_one_identity_for_press_and_release() -> TestResult {
+    let socket = TestSocket::new("mouse-click-slot-reuse")?;
+    let listener = UnixListener::bind(socket.path())?;
+    let server = tokio::spawn(serve_slot_replacement_race(
+        listener,
+        SlotReplacementRace::MouseClick,
+    ));
+
+    let pane = pane_at_slot(socket.path()).await?;
+    pane.mouse().click(2, 4).await?;
+    drop(pane);
+
+    let observation = server.await??;
+    assert_eq!(observation.slot_lookups, 1);
+    assert_eq!(observation.input_targets, vec![pane_id(), pane_id()]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn vacant_slot_mouse_click_never_targets_a_later_replacement() -> TestResult {
+    let socket = TestSocket::new("mouse-click-vacant-slot-reuse")?;
+    let listener = UnixListener::bind(socket.path())?;
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(serve_vacant_slot_replacement(listener, done_rx));
+
+    let pane = pane_at_slot(socket.path()).await?;
+    pane.mouse()
+        .click(2, 4)
+        .await
+        .expect_err("a click must fail when its preflighted slot is vacant");
+    let _ = done_tx.send(());
+    drop(pane);
+
+    assert!(!server.await??, "mouse click targeted the replacement pane");
+    Ok(())
+}
+
+#[tokio::test]
+async fn slot_spawn_title_keeps_the_respawned_pane_identity() -> TestResult {
+    let socket = TestSocket::new("spawn-title-slot-reuse")?;
+    let listener = UnixListener::bind(socket.path())?;
+    let server = tokio::spawn(serve_slot_replacement_race(
+        listener,
+        SlotReplacementRace::SpawnTitle,
+    ));
+
+    let pane = pane_at_slot(socket.path()).await?;
+    let target = pane.spawn(["echo", "ready"]).title("pinned-title").await?;
+    assert_eq!(target, PaneRef::new(preferred_session(), 0, 1));
+    drop(pane);
+
+    let observation = server.await??;
+    assert_eq!(observation.slot_lookups, 1);
+    assert_eq!(observation.mutation_targets, vec![pane_id(), pane_id()]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn stable_id_state_stream_retries_a_move_after_resolution() -> TestResult {
     let socket = TestSocket::new("state-post-resolve")?;
     let listener = UnixListener::bind(socket.path())?;
@@ -468,9 +2061,19 @@ async fn stable_id_state_stream_retries_a_move_after_resolution() -> TestResult 
 }
 
 async fn pane_by_id(socket_path: &Path) -> TestResult<Pane> {
+    pane_by_id_with_timeout(socket_path, Duration::from_secs(2)).await
+}
+
+/// Same handle with an explicit request timeout.
+///
+/// Stream cursor polls run under this timeout, and a timed-out poll is
+/// reported as a synthetic `TransportLost` end. Tests that must observe a
+/// stalled render future therefore need a timeout far longer than the
+/// behaviour under test, otherwise the transport masks the stall.
+async fn pane_by_id_with_timeout(socket_path: &Path, timeout: Duration) -> TestResult<Pane> {
     let rmux = RmuxBuilder::new()
         .unix_socket(socket_path)
-        .default_timeout(Duration::from_secs(2))
+        .default_timeout(timeout)
         .build();
     Ok(rmux.pane_by_id(preferred_session(), pane_id()).await?)
 }
@@ -485,6 +2088,195 @@ async fn pane_at_slot_with_timeout(socket_path: &Path, timeout: Duration) -> Tes
         .default_timeout(timeout)
         .build();
     Ok(rmux.pane(PaneRef::new(preferred_session(), 0, 0)).await?)
+}
+
+#[derive(Clone, Copy)]
+enum SlotReplacementRace {
+    VisibleWait,
+    LoadState,
+    LocatorFill,
+    LocatorAssertion,
+    MouseClick,
+    SpawnTitle,
+}
+
+#[derive(Debug, Default)]
+struct SlotReplacementObservation {
+    slot_lookups: usize,
+    replacement_snapshots: usize,
+    input_targets: Vec<PaneId>,
+    mutation_targets: Vec<PaneId>,
+}
+
+async fn serve_slot_replacement_race(
+    listener: UnixListener,
+    race: SlotReplacementRace,
+) -> TestResult<SlotReplacementObservation> {
+    let mut peer = accept_peer(&listener).await?;
+    let mut observation = SlotReplacementObservation::default();
+    while let Some(request) = peer.read_request().await? {
+        match request {
+            Request::ListPanes(request) => {
+                assert_eq!(request.target, preferred_session());
+                assert_eq!(
+                    request.format.as_deref(),
+                    Some("#{window_index}:#{pane_index}:#{pane_id}")
+                );
+                let output = if request.target_window_index == Some(0) {
+                    observation.slot_lookups += 1;
+                    if observation.slot_lookups == 1 {
+                        "0:0:%7\n"
+                    } else {
+                        "0:0:%8\n"
+                    }
+                } else {
+                    assert_eq!(request.target_window_index, None);
+                    "0:0:%8\n0:1:%7\n"
+                };
+                peer.write_response(Response::ListPanes(ListPanesResponse {
+                    output: CommandOutput::from_stdout(output),
+                }))
+                .await?;
+            }
+            Request::Handshake(_) => {
+                peer.write_response(Response::Handshake(HandshakeResponse::current()))
+                    .await?;
+            }
+            Request::PaneSnapshotRef(request) => {
+                let target_id = request
+                    .target
+                    .pane_id()
+                    .expect("snapshot race targets are id-based");
+                let (text, revision) = if target_id == pane_id() {
+                    match race {
+                        SlotReplacementRace::LoadState => ("original", 1),
+                        SlotReplacementRace::VisibleWait
+                        | SlotReplacementRace::LocatorFill
+                        | SlotReplacementRace::LocatorAssertion
+                        | SlotReplacementRace::MouseClick
+                        | SlotReplacementRace::SpawnTitle => ("loading", 1),
+                    }
+                } else {
+                    assert_eq!(target_id, PaneId::new(8));
+                    observation.replacement_snapshots += 1;
+                    match race {
+                        SlotReplacementRace::LoadState => ("replacement", 2),
+                        SlotReplacementRace::VisibleWait
+                        | SlotReplacementRace::LocatorFill
+                        | SlotReplacementRace::LocatorAssertion
+                        | SlotReplacementRace::MouseClick
+                        | SlotReplacementRace::SpawnTitle => ("READY", 2),
+                    }
+                };
+                peer.write_response(Response::PaneSnapshot(snapshot_response(text, revision)))
+                    .await?;
+            }
+            Request::PaneInput(request) => {
+                observation.input_targets.push(
+                    request
+                        .target
+                        .pane_id()
+                        .expect("input race targets are id-based"),
+                );
+                peer.write_response(Response::SendKeys(SendKeysResponse { key_count: 1 }))
+                    .await?;
+            }
+            Request::PaneRespawn(request) => {
+                observation.mutation_targets.push(
+                    request
+                        .target
+                        .pane_id()
+                        .expect("respawn race targets are id-based"),
+                );
+                peer.write_response(Response::RespawnPane(RespawnPaneResponse {
+                    target: preferred_moved_slot(),
+                }))
+                .await?;
+            }
+            Request::PaneSelect(request) => {
+                assert_eq!(request.title.as_deref(), Some("pinned-title"));
+                observation.mutation_targets.push(
+                    request
+                        .target
+                        .pane_id()
+                        .expect("title race targets are id-based"),
+                );
+                peer.write_response(Response::SelectPane(SelectPaneResponse {
+                    target: preferred_moved_slot(),
+                }))
+                .await?;
+            }
+            request => {
+                return Err(format!("unexpected slot replacement request: {request:?}").into())
+            }
+        }
+    }
+    Ok(observation)
+}
+
+async fn serve_vacant_slot_replacement(
+    listener: UnixListener,
+    mut done: tokio::sync::oneshot::Receiver<()>,
+) -> TestResult<bool> {
+    let mut peer = accept_peer(&listener).await?;
+    let Some(Request::ListPanes(request)) = peer.read_request().await? else {
+        return Err("expected initial vacant-slot lookup".into());
+    };
+    assert_eq!(request.target, preferred_session());
+    assert_eq!(request.target_window_index, Some(0));
+    peer.write_response(Response::ListPanes(ListPanesResponse {
+        output: CommandOutput::from_stdout(Vec::new()),
+    }))
+    .await?;
+
+    let mut replacement_targeted = false;
+    loop {
+        let request = tokio::select! {
+            _ = &mut done => return Ok(replacement_targeted),
+            request = peer.read_request() => request?,
+        };
+        let Some(request) = request else {
+            return Ok(replacement_targeted);
+        };
+        match request {
+            Request::ListPanes(request) => {
+                replacement_targeted = true;
+                assert_eq!(request.target, preferred_session());
+                peer.write_response(Response::ListPanes(ListPanesResponse {
+                    output: CommandOutput::from_stdout("0:0:%8\n"),
+                }))
+                .await?;
+            }
+            Request::Handshake(_) => {
+                peer.write_response(Response::Handshake(HandshakeResponse::current()))
+                    .await?;
+            }
+            Request::PaneSnapshotRef(_) => {
+                replacement_targeted = true;
+                peer.write_response(Response::PaneSnapshot(snapshot_response("READY", 2)))
+                    .await?;
+            }
+            Request::PaneInput(_) => {
+                replacement_targeted = true;
+                peer.write_response(Response::SendKeys(SendKeysResponse { key_count: 1 }))
+                    .await?;
+            }
+            request => {
+                return Err(
+                    format!("unexpected vacant-slot replacement request: {request:?}").into(),
+                )
+            }
+        }
+    }
+}
+
+fn assert_wait_deadline(error: RmuxError) {
+    let timed_out = match &error {
+        RmuxError::WaitTimeout { .. } => true,
+        RmuxError::Transport { source, .. } => source.kind() == io::ErrorKind::TimedOut,
+        _ => false,
+    };
+    assert!(timed_out, "expected a typed wait timeout, got {error:?}");
 }
 
 async fn assert_info_retries_after_slot_replacement(stable: bool) -> TestResult {
@@ -625,6 +2417,18 @@ async fn expect_direct_source_resolution(peer: &mut Peer) -> TestResult {
     expect_list_panes(peer, &source_session(), Some("5:3:%7\n")).await
 }
 
+async fn expect_absent_global_resolution(peer: &mut Peer) -> TestResult {
+    expect_list_panes(peer, &preferred_session(), None).await?;
+    expect_session_inventory(peer).await?;
+    expect_list_panes(peer, &destination_session(), None).await?;
+    expect_list_panes(peer, &source_session(), None).await?;
+
+    expect_list_panes(peer, &preferred_session(), None).await?;
+    expect_session_inventory(peer).await?;
+    expect_list_panes(peer, &source_session(), None).await?;
+    expect_list_panes(peer, &destination_session(), None).await
+}
+
 async fn expect_list_panes(
     peer: &mut Peer,
     session_name: &SessionName,
@@ -709,6 +2513,91 @@ async fn expect_resize(peer: &mut Peer, expected: ResizePaneAdjustment) -> TestR
     peer.write_response(Response::ResizePane(ResizePaneResponse {
         target: preferred_moved_slot(),
         adjustment: request.adjustment,
+    }))
+    .await
+}
+
+async fn expect_pane_kill_stale(peer: &mut Peer, expected_target: PaneTargetRef) -> TestResult {
+    let request = peer.expect_request().await?;
+    let Request::PaneKill(request) = request else {
+        return Err(format!("expected pane kill, got {request:?}").into());
+    };
+    assert_eq!(request.target, expected_target);
+    assert!(!request.kill_all_except);
+    peer.write_response(Response::Error(ErrorResponse {
+        error: rmux_proto::RmuxError::pane_not_found(
+            expected_target.session_name().clone(),
+            pane_id(),
+        ),
+    }))
+    .await
+}
+
+async fn expect_pane_kill_success(peer: &mut Peer, expected_target: PaneTargetRef) -> TestResult {
+    let request = peer.expect_request().await?;
+    let Request::PaneKill(request) = request else {
+        return Err(format!("expected pane kill retry, got {request:?}").into());
+    };
+    assert_eq!(request.target, expected_target);
+    assert!(!request.kill_all_except);
+    peer.write_response(Response::KillPane(KillPaneResponse {
+        target: resolved_slot(),
+        window_destroyed: false,
+    }))
+    .await
+}
+
+async fn expect_pane_title_set_stale(
+    peer: &mut Peer,
+    expected_target: PaneTargetRef,
+    expected_title: &str,
+) -> TestResult {
+    let request = peer.expect_request().await?;
+    let Request::PaneSelect(request) = request else {
+        return Err(format!("expected pane title mutation, got {request:?}").into());
+    };
+    assert_eq!(request.target, expected_target);
+    assert_eq!(request.title.as_deref(), Some(expected_title));
+    peer.write_response(Response::Error(ErrorResponse {
+        error: rmux_proto::RmuxError::pane_not_found(
+            expected_target.session_name().clone(),
+            pane_id(),
+        ),
+    }))
+    .await
+}
+
+async fn expect_pane_title_set_success(
+    peer: &mut Peer,
+    expected_target: PaneTargetRef,
+    expected_title: &str,
+) -> TestResult {
+    let request = peer.expect_request().await?;
+    let Request::PaneSelect(request) = request else {
+        return Err(format!("expected pane title retry, got {request:?}").into());
+    };
+    assert_eq!(request.target, expected_target);
+    assert_eq!(request.title.as_deref(), Some(expected_title));
+    peer.write_response(Response::SelectPane(SelectPaneResponse {
+        target: resolved_slot(),
+    }))
+    .await
+}
+
+async fn expect_pane_title(
+    peer: &mut Peer,
+    session_name: &SessionName,
+    output: Option<&str>,
+) -> TestResult {
+    let request = peer.expect_request().await?;
+    let Request::ListPanes(request) = request else {
+        return Err(format!("expected pane title list for {session_name}, got {request:?}").into());
+    };
+    assert_eq!(&request.target, session_name);
+    assert_eq!(request.target_window_index, None);
+    assert_eq!(request.format.as_deref(), Some("#{pane_id}\t#{pane_title}"));
+    peer.write_response(Response::ListPanes(ListPanesResponse {
+        output: CommandOutput::from_stdout(output.unwrap_or_default().as_bytes().to_vec()),
     }))
     .await
 }
@@ -853,6 +2742,17 @@ async fn expect_output_subscription_at(
     response_target: PaneTarget,
     subscription_id: PaneOutputSubscriptionId,
 ) -> TestResult {
+    expect_output_subscription_at_cursor(peer, expected_target, response_target, subscription_id, 1)
+        .await
+}
+
+async fn expect_output_subscription_at_cursor(
+    peer: &mut Peer,
+    expected_target: PaneTargetRef,
+    response_target: PaneTarget,
+    subscription_id: PaneOutputSubscriptionId,
+    next_sequence: u64,
+) -> TestResult {
     let request = peer.expect_request().await?;
     let Request::SubscribePaneOutputRef(request) = request else {
         return Err(format!("expected by-id output subscription, got {request:?}").into());
@@ -865,7 +2765,7 @@ async fn expect_output_subscription_at(
         target: response_target,
         pane_id: pane_id(),
         cursor: PaneOutputCursor {
-            next_sequence: 1,
+            next_sequence,
             missed_events: 0,
         },
     }))
@@ -926,28 +2826,267 @@ async fn expect_state_subscription_at(
     .await
 }
 
-async fn expect_output_event(
+async fn expect_surface_subscription(
+    peer: &mut Peer,
+    expected_target: PaneTargetRef,
+    response_target: PaneTarget,
+    grid_revision: u64,
+    text: &str,
+) -> TestResult<PaneOutputSubscriptionId> {
+    let subscription_id = PaneOutputSubscriptionId::new(119);
+    let request = peer.expect_request().await?;
+    let Request::SubscribePaneStream(request) = request else {
+        return Err(format!("expected surface subscription, got {request:?}").into());
+    };
+    assert_eq!(request.target, expected_target);
+    assert_eq!(request.mode, PaneStreamMode::Surface);
+    assert!(!request.include_snapshot);
+    peer.write_response(Response::SubscribePaneStream(Box::new(
+        SubscribePaneStreamResponse {
+            subscription_id,
+            target: response_target,
+            pane_id: pane_id(),
+            event: PaneStreamEvent::SurfaceReset(Box::new(surface_frame(text, grid_revision, 1))),
+        },
+    )))
+    .await?;
+    Ok(subscription_id)
+}
+
+async fn expect_render_surface_update(
+    peer: &mut Peer,
+    output_id: PaneOutputSubscriptionId,
+    surface_id: PaneOutputSubscriptionId,
+    grid_revision: u64,
+    text: &str,
+) -> TestResult {
+    loop {
+        match peer.expect_request().await? {
+            Request::PaneOutputCursor(request) if request.subscription_id == output_id => {
+                write_empty_output_cursor(peer, output_id).await?;
+            }
+            Request::PaneStreamCursor(request) if request.subscription_id == surface_id => {
+                write_surface_cursor(peer, surface_id, grid_revision, text).await?;
+                return Ok(());
+            }
+            request => {
+                return Err(format!("expected render cursor request, got {request:?}").into());
+            }
+        }
+    }
+}
+
+async fn expect_cancellable_surface_cursor(
+    peer: &mut Peer,
+    output_id: PaneOutputSubscriptionId,
+    surface_id: PaneOutputSubscriptionId,
+    cursor_started: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+    grid_revision: u64,
+    text: &str,
+) -> TestResult {
+    loop {
+        match peer.expect_request().await? {
+            Request::PaneOutputCursor(request) if request.subscription_id == output_id => {
+                write_empty_output_cursor(peer, output_id).await?;
+            }
+            Request::PaneStreamCursor(request) if request.subscription_id == surface_id => {
+                let _ = cursor_started.send(());
+                release
+                    .await
+                    .map_err(|_| "surface cursor release signal dropped")?;
+                write_surface_cursor(peer, surface_id, grid_revision, text).await?;
+                return Ok(());
+            }
+            request => {
+                return Err(format!("expected cancellable surface cursor, got {request:?}").into());
+            }
+        }
+    }
+}
+
+async fn expect_cancellable_output_cursor(
+    peer: &mut Peer,
+    output_id: PaneOutputSubscriptionId,
+    surface_id: PaneOutputSubscriptionId,
+    cursor_started: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+) -> TestResult {
+    loop {
+        match peer.expect_request().await? {
+            Request::PaneStreamCursor(request) if request.subscription_id == surface_id => {
+                write_empty_surface_cursor(peer, surface_id).await?;
+            }
+            Request::PaneOutputCursor(request) if request.subscription_id == output_id => {
+                let _ = cursor_started.send(());
+                release
+                    .await
+                    .map_err(|_| "output cursor release signal dropped")?;
+                peer.write_response(Response::PaneOutputCursor(PaneOutputCursorResponse {
+                    subscription_id: output_id,
+                    cursor: PaneOutputCursor {
+                        next_sequence: 2,
+                        missed_events: 0,
+                    },
+                    events: vec![PaneOutputEvent {
+                        sequence: 1,
+                        bytes: b"updated".to_vec(),
+                    }],
+                    limited: false,
+                }))
+                .await?;
+                return Ok(());
+            }
+            request => {
+                return Err(format!("expected cancellable output cursor, got {request:?}").into());
+            }
+        }
+    }
+}
+
+async fn write_empty_output_cursor(
     peer: &mut Peer,
     subscription_id: PaneOutputSubscriptionId,
 ) -> TestResult {
-    let request = peer.expect_request().await?;
-    let Request::PaneOutputCursor(request) = request else {
-        return Err(format!("expected pane-output cursor, got {request:?}").into());
-    };
-    assert_eq!(request.subscription_id, subscription_id);
     peer.write_response(Response::PaneOutputCursor(PaneOutputCursorResponse {
         subscription_id,
         cursor: PaneOutputCursor {
-            next_sequence: 2,
+            next_sequence: 1,
+            missed_events: 0,
+        },
+        events: Vec::new(),
+        limited: false,
+    }))
+    .await
+}
+
+async fn write_output_eof(
+    peer: &mut Peer,
+    subscription_id: PaneOutputSubscriptionId,
+    sequence: u64,
+) -> TestResult {
+    peer.write_response(Response::PaneOutputCursor(PaneOutputCursorResponse {
+        subscription_id,
+        cursor: PaneOutputCursor {
+            next_sequence: sequence.saturating_add(1),
             missed_events: 0,
         },
         events: vec![PaneOutputEvent {
-            sequence: 1,
-            bytes: b"updated".to_vec(),
+            sequence,
+            bytes: Vec::new(),
         }],
         limited: false,
     }))
     .await
+}
+
+async fn write_output_subscription_closed(peer: &mut Peer) -> TestResult {
+    peer.write_response(Response::Error(ErrorResponse {
+        error: rmux_proto::RmuxError::Server("subscription not found".to_owned()),
+    }))
+    .await
+}
+
+async fn write_empty_surface_cursor(
+    peer: &mut Peer,
+    subscription_id: PaneOutputSubscriptionId,
+) -> TestResult {
+    peer.write_response(Response::PaneStreamCursor(Box::new(
+        PaneStreamCursorResponse {
+            subscription_id,
+            events: Vec::new(),
+            limited: false,
+        },
+    )))
+    .await
+}
+
+async fn write_surface_end(
+    peer: &mut Peer,
+    subscription_id: PaneOutputSubscriptionId,
+) -> TestResult {
+    peer.write_response(Response::PaneStreamCursor(Box::new(
+        PaneStreamCursorResponse {
+            subscription_id,
+            events: vec![PaneStreamEvent::End(
+                rmux_proto::PaneStreamEndReason::PaneRemoved,
+            )],
+            limited: false,
+        },
+    )))
+    .await
+}
+
+async fn write_surface_cursor(
+    peer: &mut Peer,
+    subscription_id: PaneOutputSubscriptionId,
+    grid_revision: u64,
+    text: &str,
+) -> TestResult {
+    peer.write_response(Response::PaneStreamCursor(Box::new(
+        PaneStreamCursorResponse {
+            subscription_id,
+            events: vec![PaneStreamEvent::SurfacePatch(Box::new(surface_frame(
+                text,
+                grid_revision,
+                2,
+            )))],
+            limited: false,
+        },
+    )))
+    .await
+}
+
+fn surface_frame(text: &str, grid_revision: u64, surface_revision: u64) -> PaneSurfaceFrame {
+    surface_frame_at(text, grid_revision, surface_revision, 0)
+}
+
+fn surface_frame_at(
+    text: &str,
+    grid_revision: u64,
+    surface_revision: u64,
+    next_output_sequence: u64,
+) -> PaneSurfaceFrame {
+    surface_frame_at_epoch(
+        text,
+        grid_revision,
+        surface_revision,
+        next_output_sequence,
+        1,
+    )
+}
+
+fn surface_frame_at_epoch(
+    text: &str,
+    grid_revision: u64,
+    surface_revision: u64,
+    next_output_sequence: u64,
+    epoch: u64,
+) -> PaneSurfaceFrame {
+    let snapshot = snapshot_response(text, grid_revision);
+    PaneSurfaceFrame {
+        epoch,
+        revision: surface_revision,
+        next_output_sequence,
+        snapshot: PaneSurfaceSnapshot {
+            cols: snapshot.cols,
+            rows: snapshot.rows,
+            cells: snapshot.cells,
+            hyperlinks: Vec::new(),
+            cursor: snapshot.cursor,
+            title: String::new(),
+            path: String::new(),
+            dynamic_colors: rmux_proto::PaneSurfaceDynamicColors::default(),
+            metadata_complete: true,
+            mode_bits: 0,
+            alternate: false,
+            scroll_top: 0,
+            scroll_bottom: 0,
+            history_size: 0,
+            history_bytes: 0,
+            revision: snapshot.revision,
+        },
+    }
 }
 
 async fn expect_snapshot(peer: &mut Peer, revision: u64, text: &str) -> TestResult {

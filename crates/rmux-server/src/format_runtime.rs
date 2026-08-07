@@ -43,7 +43,6 @@ pub(crate) struct RuntimeFormatContext<'a> {
     pane: Option<&'a Pane>,
     client_size: Option<TerminalSize>,
     hide_session_size: bool,
-    use_unclipped_geometry: bool,
 }
 
 impl<'a> RuntimeFormatContext<'a> {
@@ -61,7 +60,6 @@ impl<'a> RuntimeFormatContext<'a> {
             pane: None,
             client_size: None,
             hide_session_size: false,
-            use_unclipped_geometry: false,
         }
     }
 
@@ -102,11 +100,6 @@ impl<'a> RuntimeFormatContext<'a> {
 
     pub(crate) fn without_session_size(mut self) -> Self {
         self.hide_session_size = true;
-        self
-    }
-
-    pub(crate) fn with_unclipped_geometry(mut self) -> Self {
-        self.use_unclipped_geometry = true;
         self
     }
 
@@ -156,6 +149,10 @@ impl<'a> RuntimeFormatContext<'a> {
             cwd.as_deref(),
         )
         .ok()
+    }
+
+    pub(crate) fn status_jobs(&self) -> Option<&crate::status_jobs::StatusJobRuntime> {
+        self.state.map(HandlerState::status_jobs)
     }
 
     fn option_store(&self) -> Option<&OptionStore> {
@@ -404,6 +401,20 @@ impl<'a> RuntimeFormatContext<'a> {
         let pane = self.pane?;
         self.state?
             .pane_copy_mode_summary(session.name(), pane.id())
+    }
+
+    fn copy_mode_position_values(&self) -> Option<(usize, usize)> {
+        let session = self.session?;
+        let pane = self.pane?;
+        let window_index = self.window_index?;
+        let summary = self.pane_copy_mode_summary()?;
+        let option = self.options?.resolve_for_pane(
+            session.name(),
+            window_index,
+            pane.index(),
+            OptionName::CopyModeLineNumbers,
+        );
+        Some(summary.position_for_line_number_option(option))
     }
 
     fn pane_mode_name(&self) -> Option<String> {

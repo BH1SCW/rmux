@@ -81,9 +81,61 @@ for opted_in in (False, True):
     snap = next(entry for entry in entries if entry['name'] == 'snap_candidate')
     if snap['explicit_opt_in'] is not opted_in:
         raise SystemExit(f'Snap candidate opt-in was not preserved: {opted_in!r}')
-    expected = 'disarmed' if opted_in else 'denied'
+    expected = 'blocked' if opted_in else 'denied'
     if snap['execution_decision'] != expected:
         raise SystemExit(f'Snap candidate decision differs: {snap!r}')
+"#
+    ));
+}
+
+#[test]
+fn active_authority_is_atomic_and_only_enables_eligible_channels() {
+    assert_fixture(&format!(
+        "{PRELUDE}\n{}",
+        r#"
+from downstream_plan import expected_channel_entries
+from release_authority import validate_activation, validate_evidence_authority
+
+authority = validate_activation({
+    'schema_version': 1,
+    'status': 'active',
+    'description': 'test authority',
+    'cutover_pr': 'PR8',
+    'runtime_override_allowed': False,
+    'capabilities': {
+        'downstream_channels': True,
+        'github_release_publication': True,
+        'policy_audit': True,
+        'promotion_authorization': True,
+        'publication_receipt': True,
+        'signed_tag_creation': True,
+    },
+})
+if not authority.active:
+    raise SystemExit('active ledger did not produce active authority')
+entries = expected_channel_entries('stable', False, authority_active=True)
+by_name = {entry['name']: entry for entry in entries}
+for channel in ('apt_rpm', 'chocolatey', 'crates_io', 'homebrew_tap', 'scoop', 'web_share'):
+    if by_name[channel]['execution_decision'] != 'enabled' or by_name[channel]['execution_enabled'] is not True:
+        raise SystemExit(f'eligible active channel was not enabled: {channel}')
+for channel in ('homebrew_core', 'rmux_io', 'snap_candidate', 'snap_stable', 'winget'):
+    if by_name[channel]['execution_enabled'] is not False:
+        raise SystemExit(f'blocked or denied channel gained authority: {channel}')
+
+for forged in (
+    {'status': 'downstream-authorized', 'downstream_authority': False},
+    {'status': 'disarmed-non-authoritative', 'downstream_authority': True},
+):
+    try:
+        validate_evidence_authority(
+            forged,
+            authority_fields=('downstream_authority',),
+            active_status='downstream-authorized',
+        )
+    except ValueError:
+        pass
+    else:
+        raise SystemExit('mixed evidence authority was accepted')
 "#
     ));
 }
@@ -335,6 +387,54 @@ for external_id, remote_id in (
         pass
     else:
         raise SystemExit('mismatched remote identity was accepted')
+"#
+    ));
+}
+
+#[test]
+fn recovery_result_artifacts_require_the_exact_receipt_control_sha() {
+    assert_fixture(&format!(
+        "{PRELUDE}\n{}",
+        r#"
+from downstream_result import validate_result_artifact_source
+
+control_sha = '9' * 40
+producer = {
+    'workflow_path': '.github/workflows/release-crates-channel.yml',
+}
+recovery = {
+    'failed_run_id': 2,
+    'failed_conclusion': 'startup_failure',
+    'control_sha': control_sha,
+    'control_ref': 'refs/heads/main',
+}
+if validate_result_artifact_source(
+    control_sha,
+    channel='crates_io',
+    release_source_sha=SOURCE,
+    producer=producer,
+    recovery=recovery,
+) != control_sha:
+    raise SystemExit('exact recovery control SHA was not preserved')
+
+for forged in (
+    None,
+    {**recovery, 'control_sha': '8' * 40},
+    {**recovery, 'control_ref': 'refs/tags/v1.2.3'},
+):
+    try:
+        validate_result_artifact_source(
+            control_sha,
+            channel='crates_io',
+            release_source_sha=SOURCE,
+            producer=producer,
+            recovery=forged,
+        )
+    except ValueError as error:
+        if 'artifact source differs' not in str(error):
+            raise
+    else:
+        raise SystemExit('forged recovery control identity was accepted')
 "#
     ));
 }

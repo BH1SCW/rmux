@@ -9,6 +9,8 @@ Verify that release-facing versions agree:
   - workspace.package.version in Cargo.toml
   - every RMUX workspace crate version from cargo metadata; packages marked
     package.metadata.rmux.independent-version use their own numeric SemVer line
+  - every internal workspace path-dependency requirement
+  - RMUX package versions in scripts/fuzz/Cargo.lock
   - snap/snapcraft.yaml, when present
   - rmux.1 release-facing version
   - Windows application manifest assembly version
@@ -114,6 +116,9 @@ if expected_triplet is None:
     print(f"workspace version is not a numeric release triplet: {expected}", file=sys.stderr)
     sys.exit(1)
 
+workspace_names = {package["name"] for package in metadata["packages"]}
+workspace_packages = {package["name"]: package for package in metadata["packages"]}
+dependency_bad = []
 for package in metadata["packages"]:
     name = package["name"]
     if name.startswith("rmux") or name in {"ratatui-rmux", "xtask"}:
@@ -126,8 +131,30 @@ for package in metadata["packages"]:
             compatible_independent = independent and package_triplet is not None
             if not compatible_independent:
                 bad.append(f"{name}={package_version}")
+    for dependency in package["dependencies"]:
+        if dependency.get("path") is None or dependency["name"] not in workspace_names:
+            continue
+        dependency_package = workspace_packages[dependency["name"]]
+        dependency_metadata = rmux_metadata(dependency_package)
+        dependency_version = (
+            dependency_package["version"]
+            if dependency_metadata.get("independent-version") is True
+            else expected
+        )
+        expected_requirement = f"^{dependency_version}"
+        if dependency["req"] != expected_requirement:
+            dependency_bad.append(
+                f"{name}->{dependency['name']}={dependency['req']}"
+            )
 if bad:
     print("version mismatch: " + ", ".join(sorted(bad)), file=sys.stderr)
+    sys.exit(1)
+if dependency_bad:
+    print(
+        "workspace path dependency version mismatch: "
+        + ", ".join(sorted(set(dependency_bad))),
+        file=sys.stderr,
+    )
     sys.exit(1)
 if not checked:
     print("no RMUX workspace packages found in metadata", file=sys.stderr)
@@ -139,6 +166,60 @@ for package in sorted(
     independent = rmux_metadata(package).get("independent-version") is True
     suffix = " (independent)" if independent else ""
     print(f"{package['name']} {package['version']}{suffix}")
+print("workspace-path-dependencies validated")
+PY
+
+[ -f scripts/fuzz/Cargo.lock ] || die "scripts/fuzz/Cargo.lock is missing"
+python3 - "$version" "$metadata" <<'PY'
+import json
+import re
+import sys
+from pathlib import Path
+
+expected, metadata_path = sys.argv[1], sys.argv[2]
+metadata = json.loads(Path(metadata_path).read_text(encoding="utf-8"))
+workspace_versions = {
+    package["name"]: package["version"] for package in metadata["packages"]
+}
+path = Path("scripts/fuzz/Cargo.lock")
+
+packages = []
+for block in path.read_text(encoding="utf-8").split("[[package]]")[1:]:
+    package = {}
+    for field in ("name", "version", "source"):
+        matches = re.findall(rf"(?m)^{field}\s*=\s*(.*?)\s*$", block)
+        if len(matches) > 1:
+            print(f"{path}: duplicate {field} in package entry", file=sys.stderr)
+            sys.exit(1)
+        if matches:
+            try:
+                package[field] = json.loads(matches[0])
+            except json.JSONDecodeError as error:
+                print(f"{path}: invalid {field}: {error}", file=sys.stderr)
+                sys.exit(1)
+            if not isinstance(package[field], str):
+                print(f"{path}: {field} must be a string", file=sys.stderr)
+                sys.exit(1)
+    packages.append(package)
+
+checked = []
+bad = []
+for package in packages:
+    name = package.get("name", "")
+    if package.get("source") is not None or not name.startswith("rmux") or name == "rmux-fuzz":
+        continue
+    version = package.get("version")
+    expected_package_version = workspace_versions.get(name, expected)
+    checked.append(name)
+    if version != expected_package_version:
+        bad.append(f"{name}={version}")
+if bad:
+    print("fuzz lock version mismatch: " + ", ".join(sorted(bad)), file=sys.stderr)
+    sys.exit(1)
+if not checked:
+    print("scripts/fuzz/Cargo.lock has no RMUX packages", file=sys.stderr)
+    sys.exit(1)
+print(f"fuzz-lock {expected}")
 PY
 
 if [ -f snap/snapcraft.yaml ]; then
@@ -172,7 +253,7 @@ if match is None:
 identity_re = match.group(1)
 identity = (
     "https://github.com/Helvesec/rmux/.github/workflows/"
-    f"release.yml@refs/tags/v{version}"
+    f"release-promote.yml@refs/tags/v{version}"
 )
 if re.fullmatch(identity_re, identity) is None:
     print(

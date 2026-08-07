@@ -36,6 +36,7 @@ fn policy_audit_simulation_is_nonpublishing_with_two_exact_callers() {
         action.contains("actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349")
     );
     assert!(workflow.contains("scripts/release/policy-root.py"));
+    assert!(workflow.contains("scripts/release/release_authority.py"));
     assert!(workflow.contains("--expected-workflow-id 316223904"));
     assert!(workflow.contains("candidate manifest SHA-256 differs"));
     for permission in [
@@ -88,9 +89,9 @@ fn policy_audit_simulation_is_nonpublishing_with_two_exact_callers() {
         .as_object()
         .expect("activation capabilities");
     assert_eq!(capabilities.len(), 6);
-    assert!(capabilities.values().all(|value| value == false));
+    assert!(capabilities.values().all(|value| value == true));
     assert_eq!(activation["runtime_override_allowed"], false);
-    assert_eq!(activation["status"], "disarmed");
+    assert_eq!(activation["status"], "active");
     assert_eq!(contract["audit_app"]["configured"], true);
     assert_eq!(contract["audit_app"]["app_id"], 4344532);
     assert_eq!(contract["audit_app"]["installation_id"], 147749910);
@@ -103,7 +104,7 @@ fn policy_audit_simulation_is_nonpublishing_with_two_exact_callers() {
     assert_eq!(contract["workflow"]["caller_count"], 2);
     assert_eq!(
         contract["workflow"]["privileged_job_condition"],
-        "disabled-in-promoter"
+        "release-activation-ledger"
     );
     assert_eq!(contract["token_lifecycle"]["collector_methods"][0], "GET");
     let required_checks = contract["expected_state"]["main"]["required_checks"]
@@ -151,7 +152,7 @@ fn policy_audit_simulation_is_nonpublishing_with_two_exact_callers() {
         .nth(1)
         .and_then(|tail| tail.split("\n  authorize-promotion:\n").next())
         .expect("isolated policy audit caller job");
-    assert!(audit_job.contains("if: ${{ false }}"));
+    assert!(!audit_job.contains("if: ${{ false }}"));
     let simulation = fs::read_to_string(&callers[1]).expect("read simulation workflow");
     assert!(simulation.contains("on:\n  workflow_dispatch:"));
     assert!(simulation.contains("simulation: true"));
@@ -204,8 +205,26 @@ fn run_python(script: &str, root: &PathBuf) -> Output {
 
 #[test]
 #[cfg(unix)]
-fn every_release_capability_fails_closed() {
+fn every_release_capability_requires_the_atomic_active_ledger() {
     let guard = repo_root().join("scripts/release/assert-release-capability.py");
+    let root = temp_dir("capability");
+    let ledger = root.join("release-activation.json");
+    let mut disarmed: serde_json::Value =
+        serde_json::from_str(include_str!("../.github/release/release-activation.json"))
+            .expect("parse activation ledger");
+    disarmed["status"] = serde_json::json!("disarmed");
+    for enabled in disarmed["capabilities"]
+        .as_object_mut()
+        .expect("capability object")
+        .values_mut()
+    {
+        *enabled = serde_json::json!(false);
+    }
+    fs::write(
+        &ledger,
+        serde_json::to_vec_pretty(&disarmed).expect("encode disarmed ledger"),
+    )
+    .expect("write disarmed ledger");
     for capability in [
         "downstream_channels",
         "github_release_publication",
@@ -218,13 +237,81 @@ fn every_release_capability_fails_closed() {
             .arg(capability)
             .current_dir(repo_root())
             .output()
-            .expect("run capability guard");
+            .expect("run active capability guard");
         assert!(
-            !output.status.success(),
-            "{capability} unexpectedly enabled"
+            output.status.success(),
+            "{capability} rejected active ledger: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
-        assert!(String::from_utf8_lossy(&output.stderr).contains("disabled until reviewed PR8"));
+        let rejected = Command::new(&guard)
+            .arg(capability)
+            .args(["--ledger", ledger.to_str().expect("UTF-8 ledger path")])
+            .current_dir(repo_root())
+            .output()
+            .expect("run disarmed capability guard");
+        assert!(
+            !rejected.status.success(),
+            "{capability} accepted disarmed ledger"
+        );
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("disabled until reviewed PR8"));
     }
+    fs::remove_dir_all(root).expect("remove capability fixture");
+}
+
+#[test]
+#[cfg(unix)]
+fn release_activation_is_atomic_and_has_no_partial_state() {
+    let root = temp_dir("activation");
+    let ledger = root.join("release-activation.json");
+    let guard = repo_root().join("scripts/release/assert-release-capability.py");
+    let mut value: serde_json::Value =
+        serde_json::from_str(include_str!("../.github/release/release-activation.json"))
+            .expect("parse activation ledger");
+    value["status"] = serde_json::json!("active");
+    for enabled in value["capabilities"]
+        .as_object_mut()
+        .expect("capability object")
+        .values_mut()
+    {
+        *enabled = serde_json::json!(true);
+    }
+    fs::write(
+        &ledger,
+        serde_json::to_vec_pretty(&value).expect("encode active ledger"),
+    )
+    .expect("write active ledger");
+    for capability in value["capabilities"]
+        .as_object()
+        .expect("capability object")
+        .keys()
+    {
+        let output = Command::new(&guard)
+            .arg(capability)
+            .args(["--ledger", ledger.to_str().expect("UTF-8 ledger path")])
+            .current_dir(repo_root())
+            .output()
+            .expect("run active capability guard");
+        assert!(
+            output.status.success(),
+            "{capability} rejected atomic activation: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    value["capabilities"]["publication_receipt"] = serde_json::json!(false);
+    fs::write(
+        &ledger,
+        serde_json::to_vec_pretty(&value).expect("encode partial ledger"),
+    )
+    .expect("write partial ledger");
+    let rejected = Command::new(&guard)
+        .arg("signed_tag_creation")
+        .args(["--ledger", ledger.to_str().expect("UTF-8 ledger path")])
+        .current_dir(repo_root())
+        .output()
+        .expect("run partial capability guard");
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("atomically"));
+    fs::remove_dir_all(root).expect("remove activation fixture");
 }
 
 #[cfg(unix)]
@@ -259,13 +346,19 @@ expected_contexts = [check["context"] for check in expected_checks]
 def environment(environment_id):
     return {
         "id": environment_id, "can_admins_bypass": False,
-        "deployment_branch_policy": {"protected_branches": True, "custom_branch_policies": False},
+        "deployment_branch_policy": {"protected_branches": False, "custom_branch_policies": True},
         "protection_rules": [
             {"type": "required_reviewers", "prevent_self_review": False,
              "reviewers": [{"type": "User", "reviewer": {"id": 876824, "login": "shideneyu"}}]},
             {"type": "branch_policy"},
         ],
     }
+
+def environment_policies():
+    return {"total_count": 2, "branch_policies": [
+        {"id": 1, "name": "main", "type": "branch"},
+        {"id": 2, "name": "v*", "type": "tag"},
+    ]}
 
 responses = {
     "repository": {
@@ -298,9 +391,13 @@ responses = {
         "rules": [{"type": "update"}, {"type": "deletion"}], "bypass_actors": [],
     },
     "release_environment": environment(16229050415),
+    "release_environment_policies": environment_policies(),
     "release_policy_audit": environment(18412850020),
+    "release_policy_audit_policies": environment_policies(),
     "release_publication": environment(18412849790),
+    "release_publication_policies": environment_policies(),
     "release_tagging": environment(18400330964),
+    "release_tagging_policies": environment_policies(),
     "immutable_releases": {"enabled": True, "enforced_by_owner": True},
     "self_hosted_runners": {"total_count": 0, "runners": []},
     "audit_app": {
@@ -475,6 +572,7 @@ reject_response("release_environment", lambda v: v.update(can_admins_bypass=True
 reject_response("release_policy_audit", lambda v: v.update(can_admins_bypass=True), "release_policy_audit differs")
 reject_response("release_publication", lambda v: v.update(can_admins_bypass=True), "release_publication differs")
 reject_response("release_tagging", lambda v: v.update(can_admins_bypass=True), "release_tagging differs")
+reject_response("release_environment_policies", lambda v: v["branch_policies"][1].update(name="attacker/*"), "release differs")
 reject_response("self_hosted_runners", lambda v: v.update(total_count=1, runners=[{"id": 1}]), "inventory must be empty")
 reject_response("audit_app", lambda v: v.update(id=1), "action identity differs")
 reject_response("audit_app", lambda v: v["owner"].update(login="attacker"), "owner changed")

@@ -13,6 +13,7 @@ __pycache__/
 /scripts/fuzz/target/
 tests/reference/screenshots/*/*/
 SDK demo/node_modules/
+tests/xterm-oracle/node_modules/
 SDK demo/.astro/
 SDK demo/dist/
 SDK demo/test-results/
@@ -24,6 +25,8 @@ SDK demo/playwright-report/
 /rmux-release.sh
 /.release-deployment/
 /.rmux-audit/
+# Private compatibility ledger retained locally for future development.
+/docs/compat/tmux-3.7-divergences.md
 /scripts/bench/README.md
 /.claude/settings.local.json
 /AGENTS.md

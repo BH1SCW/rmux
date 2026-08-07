@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create or verify disarmed downstream result predicates and envelopes."""
+"""Create or verify downstream result predicates and envelopes."""
 
 from __future__ import annotations
 
@@ -12,12 +12,10 @@ from downstream_channels import (
     REPOSITORY_ID,
     RESULT_ENVELOPE_TYPE,
     RESULT_PREDICATE_TYPE,
-    STATUS,
     canonical_file_hash,
     file_hash,
     read_object,
     timestamp,
-    validate_artifact,
     validate_request,
     write_object,
 )
@@ -26,8 +24,10 @@ from downstream_result import (
     result_state,
     validate_mutation_state,
     validate_producer,
+    validate_result_artifact_source,
     validate_target_evidence,
 )
+from downstream_result_reference import artifact_reference
 
 
 def expected_predicate(args: argparse.Namespace) -> dict[str, Any]:
@@ -60,9 +60,9 @@ def expected_predicate(args: argparse.Namespace) -> dict[str, Any]:
     value = {
         "schema_version": 1,
         "predicate_type": RESULT_PREDICATE_TYPE,
-        "status": STATUS,
-        "downstream_authority": False,
-        "execution_authority": False,
+        "status": request["status"],
+        "downstream_authority": request["downstream_authority"],
+        "execution_authority": request["execution_authority"],
         "repository_id": REPOSITORY_ID,
         "source_git_sha": request["source_git_sha"],
         "release": request["release"],
@@ -96,23 +96,32 @@ def expected_envelope(args: argparse.Namespace) -> dict[str, Any]:
     bundle_path = args.attestation_bundle.resolve(strict=True)
     if bundle_path.name != "downstream-channel-result.sigstore.json":
         raise ValueError("result attestation bundle name changed")
-    result_bundle = read_object(args.bundle_artifact, "result bundle artifact")
-    validate_artifact(result_bundle, "result bundle")
     expected_name = (
         f"rmux-downstream-{predicate['channel']}-result-"
         f"{predicate['source_git_sha']}-{predicate['release']['id']}"
     )
-    if result_bundle["name"] != expected_name:
-        raise ValueError("result bundle name differs from its exact release")
+    artifact_source_sha = validate_result_artifact_source(
+        getattr(args, "artifact_source_sha", None) or predicate["source_git_sha"],
+        channel=predicate["channel"],
+        release_source_sha=predicate["source_git_sha"],
+        producer=predicate["producer"],
+        recovery=request["receipt"].get("recovery"),
+    )
+    result_bundle = artifact_reference(
+        read_object(args.bundle_artifact, "result bundle artifact"),
+        expected_name=expected_name,
+        source_sha=artifact_source_sha,
+        run_id=predicate["producer"]["run_id"],
+    )
     created = timestamp(args.created_at, "result envelope created_at")
     if created < timestamp(predicate["observed_at"], "result observed_at"):
         raise ValueError("result envelope predates its predicate")
     value = {
         "schema_version": 1,
         "envelope_type": RESULT_ENVELOPE_TYPE,
-        "status": STATUS,
-        "downstream_authority": False,
-        "execution_authority": False,
+        "status": predicate["status"],
+        "downstream_authority": predicate["downstream_authority"],
+        "execution_authority": predicate["execution_authority"],
         "repository_id": REPOSITORY_ID,
         "source_git_sha": predicate["source_git_sha"],
         "release_ref": predicate["release"]["ref"],
@@ -147,6 +156,7 @@ def envelope_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--attestation-id", required=True)
     parser.add_argument("--attestation-bundle", type=Path, required=True)
     parser.add_argument("--bundle-artifact", type=Path, required=True)
+    parser.add_argument("--artifact-source-sha")
     parser.add_argument("--created-at", required=True)
 
 

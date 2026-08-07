@@ -842,7 +842,7 @@ pub(super) const OPTIONS: &[OptionMetadata] = &[
         DefaultValue::Scalar("off"),
         "",
         false,
-        EFFECT_NONE,
+        EFFECT_RENDER,
     ),
     option(
         OptionName::SetTitlesString,
@@ -855,7 +855,7 @@ pub(super) const OPTIONS: &[OptionMetadata] = &[
         DefaultValue::Scalar("#S:#I:#W - \"#T\" #{session_alerts}"),
         "",
         false,
-        EFFECT_NONE,
+        EFFECT_RENDER,
     ),
     option(
         OptionName::SilenceAction,
@@ -1428,7 +1428,7 @@ pub(super) const OPTIONS: &[OptionMetadata] = &[
         SCOPE_WINDOW | SCOPE_PANE,
         GlobalRoot::Window,
         OptionValueType::String,
-        DefaultValue::Scalar("#[align=right]#{t/p:top_line_time}#{?#{e|>:#{top_line_time},0}, ,}[#{scroll_position}/#{history_size}]#{?search_timed_out, (timed out),#{?search_count, (#{search_count}#{?search_count_partial,+,} results),}}"),
+        DefaultValue::Scalar("#[align=right]#{t/p:top_line_time}#{?#{e|>:#{top_line_time},0}, ,}[#{copy_position}/#{copy_position_limit}]#{?search_timed_out, (timed out),#{?search_count, (#{search_count}#{?search_count_partial,+,} results),}}"),
         "",
         false,
         EFFECT_RENDER,

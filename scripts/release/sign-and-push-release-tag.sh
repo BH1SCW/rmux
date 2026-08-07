@@ -57,11 +57,24 @@ done
   echo 'a regular, non-symlink dedicated signing key is required' >&2
   exit 2
 }
-for command in git python3 realpath ssh-keygen stat; do
+for command in git python3 realpath ssh-keygen; do
   command -v "$command" >/dev/null || { echo "$command is required" >&2; exit 2; }
 done
 
-key_mode=$(stat -c '%a' "$signing_key")
+key_mode=$(python3 - "$signing_key" <<'PY'
+import os
+import stat
+import sys
+
+try:
+    metadata = os.stat(sys.argv[1], follow_symlinks=False)
+except OSError as error:
+    raise SystemExit(f"cannot inspect dedicated signing key: {error}") from error
+if not stat.S_ISREG(metadata.st_mode):
+    raise SystemExit("dedicated signing key is no longer a regular file")
+print(f"{stat.S_IMODE(metadata.st_mode):o}")
+PY
+)
 if (( (8#$key_mode & 8#077) != 0 )); then
   echo 'dedicated signing key must not be accessible by group or others' >&2
   exit 2
@@ -187,8 +200,8 @@ fi
 
 clone=$temporary/repository
 git clone --quiet --no-checkout --no-hardlinks --local "$repository_root" "$clone"
-git -C "$clone" config user.name 'RMUX Release'
-git -C "$clone" config user.email 'release@rmux.io'
+git -C "$clone" config user.name 'Sidney Sissaoui'
+git -C "$clone" config user.email 'shideneyu@gmail.com'
 git -C "$clone" config gpg.format ssh
 git -C "$clone" config user.signingkey "$(realpath "$signing_key")"
 git -C "$clone" tag --annotate --sign --file "$message_file" "$release_ref" "$source_sha"
@@ -216,16 +229,29 @@ printf '%s\n' \
 chmod 700 "$askpass"
 git -C "$clone" remote add release-origin 'https://github.com/Helvesec/rmux.git'
 set +e
-GIT_ASKPASS=$askpass \
+  GIT_ASKPASS=$askpass \
   GIT_TERMINAL_PROMPT=0 \
   RMUX_RELEASE_APP_TOKEN=$RMUX_RELEASE_APP_TOKEN \
   git -C "$clone" push --porcelain release-origin \
-    "refs/tags/$release_ref:refs/tags/$release_ref"
+    "refs/tags/$release_ref:refs/tags/$release_ref" >&2
 push_status=$?
 set -e
 
 created_ref=$temporary/created-ref.json
-if ! api_get "repos/$repository/git/ref/tags/$release_ref" "$created_ref"; then
+created_ref_visible=false
+for delay in 0 1 2 4 8 10; do
+  if (( delay > 0 )); then
+    sleep "$delay"
+  fi
+  if api_get "repos/$repository/git/ref/tags/$release_ref" "$created_ref"; then
+    created_ref_visible=true
+    break
+  else
+    visibility_status=$?
+    [[ $visibility_status -eq 4 ]] || exit "$visibility_status"
+  fi
+done
+if [[ $created_ref_visible != true ]]; then
   echo 'release tag creation was not observable after the create-only request' >&2
   exit 1
 fi

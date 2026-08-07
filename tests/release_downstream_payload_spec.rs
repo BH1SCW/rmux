@@ -71,8 +71,8 @@ def fixture(root):
     predicate = {
         'schema_version': 1,
         'predicate_type': 'https://rmux.io/attestations/release-publication-receipt/v1',
-        'status': 'disarmed-non-authoritative',
-        'downstream_authority': False,
+        'status': 'downstream-authorized',
+        'downstream_authority': True,
         'repository_id': 1239918790,
         'source_git_sha': SOURCE,
         'release': {
@@ -117,8 +117,8 @@ def fixture(root):
     reference_path = root / 'receipt-reference.json'
     reference = {
         'schema_version': 1,
-        'status': 'disarmed-non-authoritative',
-        'downstream_authority': False,
+        'status': 'downstream-authorized',
+        'downstream_authority': True,
         'repository_id': 1239918790,
         'source_git_sha': SOURCE,
         'release': RELEASE,
@@ -141,7 +141,7 @@ def fixture(root):
         'run_attempt': 1,
         'workflow_id': 316435347,
         'workflow_path': '.github/workflows/release-receipt.yml',
-        'job_workflow_path': '.github/workflows/release-downstream.yml',
+        'job_workflow_path': '.github/workflows/release-downstream-prepare.yml',
         'runner_group_id': 0,
         'runner_group_name': 'GitHub Actions',
         'runner_image': 'ubuntu-22.04',

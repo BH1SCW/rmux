@@ -39,6 +39,7 @@ from downstream_channels import (
     CHANNELS,
     CHANNEL_POLICY,
     file_hash,
+    load_contract,
     target_for_channel,
     write_object,
 )
@@ -87,6 +88,25 @@ HOSTS = {
     'snap_candidate': 'https://snapcraft.io/rmux',
     'snap_stable': 'https://snapcraft.io/rmux',
 }
+
+PRODUCERS = {}
+for channel, workflows in load_contract()['result_evidence']['producer_workflows'].items():
+    receipt_path = '.github/workflows/release-receipt.yml'
+    if receipt_path in workflows:
+        initial = [(receipt_path, workflows[receipt_path])]
+    else:
+        initial = [
+            (path, workflow_id)
+            for path, workflow_id in workflows.items()
+            if '-retry.yml' not in path
+            and not (
+                path == '.github/workflows/release-policy-channel.yml'
+                and len(workflows) > 1
+            )
+        ]
+    if len(initial) != 1:
+        raise RuntimeError(f'channel {channel} lacks one exact initial producer')
+    PRODUCERS[channel] = initial[0]
 
 def write_plan(root):
     plan = {
@@ -139,6 +159,7 @@ def write_reference(root, channel, plan_path, plan, offset):
         'observed_at': '2026-07-20T00:00:20Z',
     }
     run_id = 100 + offset
+    workflow_path, workflow_id = PRODUCERS[channel]
     reference = {
         'schema_version': 1,
         'status': 'disarmed-non-authoritative',
@@ -153,8 +174,8 @@ def write_reference(root, channel, plan_path, plan, offset):
         'producer': {
             'run_id': run_id,
             'run_attempt': 1,
-            'workflow_id': 200,
-            'workflow_path': '.github/workflows/release-downstream.yml',
+            'workflow_id': workflow_id,
+            'workflow_path': workflow_path,
             'runner_group_id': 0,
             'runner_group_name': 'GitHub Actions',
             'runner_image': ('windows-latest' if channel == 'chocolatey' else 'ubuntu-22.04'),
@@ -283,7 +304,10 @@ with tempfile.TemporaryDirectory(dir=pathlib.Path.cwd()) as root:
 
     references['apt_rpm'] = write_reference(root, 'apt_rpm', plan_path, plan, 0)
     value = __import__('json').loads(reference.read_text(encoding='utf-8'))
-    value['state'] = 'prepared'
+    decision = next(item for item in plan['channels'] if item['name'] == 'apt_rpm')['execution_decision']
+    value['state'] = {
+        'denied': 'prepared', 'blocked': 'prepared', 'disarmed': 'blocked'
+    }[decision]
     write_object(reference, value)
     try:
         create_summary(
@@ -294,7 +318,7 @@ with tempfile.TemporaryDirectory(dir=pathlib.Path.cwd()) as root:
             created_at='2026-07-20T00:00:40Z',
         )
     except ValueError as error:
-        if 'differs from its exact plan' not in str(error):
+        if 'exact plan' not in str(error):
             raise
     else:
         raise SystemExit('result state contradicting the plan was accepted')
@@ -328,7 +352,10 @@ with tempfile.TemporaryDirectory(dir=pathlib.Path.cwd()) as root:
 
     changed = copy.deepcopy(pre)
     apt = next(item for item in changed['results'] if item['channel'] == 'apt_rpm')
-    apt['reference']['state'] = 'prepared'
+    decision = next(item for item in plan['channels'] if item['name'] == 'apt_rpm')['execution_decision']
+    apt['reference']['state'] = {
+        'denied': 'prepared', 'blocked': 'prepared', 'disarmed': 'blocked'
+    }[decision]
     write_object(pre_path, changed)
     try:
         channel_request = None
@@ -345,7 +372,7 @@ with tempfile.TemporaryDirectory(dir=pathlib.Path.cwd()) as root:
             requested_at='2026-07-20T00:00:45Z',
         )
     except ValueError as error:
-        if 'differs from its exact plan' not in str(error):
+        if 'exact plan' not in str(error):
             raise
     else:
         raise SystemExit('pre-site summary contradicting the plan was accepted')

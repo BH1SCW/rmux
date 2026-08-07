@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::path::Path;
-#[cfg(test)]
 use std::sync::Mutex as StdMutex;
 
 use rmux_core::{
@@ -22,9 +21,12 @@ use crate::pane_io::{PaneAlertCallback, PaneExitCallback, PaneOutputSender};
 use crate::pane_reader_runtime::PaneReaderRuntime;
 use crate::pane_transcript::SharedPaneTranscript;
 use crate::pane_visible_geometry::visible_pane_content_geometry;
+use crate::status_jobs::StatusJobRuntime;
 #[cfg(windows)]
 use crate::terminal::TerminalProfile;
 
+#[path = "pane_terminals/applied_window_resize.rs"]
+mod applied_window_resize;
 #[cfg(windows)]
 #[path = "pane_terminals/deferred_initial.rs"]
 mod deferred_initial;
@@ -64,14 +66,17 @@ pub(crate) use session_mutation::SessionTransferSnapshot;
 mod session_runtime;
 #[path = "pane_terminals/window_indices.rs"]
 mod window_indices;
+#[path = "pane_terminals/window_listing.rs"]
+mod window_listing;
+pub(crate) use window_listing::{ListWindowsAllSelection, ListWindowsSelection};
 #[path = "pane_terminals/window_link_runtime.rs"]
 mod window_link_runtime;
 #[path = "pane_terminals/window_links.rs"]
 mod window_links;
 #[path = "pane_terminals_window.rs"]
 mod window_support;
-pub(crate) use window_support::ListWindowsSelection;
 
+pub(crate) use applied_window_resize::{AppliedWindowResize, AppliedWindowResizeQueue};
 #[cfg(test)]
 pub(crate) use lifecycle_state::PaneLifecycleProcessState;
 use lifecycle_state::PaneLifecycleSpawn;
@@ -85,12 +90,18 @@ pub(crate) use pane_outputs::PaneExitMetadata;
 use pane_outputs::{AttachedSubmittedLine, PaneOutputSpawn, RemovedPaneOutputs};
 use pane_pipe::PanePipeStore;
 #[cfg(test)]
-pub(crate) use pane_pipe::{active_pipe_child_count_for_test, PipeProcessGroupProbe};
+pub(crate) use pane_pipe::PipeProcessGroupProbe;
 use pane_terminal_store::PaneTerminalStore;
 #[cfg_attr(windows, allow(unused_imports))]
 pub(crate) use pane_transcripts::PaneCaptureRequest;
 pub(crate) use window_links::WindowLinkOccurrenceId;
 use window_links::{WindowLinkGroup, WindowLinkSlot};
+
+#[derive(Clone, Copy)]
+enum WindowNameApplication {
+    Initial,
+    AutomaticUpdate,
+}
 
 #[derive(Clone)]
 pub(crate) struct WindowSpawnOptions<'a> {
@@ -190,10 +201,31 @@ pub(crate) enum DeferredInitialPaneConsoleInputAction {
     Interrupt,
 }
 
+/// Whether a pasted payload carries the bracketed-paste delimiters.
+///
+/// A pasted body must reach its destination byte for byte either way, so both
+/// dispositions take the same Windows paste sink; a legacy ConPTY parses and
+/// consumes control sequences written through the raw input pipe whether or
+/// not an envelope surrounds them. The disposition only decides what a payload
+/// the console records cannot represent means: losing an envelope leaves a
+/// paste the destination asked for delivered as live input, while a bare body
+/// has no envelope to lose and keeps the byte-oriented path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PasteDelimiters {
+    /// The destination announced `?2004h`, so the payload is wrapped.
+    Wrapped,
+    /// The destination never announced it, so the payload is the bare body.
+    Bare,
+}
+
 #[cfg(windows)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum DeferredInitialPaneInput {
     Bytes(Vec<u8>),
+    Paste {
+        bytes: Vec<u8>,
+        delimiters: PasteDelimiters,
+    },
     Console {
         action: DeferredInitialPaneConsoleInputAction,
         byte_len: usize,
@@ -204,7 +236,7 @@ pub(crate) enum DeferredInitialPaneInput {
 impl DeferredInitialPaneInput {
     fn byte_len(&self) -> usize {
         match self {
-            Self::Bytes(bytes) => bytes.len(),
+            Self::Bytes(bytes) | Self::Paste { bytes, .. } => bytes.len(),
             Self::Console { byte_len, .. } => *byte_len,
         }
     }
@@ -239,7 +271,22 @@ pub(crate) struct HandlerState {
     pub(crate) hooks: HookStore,
     pub(crate) buffers: BufferStore,
     pub(crate) key_bindings: KeyBindingStore,
+    pub(crate) retained_lifecycle_targets:
+        StdMutex<crate::handler::RetainedLifecycleTargetRegistry>,
     pub(crate) message_log: VecDeque<MessageEntry>,
+    /// Windows whose stored geometry this server changed and whose
+    /// `window-layout-changed` / `window-resized` notifications have not been
+    /// published yet.
+    ///
+    /// tmux 3.7b concentrates both notifications in `resize_window()`, so every
+    /// applied resize publishes them exactly once. RMUX applies window geometry
+    /// through synchronous single-window mutation helpers and an all-window
+    /// stable-identity snapshot around join/move transfers, but has to publish
+    /// asynchronously. Those boundaries record the applied resize here and
+    /// `RequestHandler::publish_applied_window_resizes` drains it.
+    applied_window_resizes: AppliedWindowResizeQueue,
+    lifecycle_commit_order: crate::lifecycle_commit_order::LifecycleCommitOrder,
+    status_jobs: StatusJobRuntime,
     startup_config_files: String,
     next_message_number: u64,
     terminals: PaneTerminalStore,
@@ -297,6 +344,7 @@ pub(crate) struct KilledPaneResult {
     pub(crate) removed_pane_ids: Vec<PaneId>,
     pub(crate) affected_sessions: Vec<SessionName>,
     pub(crate) destroyed_sessions: Vec<(SessionName, u32)>,
+    pub(crate) reindexed_windows: Vec<(SessionName, BTreeMap<u32, u32>)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -311,6 +359,8 @@ pub(crate) struct KilledWindowResult {
     pub(crate) response: KillWindowResponse,
     pub(crate) removed_windows: Vec<RemovedWindowHookContext>,
     pub(crate) removed_pane_ids: Vec<PaneId>,
+    pub(crate) destroyed_sessions: Vec<(SessionName, rmux_proto::SessionId)>,
+    pub(crate) removed_window_ids: Vec<rmux_proto::WindowId>,
     pub(crate) reindexed_windows: Vec<(SessionName, BTreeMap<u32, u32>)>,
 }
 
@@ -338,6 +388,63 @@ pub(crate) struct UnlinkedWindowResult {
 }
 
 impl HandlerState {
+    /// Records that `target`'s stored geometry changed and still owes its
+    /// `window-layout-changed` / `window-resized` pair.
+    ///
+    /// Linked window aliases share one window identity, so the same window is
+    /// only ever recorded once per publication round.
+    pub(crate) fn record_applied_window_resize(&mut self, target: WindowTarget) {
+        let window_id = self.window_id_at(&target);
+        self.applied_window_resizes.record(target, window_id);
+    }
+
+    /// Gives an explicit layout event ownership of the layout half of a
+    /// pending applied resize. The resize half remains pending.
+    pub(crate) fn claim_applied_resize_layout_change(&mut self, target: &WindowTarget) {
+        let window_id = self.window_id_at(target);
+        self.applied_window_resizes
+            .claim_layout_change(target, window_id);
+    }
+
+    pub(crate) fn take_applied_window_resizes(&mut self) -> Vec<AppliedWindowResize> {
+        self.applied_window_resizes.take()
+    }
+
+    fn window_id_at(&self, target: &WindowTarget) -> Option<rmux_core::WindowId> {
+        self.sessions
+            .session(target.session_name())
+            .and_then(|session| session.window_at(target.window_index()))
+            .map(rmux_core::Window::id)
+    }
+
+    pub(crate) fn reserve_lifecycle_commit_order(
+        &self,
+    ) -> Option<crate::lifecycle_commit_order::LifecycleCommitTicket> {
+        self.lifecycle_commit_order.try_reserve()
+    }
+
+    pub(crate) fn track_unordered_lifecycle_publication(
+        &self,
+    ) -> Option<crate::lifecycle_commit_order::LifecyclePublicationGuard> {
+        self.lifecycle_commit_order.track_unordered_publication()
+    }
+
+    pub(crate) fn close_lifecycle_commit_order(
+        &self,
+    ) -> crate::lifecycle_commit_order::LifecycleCommitPending {
+        self.lifecycle_commit_order.close()
+    }
+
+    pub(crate) fn seal_lifecycle_publications(
+        &self,
+    ) -> crate::lifecycle_commit_order::LifecycleCommitPending {
+        self.lifecycle_commit_order.seal_publications()
+    }
+
+    pub(crate) fn status_jobs(&self) -> &StatusJobRuntime {
+        &self.status_jobs
+    }
+
     pub(crate) fn set_startup_config_files(&mut self, paths: &[String]) {
         self.startup_config_files = paths.join(",");
     }
@@ -451,13 +558,14 @@ impl HandlerState {
             .unwrap_or(1000)
     }
 
-    fn apply_automatic_window_name(
+    fn apply_window_name(
         &mut self,
         session_name: &SessionName,
         window_index: u32,
-        automatic_window_name: Option<String>,
+        candidate_name: Option<String>,
+        application: WindowNameApplication,
     ) -> Result<(), RmuxError> {
-        let Some(window_name) = automatic_window_name else {
+        let Some(window_name) = candidate_name else {
             return Ok(());
         };
         let tracked = self.tracks_auto_named_window(session_name, window_index);
@@ -466,15 +574,19 @@ impl HandlerState {
             .session(session_name)
             .ok_or_else(|| session_not_found(session_name))?;
         let should_update = match session.window_at(window_index) {
-            Some(window) => {
-                crate::automatic_rename::window_allows_automatic_rename(
-                    &self.options,
-                    session_name,
-                    window_index,
-                    window,
-                    tracked,
-                ) && window.name().is_none()
-            }
+            Some(window) if window.name().is_none() => match application {
+                WindowNameApplication::Initial => true,
+                WindowNameApplication::AutomaticUpdate => {
+                    crate::automatic_rename::window_allows_automatic_rename(
+                        &self.options,
+                        session_name,
+                        window_index,
+                        window,
+                        tracked,
+                    )
+                }
+            },
+            Some(_) => false,
             None => {
                 return Err(RmuxError::invalid_target(
                     format!("{session_name}:{window_index}"),
@@ -500,35 +612,38 @@ fn pane_terminal_geometry_for_session(
     session: &Session,
     options: &OptionStore,
     window_index: u32,
+    pane_index: u32,
     geometry: PaneGeometry,
+    alternate_on: bool,
+    copy_mode_active: bool,
 ) -> PaneGeometry {
     let content_rows = session_content_rows(session, options, window_index);
-    visible_pane_content_geometry(
+    let geometry = visible_pane_content_geometry(
         options,
         session.name(),
         window_index,
         geometry,
         content_rows,
+    );
+    crate::pane_scrollbar::PaneScrollbarConfig::resolve(
+        options,
+        session.name(),
+        window_index,
+        pane_index,
     )
+    .content_geometry(geometry, alternate_on, copy_mode_active)
 }
 
-fn session_content_rows(session: &Session, options: &OptionStore, window_index: u32) -> u16 {
-    let size = session
+fn session_content_rows(session: &Session, _options: &OptionStore, window_index: u32) -> u16 {
+    let window = session
         .window_at(window_index)
-        .map(|window| window.size())
-        .unwrap_or_else(|| session.window().size());
+        .unwrap_or_else(|| session.window());
+    let size = window.size();
     if size.cols == 0 || size.rows == 0 {
         return size.rows;
     }
 
-    if session.last_attached_at().is_none() {
-        return size.rows;
-    }
-
-    crate::status_lines::content_rows_for_status(
-        options.resolve(Some(session.name()), OptionName::Status),
-        size.rows,
-    )
+    size.rows
 }
 
 pub(crate) fn session_not_found(session_name: &SessionName) -> RmuxError {
@@ -539,8 +654,11 @@ pub(crate) fn session_not_found(session_name: &SessionName) -> RmuxError {
 mod tests {
     use std::collections::HashMap;
 
-    use super::{session_content_rows, HandlerState, InitialPaneSpawnOptions};
-    use rmux_core::Session;
+    use super::{
+        pane_terminal_geometry_for_session, session_content_rows, HandlerState,
+        InitialPaneSpawnOptions,
+    };
+    use rmux_core::{PaneGeometry, Session};
     use rmux_proto::{
         HookLifecycle, HookName, OptionName, PaneTarget, RmuxError, ScopeSelector, SessionName,
         SetOptionMode, TerminalSize, WindowTarget,
@@ -551,10 +669,13 @@ mod tests {
     }
 
     #[test]
-    fn attached_session_content_rows_use_multi_line_status() {
+    fn session_content_rows_are_not_reconverted_from_terminal_status() {
         let alpha = session_name("alpha");
         let mut session = Session::new(alpha.clone(), TerminalSize { cols: 80, rows: 24 });
-        session.touch_attached();
+        session.resize_active_window_geometry(
+            TerminalSize { cols: 80, rows: 24 },
+            TerminalSize { cols: 80, rows: 22 },
+        );
         let mut state = HandlerState::default();
 
         state
@@ -577,7 +698,7 @@ mod tests {
                 SetOptionMode::Replace,
             )
             .expect("session status set succeeds");
-        assert_eq!(session_content_rows(&session, &state.options, 0), 19);
+        assert_eq!(session_content_rows(&session, &state.options, 0), 22);
 
         state
             .options
@@ -588,7 +709,121 @@ mod tests {
                 SetOptionMode::Replace,
             )
             .expect("session status set succeeds");
+        assert_eq!(session_content_rows(&session, &state.options, 0), 22);
+    }
+
+    #[test]
+    fn content_sized_session_does_not_reserve_status_rows_after_attach() {
+        let alpha = session_name("alpha");
+        let mut session = Session::new(alpha.clone(), TerminalSize { cols: 80, rows: 24 });
+        session.touch_attached();
+        let mut state = HandlerState::default();
+        state
+            .options
+            .set(
+                ScopeSelector::Session(alpha),
+                OptionName::Status,
+                "3".to_owned(),
+                SetOptionMode::Replace,
+            )
+            .expect("session status set succeeds");
+
         assert_eq!(session_content_rows(&session, &state.options, 0), 24);
+    }
+
+    #[test]
+    fn pane_terminal_geometry_tracks_scrollbar_mode_position_and_alternate_screen() {
+        let alpha = session_name("alpha");
+        let session = Session::new(alpha.clone(), TerminalSize { cols: 20, rows: 8 });
+        let mut state = HandlerState::default();
+        let target = WindowTarget::with_window(alpha.clone(), 0);
+        state
+            .options
+            .set(
+                ScopeSelector::Window(target.clone()),
+                OptionName::PaneScrollbars,
+                "on".to_owned(),
+                SetOptionMode::Replace,
+            )
+            .expect("scrollbar mode");
+        state
+            .options
+            .set(
+                ScopeSelector::Window(target.clone()),
+                OptionName::PaneScrollbarsPosition,
+                "left".to_owned(),
+                SetOptionMode::Replace,
+            )
+            .expect("scrollbar position");
+        state
+            .options
+            .set(
+                ScopeSelector::Window(target.clone()),
+                OptionName::PaneScrollbarsStyle,
+                "width=2,pad=1".to_owned(),
+                SetOptionMode::Replace,
+            )
+            .expect("scrollbar style");
+
+        assert_eq!(
+            pane_terminal_geometry_for_session(
+                &session,
+                &state.options,
+                0,
+                0,
+                PaneGeometry::new(0, 0, 20, 8),
+                false,
+                false,
+            ),
+            PaneGeometry::new(3, 0, 17, 8)
+        );
+        assert_eq!(
+            pane_terminal_geometry_for_session(
+                &session,
+                &state.options,
+                0,
+                0,
+                PaneGeometry::new(0, 0, 20, 8),
+                true,
+                false,
+            ),
+            PaneGeometry::new(0, 0, 20, 8),
+            "alternate screen restores the full PTY width"
+        );
+
+        state
+            .options
+            .set(
+                ScopeSelector::Window(target),
+                OptionName::PaneScrollbars,
+                "modal".to_owned(),
+                SetOptionMode::Replace,
+            )
+            .expect("modal scrollbar mode");
+        assert_eq!(
+            pane_terminal_geometry_for_session(
+                &session,
+                &state.options,
+                0,
+                0,
+                PaneGeometry::new(0, 0, 20, 8),
+                false,
+                false,
+            ),
+            PaneGeometry::new(0, 0, 20, 8)
+        );
+        assert_eq!(
+            pane_terminal_geometry_for_session(
+                &session,
+                &state.options,
+                0,
+                0,
+                PaneGeometry::new(0, 0, 20, 8),
+                false,
+                true,
+            ),
+            PaneGeometry::new(3, 0, 17, 8)
+        );
     }
 
     #[tokio::test]

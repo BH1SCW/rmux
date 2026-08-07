@@ -10,7 +10,6 @@ from downstream_channels import (
     REPOSITORY_ID,
     SHA40,
     SHA256,
-    STATUS,
     exact_keys,
     file_hash,
     match,
@@ -19,7 +18,9 @@ from downstream_channels import (
     target_for_channel,
     timestamp,
     validate_artifact,
+    validate_downstream_authority,
     validate_embedded_receipt,
+    validate_execution_authority,
     validate_release,
     validate_request,
     write_object,
@@ -29,6 +30,7 @@ from downstream_result import (
     validate_mutation_state,
     validate_producer,
     validate_remote_identity,
+    validate_result_artifact_source,
     validate_target_evidence,
 )
 from downstream_result_document import validate_envelope, validate_predicate
@@ -62,7 +64,7 @@ REFERENCE_KEYS = {
 }
 
 
-def _artifact_reference(
+def artifact_reference(
     value: dict[str, Any], *, expected_name: str, source_sha: str, run_id: int
 ) -> dict[str, Any]:
     exact_keys(
@@ -95,14 +97,12 @@ def _artifact_reference(
 
 def validate_reference(value: dict[str, Any]) -> dict[str, Any]:
     exact_keys(value, REFERENCE_KEYS, "channel result reference")
-    if (
-        value["schema_version"] != 1
-        or value["status"] != STATUS
-        or value["downstream_authority"] is not False
-        or value["execution_authority"] is not False
-        or value["repository_id"] != REPOSITORY_ID
-    ):
-        raise ValueError("channel result reference must remain disarmed")
+    downstream_active = validate_downstream_authority(value)
+    execution_active = validate_execution_authority(
+        value, downstream_active=downstream_active
+    )
+    if value["schema_version"] != 1 or value["repository_id"] != REPOSITORY_ID:
+        raise ValueError("channel result reference identity changed")
     source_sha = match(value["source_git_sha"], SHA40, "result reference source SHA")
     release = validate_release(value["release"], source_sha)
     validate_embedded_receipt(value["receipt"], source_sha, release)
@@ -123,6 +123,11 @@ def validate_reference(value: dict[str, Any]) -> dict[str, Any]:
         "result reference idempotency digest",
     )
     state = result_state(value["state"])
+    if (
+        state not in {"blocked", "denied-by-policy", "prepared"}
+        and not execution_active
+    ):
+        raise ValueError("channel result reference lacks execution authority")
     validate_mutation_state(
         state, value["mutation_started"], value["remote_request_id"]
     )
@@ -180,6 +185,7 @@ def create_reference(
     predicate_artifact_path: Path,
     envelope_artifact_path: Path,
     verified_at: str,
+    artifact_source_sha: str | None = None,
 ) -> dict[str, Any]:
     for path, label in (
         (request_path, "channel request"),
@@ -203,18 +209,25 @@ def create_reference(
     channel = predicate["channel"]
     release = predicate["release"]
     run_id = predicate["producer"]["run_id"]
-    predicate_artifact = _artifact_reference(
+    artifact_source_sha = validate_result_artifact_source(
+        artifact_source_sha or source_sha,
+        channel=channel,
+        release_source_sha=source_sha,
+        producer=predicate["producer"],
+        recovery=request["receipt"].get("recovery"),
+    )
+    predicate_artifact = artifact_reference(
         read_object(predicate_artifact_path, "predicate artifact metadata"),
         expected_name=f"rmux-downstream-{channel}-result-{source_sha}-{release['id']}",
-        source_sha=source_sha,
+        source_sha=artifact_source_sha,
         run_id=run_id,
     )
-    envelope_artifact = _artifact_reference(
+    envelope_artifact = artifact_reference(
         read_object(envelope_artifact_path, "envelope artifact metadata"),
         expected_name=(
             f"rmux-downstream-{channel}-result-envelope-{source_sha}-{release['id']}"
         ),
-        source_sha=source_sha,
+        source_sha=artifact_source_sha,
         run_id=run_id,
     )
     if envelope["result_bundle"] != predicate_artifact:
@@ -224,9 +237,9 @@ def create_reference(
         raise ValueError("result reference predates its exact envelope")
     value = {
         "schema_version": 1,
-        "status": STATUS,
-        "downstream_authority": False,
-        "execution_authority": False,
+        "status": predicate["status"],
+        "downstream_authority": predicate["downstream_authority"],
+        "execution_authority": predicate["execution_authority"],
         "repository_id": REPOSITORY_ID,
         "source_git_sha": source_sha,
         "release": release,

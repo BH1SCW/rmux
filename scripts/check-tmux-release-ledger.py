@@ -6,16 +6,19 @@ from __future__ import annotations
 import re
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import toml_reader  # noqa: E402  (path bootstrap must run first)
 
 
 LEDGER = Path("tests/reference/tmux_compat/divergences.toml")
 COMMAND_INVENTORY = Path("crates/rmux-core/src/command_inventory/signatures.rs")
-OPTIONS_REGISTRY = Path("crates/rmux-core/src/options/table.rs")
 PRODUCT_DIVERGENCE_TEST = re.compile(
     r"(?m)^\s*(?:async\s+)?fn\s+([A-Za-z][A-Za-z0-9_]*_product_divergence)\s*\("
 )
+PRODUCT_DIVERGENCE_SUFFIX = "_product_divergence"
 ENTRY_ID = re.compile(r"C-D[1-9][0-9]*")
 FORBIDDEN_PLANNING_LABEL = re.compile(r"\b(?:lot|round|step)\s*[0-9]+\b|finale", re.I)
 TRACKED_REFERENCE_PREFIXES = (
@@ -33,17 +36,20 @@ def fail(message: str) -> int:
 
 
 def git_tracks(path: Path) -> bool:
-    return subprocess.run(
-        ["git", "ls-files", "--error-unmatch", "--", str(path)],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    ).returncode == 0
+    return (
+        subprocess.run(
+            ["git", "ls-files", "--error-unmatch", "--", str(path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        ).returncode
+        == 0
+    )
 
 
-def tracked_rust_sources() -> list[Path]:
+def tracked_sources() -> list[Path]:
     result = subprocess.run(
-        ["git", "ls-files", "--", "*.rs"],
+        ["git", "ls-files"],
         check=True,
         capture_output=True,
         text=True,
@@ -53,9 +59,14 @@ def tracked_rust_sources() -> list[Path]:
 
 def product_divergence_tests() -> dict[str, Path]:
     tests: dict[str, Path] = {}
-    for path in tracked_rust_sources():
-        source = path.read_text(encoding="utf-8")
-        for name in PRODUCT_DIVERGENCE_TEST.findall(source):
+    for path in tracked_sources():
+        if path.suffix == ".rs":
+            names = PRODUCT_DIVERGENCE_TEST.findall(path.read_text(encoding="utf-8"))
+        elif path.stem.endswith(PRODUCT_DIVERGENCE_SUFFIX):
+            names = [path.stem]
+        else:
+            continue
+        for name in names:
             previous = tests.get(name)
             if previous is not None:
                 raise ValueError(
@@ -68,7 +79,9 @@ def product_divergence_tests() -> dict[str, Path]:
 def require_string_list(entry: dict[str, object], field: str) -> list[str]:
     value = entry.get(field, [])
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
-        raise ValueError(f"{entry.get('id', '<unknown>')}: {field} must be a string list")
+        raise ValueError(
+            f"{entry.get('id', '<unknown>')}: {field} must be a string list"
+        )
     return value
 
 
@@ -88,7 +101,7 @@ def validate_reference(reference: str) -> tuple[Path, str | None]:
 
 
 def load_entries() -> tuple[dict[str, object], dict[str, dict[str, object]]]:
-    payload = tomllib.loads(LEDGER.read_text(encoding="utf-8"))
+    payload = toml_reader.loads(LEDGER.read_text(encoding="utf-8"))
     raw_entries = payload.get("entry")
     if not isinstance(raw_entries, list) or not raw_entries:
         raise ValueError("entry must be a non-empty array of tables")
@@ -111,9 +124,13 @@ def load_entries() -> tuple[dict[str, object], dict[str, dict[str, object]]]:
         if inventory not in {"none", "bounded", "deferred"}:
             raise ValueError(f"{entry_id}: invalid inventory value {inventory!r}")
 
-        references = require_string_list(raw, "evidence") + require_string_list(raw, "tests")
+        references = require_string_list(raw, "evidence") + require_string_list(
+            raw, "tests"
+        )
         if not references:
-            raise ValueError(f"{entry_id}: at least one evidence or test reference is required")
+            raise ValueError(
+                f"{entry_id}: at least one evidence or test reference is required"
+            )
         for reference in references:
             validate_reference(reference)
         entries[entry_id] = raw
@@ -121,7 +138,9 @@ def load_entries() -> tuple[dict[str, object], dict[str, dict[str, object]]]:
     return payload, entries
 
 
-def validate_product_tests(entries: dict[str, dict[str, object]]) -> tuple[int, str | None]:
+def validate_product_tests(
+    entries: dict[str, dict[str, object]],
+) -> tuple[int, str | None]:
     try:
         discovered = product_divergence_tests()
     except (OSError, subprocess.CalledProcessError, ValueError) as error:
@@ -131,9 +150,13 @@ def validate_product_tests(entries: dict[str, dict[str, object]]) -> tuple[int, 
     for entry_id, entry in entries.items():
         for reference in require_string_list(entry, "tests"):
             path, symbol = validate_reference(reference)
-            if symbol is None or not symbol.endswith("_product_divergence"):
+            if symbol is not None and symbol.endswith(PRODUCT_DIVERGENCE_SUFFIX):
+                name = symbol
+            elif symbol is None and path.stem.endswith(PRODUCT_DIVERGENCE_SUFFIX):
+                name = path.stem
+            else:
                 continue
-            references.setdefault(symbol, []).append((entry_id, path))
+            references.setdefault(name, []).append((entry_id, path))
 
     for name, path in discovered.items():
         matches = references.get(name, [])
@@ -141,10 +164,16 @@ def validate_product_tests(entries: dict[str, dict[str, object]]) -> tuple[int, 
             return 0, f"{LEDGER}: tracked test {path}::{name} has no allowlist entry"
         if len(matches) != 1:
             ids = ", ".join(entry_id for entry_id, _ in matches)
-            return 0, f"{LEDGER}: tracked test {name} is cited by multiple entries: {ids}"
+            return (
+                0,
+                f"{LEDGER}: tracked test {name} is cited by multiple entries: {ids}",
+            )
         entry_id, cited_path = matches[0]
         if cited_path != path:
-            return 0, f"{LEDGER}: {entry_id} cites {name} from {cited_path}, expected {path}"
+            return (
+                0,
+                f"{LEDGER}: {entry_id} cites {name} from {cited_path}, expected {path}",
+            )
 
     stale = sorted(set(references).difference(discovered))
     if stale:
@@ -155,7 +184,7 @@ def validate_product_tests(entries: dict[str, dict[str, object]]) -> tuple[int, 
 def main() -> int:
     try:
         payload, entries = load_entries()
-    except (OSError, tomllib.TOMLDecodeError, ValueError) as error:
+    except (OSError, toml_reader.TOMLDecodeError, ValueError) as error:
         return fail(f"{LEDGER}: {error}")
 
     policy = payload.get("policy")
@@ -171,21 +200,11 @@ def main() -> int:
         return fail(error)
 
     inventory = COMMAND_INVENTORY.read_text(encoding="utf-8")
-    options = OPTIONS_REGISTRY.read_text(encoding="utf-8")
     deferred = require_string_list(entries.get("C-D32", {}), "deferred")
     if not {"floating-pane", "new-pane"}.issubset(deferred):
         return fail(f"{LEDGER}: C-D32 must defer floating-pane and new-pane")
     if re.search(r'"new-pane"', inventory) is not None or "floating" in inventory:
         return fail(f"{COMMAND_INVENTORY}: deferred pane commands are advertised")
-
-    copy_entry = entries.get("C-D34", {})
-    accepted_options = require_string_list(copy_entry, "accepted_options")
-    limitations = require_string_list(copy_entry, "limitations")
-    if "copy-mode-line-numbers" in options:
-        if "copy-mode-line-numbers" not in accepted_options:
-            return fail(f"{LEDGER}: C-D34 must cover copy-mode-line-numbers")
-        if "line-number-gutter-rendering" not in limitations:
-            return fail(f"{LEDGER}: C-D34 must bound line-number gutter rendering")
 
     print(
         "tmux-release-ledger=ok "

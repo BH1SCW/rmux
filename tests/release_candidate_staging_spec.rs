@@ -1,6 +1,8 @@
+#[path = "support/python3.rs"]
+mod python3;
+
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn repo_root() -> PathBuf {
@@ -96,7 +98,7 @@ manifest = {
     "source_git_sha": source, "fast_run_id": 55,
     "candidate_run_id": run_id, "candidate_run_attempt": 1,
     "release_intent_id": "release:staging:test", "planned_release_ref": "v1.0.0",
-    "release_kind": "stable", "release_version": "1.0.0", "is_prerelease": False,
+    "release_kind": "stable", "release_version": "1.0.0", "package_version": "1.0.0", "is_prerelease": False,
     "release_policy": {"sha256": "b" * 64},
     "created_at": "2026-07-19T00:00:00Z", "expires_at": "2026-07-21T00:00:00Z",
     "artifacts": manifest_platforms,
@@ -154,7 +156,7 @@ assert "candidate asset bytes differ" in rejected.stderr
 #[test]
 fn staging_rebinds_live_archives_and_original_bytes() {
     let root = temp_dir();
-    let output = Command::new("python3")
+    let output = python3::command()
         .args(["-c", FIXTURE])
         .arg(repo_root())
         .arg(&root)

@@ -20,6 +20,8 @@ mod cli_response;
 mod client_terminal;
 mod command_alias_snapshot;
 #[cfg(any(not(feature = "tiny-cli"), debug_assertions))]
+mod empty_server_lifecycle;
+#[cfg(any(not(feature = "tiny-cli"), debug_assertions))]
 mod os_string;
 #[cfg(any(not(feature = "tiny-cli"), debug_assertions))]
 mod process_locale;
@@ -55,6 +57,13 @@ fn main() {
 
 #[cfg(any(not(feature = "tiny-cli"), debug_assertions))]
 fn main() {
+    #[cfg(unix)]
+    if let Some(exit_code) =
+        rmux_server::run_internal_fifo_reader_helper(std::env::args_os().skip(1))
+    {
+        std::process::exit(exit_code);
+    }
+
     match process_locale::initialize_process_locale()
         .map_err(|error| cli::ExitFailure::new(1, error))
         .and_then(|()| try_main(env::args_os()))

@@ -26,6 +26,56 @@ fn assert_fixture(source: &str) {
     );
 }
 
+const RESULT_ACTION: &str = include_str!("../.github/actions/release-channel-result/action.yml");
+
+#[test]
+fn result_attestation_uses_algorithm_qualified_subject_digest() {
+    assert!(RESULT_ACTION
+        .contains("digest=\"$(sha256sum < \"$RMUX_TARGET_EVIDENCE\" | cut -d' ' -f1)\""));
+    assert!(!RESULT_ACTION.contains("sha256sum \"$RMUX_TARGET_EVIDENCE\""));
+    assert!(RESULT_ACTION.contains("echo \"subject_digest=sha256:$digest\" >> \"$GITHUB_OUTPUT\""));
+    assert!(!RESULT_ACTION.contains("echo \"subject_digest=$digest\" >> \"$GITHUB_OUTPUT\""));
+    assert!(RESULT_ACTION.contains("subject-digest: ${{ steps.predicate.outputs.subject_digest }}"));
+}
+
+#[test]
+fn rc_apt_policy_result_uses_an_exact_allowlisted_producer() {
+    assert_fixture(
+        r#"
+import sys
+sys.path.insert(0, 'scripts/release')
+
+from downstream_result import validate_producer
+
+base = {
+    'run_id': 51,
+    'run_attempt': 1,
+    'workflow_id': 316435347,
+    'runner_group_id': 0,
+    'runner_group_name': 'GitHub Actions',
+    'runner_image': 'ubuntu-22.04',
+}
+for workflow_path in (
+    '.github/workflows/release-receipt.yml',
+    '.github/workflows/release-linux-repository-publish.yml',
+    '.github/workflows/release-policy-channel.yml',
+):
+    producer = {**base, 'workflow_path': workflow_path}
+    if validate_producer(producer, 'apt_rpm') != producer:
+        raise SystemExit(f'APT/RPM producer was not preserved: {workflow_path}')
+
+forged = {**base, 'workflow_path': '.github/workflows/release-crates-channel.yml'}
+try:
+    validate_producer(forged, 'apt_rpm')
+except ValueError as error:
+    if 'not allowlisted' not in str(error):
+        raise
+else:
+    raise SystemExit('forged APT/RPM producer was accepted')
+"#,
+    );
+}
+
 const FIXTURE: &str = r#"
 import argparse
 import copy
@@ -81,6 +131,12 @@ RECEIPT = {
         'bundle_sha256': '6' * 64,
     },
     'verified_at': '2026-07-20T00:00:00Z',
+    'recovery': {
+        'failed_run_id': 40,
+        'failed_conclusion': 'startup_failure',
+        'control_sha': '9' * 40,
+        'control_ref': 'refs/heads/main',
+    },
 }
 
 def write_fixture(root):
@@ -101,7 +157,7 @@ def write_fixture(root):
             'run_attempt': 1,
             'workflow_id': 316435347,
             'workflow_path': '.github/workflows/release-receipt.yml',
-            'job_workflow_path': '.github/workflows/release-downstream.yml',
+            'job_workflow_path': '.github/workflows/release-downstream-prepare.yml',
             'runner_group_id': 0,
             'runner_group_name': 'GitHub Actions',
             'runner_image': 'ubuntu-22.04',
@@ -150,6 +206,18 @@ def write_fixture(root):
         'release': RELEASE,
         'receipt': RECEIPT,
         'plan_sha256': '8' * 64,
+        'plan_entry': {
+            'name': 'homebrew_tap',
+            'phase': 1,
+            'policy_decision': 'allow',
+            'explicit_opt_in': False,
+            'execution_decision': 'disarmed',
+            'execution_enabled': False,
+            'payload_ready': True,
+            'payload_roles': ['homebrew-formula'],
+            'depends_on': [],
+            'blockers': [],
+        },
         'channel': 'homebrew_tap',
         'operation': 'initial',
         'retry_depth': 0,
@@ -183,8 +251,8 @@ def write_fixture(root):
     producer = {
         'run_id': 51,
         'run_attempt': 1,
-        'workflow_id': 52,
-        'workflow_path': '.github/workflows/release-downstream.yml',
+        'workflow_id': 316435347,
+        'workflow_path': '.github/workflows/release-receipt.yml',
         'runner_group_id': 0,
         'runner_group_name': 'GitHub Actions',
         'runner_image': 'ubuntu-22.04',
@@ -319,6 +387,45 @@ with tempfile.TemporaryDirectory(dir=pathlib.Path.cwd()) as root:
 }
 
 #[test]
+fn result_envelope_normalizes_exact_github_artifact_metadata() {
+    assert_fixture(&format!(
+        "{FIXTURE}\n{}",
+        r#"
+with tempfile.TemporaryDirectory(dir=pathlib.Path.cwd()) as root:
+    root = pathlib.Path(root)
+    paths = write_fixture(root)
+    control_sha = '9' * 40
+    metadata = json.loads(paths['predicate_meta'].read_text(encoding='utf-8'))
+    metadata['source_git_sha'] = control_sha
+    write_object(paths['predicate_meta'], metadata)
+    bundle = root / 'downstream-channel-result.sigstore.json'
+    bundle.write_text('{}\n', encoding='utf-8')
+    spec = importlib.util.spec_from_file_location(
+        'channel_result',
+        'scripts/release/channel-result.py',
+    )
+    channel_result = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(channel_result)
+    envelope = channel_result.expected_envelope(argparse.Namespace(
+        request=paths['request'],
+        predicate=paths['predicate'],
+        attestation_id='result-attestation-7',
+        attestation_bundle=bundle,
+        bundle_artifact=paths['predicate_meta'],
+        artifact_source_sha=control_sha,
+        created_at='2026-07-20T00:00:30Z',
+    ))
+    expected = artifact(
+        53,
+        f'rmux-downstream-homebrew_tap-result-{SOURCE}-7',
+    )
+    if envelope['result_bundle'] != expected:
+        raise SystemExit('GitHub artifact metadata was not normalized exactly')
+"#
+    ));
+}
+
+#[test]
 fn exact_reference_rejects_changed_envelope_and_symlinked_request() {
     assert_fixture(&format!(
         "{FIXTURE}\n{}",
@@ -417,13 +524,33 @@ with tempfile.TemporaryDirectory(dir=pathlib.Path.cwd()) as root:
     arguments = arguments_path.read_text(encoding='utf-8').splitlines()
     for expected in (
         '--deny-self-hosted-runners',
-        'Helvesec/rmux/.github/workflows/release-downstream.yml',
+        'Helvesec/rmux/.github/workflows/release-receipt.yml',
         '--signer-digest',
         '--source-digest',
         'refs/tags/v1.2.3',
     ):
         if expected not in arguments:
             raise SystemExit(f'missing attestation policy argument: {expected}')
+
+    control_sha = '9' * 40
+    args.producer_source_sha = control_sha
+    args.producer_source_ref = 'refs/heads/main'
+    args.attestation_signer_workflow = '.github/workflows/release-receipt.yml'
+    verifier.verify(args)
+    arguments = arguments_path.read_text(encoding='utf-8').splitlines()
+    for expected in (control_sha, 'refs/heads/main'):
+        if expected not in arguments:
+            raise SystemExit(f'missing recovery attestation argument: {expected}')
+
+    args.attestation_signer_workflow = '.github/workflows/release-promote.yml'
+    try:
+        verifier.verify(args)
+    except ValueError as error:
+        if 'recovery attestation producer identity changed' not in str(error):
+            raise
+    else:
+        raise SystemExit('forged receipt recovery signer was accepted')
+    args.attestation_signer_workflow = '.github/workflows/release-receipt.yml'
 
     write_verification(digest='0' * 64)
     try:

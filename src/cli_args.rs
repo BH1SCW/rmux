@@ -36,7 +36,7 @@ pub(crate) use config::{
 };
 #[path = "cli_args/control.rs"]
 mod control;
-use control::render_control_command_lines;
+use control::initial_control_command_lines;
 #[path = "cli_args/automation.rs"]
 mod automation;
 pub(crate) use automation::{
@@ -85,7 +85,7 @@ use pane::{
 pub(crate) use pane::{
     BreakPaneArgs, ClockModeArgs, CopyModeArgs, DisplayPanesArgs, JoinPaneArgs, LastPaneArgs,
     ListPanesArgs, PaneTargetArgs, PipePaneArgs, ResizePaneArgs, ResizePaneSize, RespawnPaneArgs,
-    SelectLayoutArgs, SelectPaneArgs, SplitWindowArgs, SwapPaneArgs,
+    SelectLayoutArgs, SelectLayoutMode, SelectPaneArgs, SplitWindowArgs, SwapPaneArgs,
 };
 #[path = "cli_args/session.rs"]
 mod session;
@@ -370,27 +370,39 @@ pub(crate) struct Cli {
 #[derive(Debug, Parser)]
 #[command(disable_help_subcommand = true, version)]
 struct RawCli {
-    #[arg(short = '2', action = ArgAction::SetTrue)]
+    #[arg(
+        short = '2',
+        action = ArgAction::SetTrue,
+        overrides_with = "assume_256_colors"
+    )]
     assume_256_colors: bool,
     #[arg(short = 'C', action = ArgAction::Count)]
     control_mode: u8,
-    #[arg(short = 'D', action = ArgAction::SetTrue)]
+    #[arg(short = 'D', action = ArgAction::SetTrue, overrides_with = "no_fork")]
     no_fork: bool,
     #[arg(short = 'c', value_name = "shell-command")]
     shell_command: Option<String>,
     #[arg(short = 'f', value_name = "file")]
     config_files: Vec<PathBuf>,
-    #[arg(short = 'l', action = ArgAction::SetTrue)]
+    #[arg(
+        short = 'l',
+        action = ArgAction::SetTrue,
+        overrides_with = "login_shell"
+    )]
     login_shell: bool,
     #[arg(short = 'L', value_name = "socket-name", allow_hyphen_values = true)]
     socket_name: Option<OsString>,
-    #[arg(short = 'N', action = ArgAction::SetTrue)]
+    #[arg(
+        short = 'N',
+        action = ArgAction::SetTrue,
+        overrides_with = "no_start_server"
+    )]
     no_start_server: bool,
     #[arg(short = 'S', value_name = "socket-path", allow_hyphen_values = true)]
     socket_path: Option<OsString>,
     #[arg(short = 'T', value_name = "features", allow_hyphen_values = true)]
     terminal_features: Vec<String>,
-    #[arg(short = 'u', action = ArgAction::SetTrue)]
+    #[arg(short = 'u', action = ArgAction::SetTrue, overrides_with = "utf8")]
     utf8: bool,
     #[arg(short = 'v', action = ArgAction::Count)]
     verbose: u8,
@@ -405,7 +417,7 @@ struct RawCli {
 impl Cli {
     fn from_raw_control(raw: RawCli) -> Result<Self, clap::Error> {
         let explicit_command_args = !raw.command.is_empty();
-        let control_command_lines = render_control_command_lines(&raw.command)?;
+        let control_command_lines = initial_control_command_lines(&raw.command)?;
         let command_queue = explicit_command_args
             .then_some(Command::Noop)
             .into_iter()
@@ -428,7 +440,7 @@ impl Cli {
         let control_command_lines = if raw.control_mode == 0 {
             Vec::new()
         } else {
-            render_control_command_lines(&raw.command)?
+            initial_control_command_lines(&raw.command)?
         };
         let runtime_assignments = apply_runtime_assignments
             .then(|| parsed_commands.assignments_to_tmux_reparse_string())

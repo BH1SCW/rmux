@@ -1,16 +1,17 @@
 {
   "schema_version": 1,
-  "status": "review-only-disarmed",
-  "description": "Observed downstream repository identities and fail-closed activation blockers. This file grants no write authority.",
-  "observed_at": "2026-07-20T21:47:46Z",
+  "status": "active-authority-gated",
+  "description": "Observed downstream repository identities and fail-closed activation boundaries. Write authority still requires the activation ledger, receipt, environment, and scoped App.",
+  "observed_at": "2026-07-21T06:33:50Z",
   "writer_app": {
-    "configured": false,
-    "app_id": null,
-    "installation_id": null,
+    "configured": true,
+    "app_id": 4352876,
+    "installation_id": 147959477,
     "repository_selection": "selected",
     "pat_fallback": false,
     "required_permissions": {
       "actions": "read",
+      "administration": "write",
       "contents": "write",
       "metadata": "read"
     }
@@ -58,31 +59,25 @@
       "branch_protected": true,
       "ruleset_count": 1,
       "environment_count": 1,
-      "activation_ready": false,
-      "blockers": [
-        "environment_admin_bypass_enabled",
-        "downstream_writer_app_missing"
-      ]
+      "activation_ready": true,
+      "blockers": []
     },
     {
       "key": "rmux-packages",
       "ownership": "rmux-owned",
       "id": 1258602064,
       "full_name": "Helvesec/rmux-packages",
-      "visibility": "private",
+      "visibility": "public",
       "default_branch": "main",
       "required_path": ".",
       "environment": "release-linux-repositories",
       "archived": false,
-      "protection_api_supported": false,
-      "branch_protected": false,
-      "ruleset_count": 0,
-      "environment_count": 0,
-      "activation_ready": false,
-      "blockers": [
-        "private_repository_protection_unavailable_on_current_plan",
-        "downstream_writer_app_missing"
-      ]
+      "protection_api_supported": true,
+      "branch_protected": true,
+      "ruleset_count": 1,
+      "environment_count": 1,
+      "activation_ready": true,
+      "blockers": []
     },
     {
       "key": "rmux-web-share",
@@ -98,13 +93,8 @@
       "branch_protected": true,
       "ruleset_count": 1,
       "environment_count": 1,
-      "activation_ready": false,
-      "blockers": [
-        "environment_admin_bypass_enabled",
-        "downstream_writer_app_missing",
-        "floating_actions_present",
-        "unprotected_secret_deployment_workflow"
-      ]
+      "activation_ready": true,
+      "blockers": []
     },
     {
       "key": "rmux.io",
@@ -123,7 +113,7 @@
       "activation_ready": false,
       "blockers": [
         "private_repository_protection_unavailable_on_current_plan",
-        "downstream_writer_app_missing"
+        "manual_site_update_required"
       ]
     },
     {
@@ -140,11 +130,8 @@
       "branch_protected": true,
       "ruleset_count": 1,
       "environment_count": 1,
-      "activation_ready": false,
-      "blockers": [
-        "environment_admin_bypass_enabled",
-        "downstream_writer_app_missing"
-      ]
+      "activation_ready": true,
+      "blockers": []
     },
     {
       "key": "winget-pkgs",

@@ -2,14 +2,16 @@ use super::http::{path_from_target, HttpRequest};
 use super::pre_auth::PreAuthQueue;
 use super::{is_fd_exhaustion, serve_admitted_connection, should_continue_accept_loop};
 use crate::handler::RequestHandler;
-use crate::web::protocol::{AUTH_FRAME_TIMEOUT, WEB_SHARE_PROTOCOL_VERSION};
+use crate::web::protocol::{
+    AUTH_FRAME_TIMEOUT, PANE_RECOVERY_COVERAGE_CAPABILITY, WEB_SHARE_PROTOCOL_VERSION,
+};
 use crate::web::SecretHashForCrypto;
 use base64::Engine;
 use rmux_proto::{
     CreateWebShareRequest, KillSessionRequest, ListSessionsRequest, ListWindowsRequest,
-    NewSessionRequest, NewWindowRequest, PaneTarget, Request, Response, SessionName,
-    SplitDirection, SplitWindowRequest, SplitWindowTarget, StopWebShareRequest, TerminalSize,
-    WebShareCreatedResponse, WebShareRequest, WebShareResponse, WebShareScope,
+    NewSessionExtRequest, NewSessionRequest, NewWindowRequest, PaneTarget, Request, Response,
+    SessionName, SplitDirection, SplitWindowRequest, SplitWindowTarget, StopWebShareRequest,
+    TerminalSize, WebShareCreatedResponse, WebShareRequest, WebShareResponse, WebShareScope,
 };
 use rmux_web_crypto::{derive_client_session, generate_ephemeral, Message, Opener, Sealer};
 use serde_json::Value;
@@ -67,6 +69,163 @@ async fn non_websocket_http_paths_return_404() {
             "{target}: {response}"
         );
     }
+}
+
+#[tokio::test]
+async fn shutdown_closes_the_web_listener() {
+    let port = {
+        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind port probe");
+        probe.local_addr().expect("probe address").port()
+    };
+    let handler = Arc::new(RequestHandler::new());
+    handler.update_web_listener_port(port);
+    super::spawn(Arc::clone(&handler))
+        .await
+        .expect("web listener starts");
+
+    handler.close_normal_request_admission();
+    timeout(Duration::from_secs(1), async {
+        while !handler.normal_requests_quiesced() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("listener admission drains on shutdown");
+    assert!(
+        TcpStream::connect(("127.0.0.1", port)).await.is_err(),
+        "the Web listener must stop accepting once normal admission closes"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_closes_an_admitted_partial_http_connection() {
+    let handler = Arc::new(RequestHandler::new());
+    let (mut client, connection_task) =
+        raw_connection(Arc::clone(&handler), PreAuthQueue::new(1)).await;
+    client
+        .write_all(b"GET /share HTTP/1.1\r\nHost: local\r\n")
+        .await
+        .expect("partial request keeps the admitted connection open");
+
+    handler.close_normal_request_admission();
+    timeout(Duration::from_secs(1), connection_task)
+        .await
+        .expect("admitted connection observes shutdown")
+        .expect("connection task joins")
+        .expect("connection closes cleanly");
+    assert!(handler.normal_requests_quiesced());
+
+    let mut byte = [0u8; 1];
+    let closed = timeout(Duration::from_secs(1), client.read(&mut byte))
+        .await
+        .expect("server closes the admitted socket");
+    assert!(
+        match &closed {
+            Ok(0) => true,
+            Err(error) => error.kind() == io::ErrorKind::ConnectionReset,
+            Ok(_) => false,
+        },
+        "unexpected socket result after shutdown: {closed:?}"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_closes_established_pane_and_session_websockets_and_forwarder() {
+    let handler = Arc::new(RequestHandler::new());
+    let session_name = create_session(&handler, "websocket-shutdown-drain").await;
+    let pane_share = create_share(
+        &handler,
+        share_request(WebShareScope::Pane(
+            PaneTarget::new(session_name.clone(), 0).into(),
+        )),
+    )
+    .await;
+    let session_share = create_share(
+        &handler,
+        share_request(WebShareScope::Session(session_name)),
+    )
+    .await;
+    let mut pane = TestWebSocket::connect(
+        Arc::clone(&handler),
+        &token_from_url(
+            pane_share
+                .spectator_url
+                .as_deref()
+                .expect("pane spectator URL"),
+        ),
+    )
+    .await;
+    let mut session = TestWebSocket::connect(
+        Arc::clone(&handler),
+        &token_from_url(
+            session_share
+                .spectator_url
+                .as_deref()
+                .expect("session spectator URL"),
+        ),
+    )
+    .await;
+    assert_eq!(pane.read_json().await["scope"], "pane");
+    pane.read_binary_with_prefix(0x10, "pane snapshot").await;
+    assert_eq!(session.read_json().await["scope"], "session");
+    session
+        .read_binary_with_prefix(0x10, "session snapshot")
+        .await;
+
+    handler.close_normal_request_admission();
+    let TestWebSocket {
+        stream: mut pane_stream,
+        task: pane_task,
+        ..
+    } = pane;
+    let TestWebSocket {
+        stream: mut session_stream,
+        task: session_task,
+        ..
+    } = session;
+    timeout(Duration::from_secs(2), async {
+        pane_task
+            .await
+            .expect("pane server task joins")
+            .expect("pane server task closes cleanly");
+        session_task
+            .await
+            .expect("session server task joins")
+            .expect("session server task closes cleanly");
+        while !handler.normal_requests_quiesced() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("WebSocket connections and session forwarder drain on shutdown");
+
+    assert_tcp_stream_closed(&mut pane_stream, "pane WebSocket").await;
+    assert_tcp_stream_closed(&mut session_stream, "session WebSocket").await;
+}
+
+async fn assert_tcp_stream_closed(stream: &mut TcpStream, label: &str) {
+    timeout(Duration::from_secs(1), async {
+        let mut buffer = [0_u8; 4096];
+        loop {
+            match stream.read(&mut buffer).await {
+                Ok(0) => return,
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::NotConnected
+                    ) =>
+                {
+                    return;
+                }
+                Err(error) => panic!("unexpected {label} close error: {error}"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{label} did not close after shutdown"));
 }
 
 #[tokio::test]
@@ -264,9 +423,11 @@ async fn share_websocket_auth_ready_snapshot_operator_and_revoke_loop() {
         },
     )
     .await;
-    let mut client = TestWebSocket::connect(
+    let auth = auth_text_with_pane_recovery_coverage();
+    let mut client = TestWebSocket::connect_with_auth(
         Arc::clone(&handler),
         &token_from_url(created.operator_url.as_deref().expect("operator URL")),
+        &auth,
     )
     .await;
     let ready = client.read_json().await;
@@ -289,7 +450,19 @@ async fn share_websocket_auth_ready_snapshot_operator_and_revoke_loop() {
         .iter()
         .any(|capability| capability == "e2ee-token-auth"));
 
-    client.read_binary_with_prefix(0x10, "snapshot").await;
+    let snapshot = client
+        .read_binary_with_prefix_payload(0x13, "bounded pane recovery snapshot")
+        .await;
+    assert!(snapshot.len() > 18);
+    assert_eq!(
+        u64::from_be_bytes(snapshot[1..9].try_into().expect("total row bytes")),
+        0
+    );
+    assert_eq!(
+        u64::from_be_bytes(snapshot[9..17].try_into().expect("included row bytes")),
+        0
+    );
+    assert_eq!(snapshot[17], 1);
 
     client.send_binary(&[0x80, b'p', b'w', b'd', b'\n']).await;
     let stopped = handler
@@ -309,6 +482,112 @@ async fn share_websocket_auth_ready_snapshot_operator_and_revoke_loop() {
     assert_eq!(revoked["reason"], "stopped_by_owner");
 
     client.close().await;
+}
+
+#[tokio::test]
+async fn pane_keyframe_redacts_spectator_metadata_and_preserves_operator_access() {
+    const STACKED_TITLE: &[u8] = b"private-stacked-title";
+    const CURRENT_TITLE: &[u8] = b"private-current-title";
+    const CURRENT_DIRECTORY: &[u8] = b"file:///home/owner/private-project";
+    const VISIBLE_CONTENT: &[u8] = b"visible terminal content";
+
+    let handler = Arc::new(RequestHandler::new());
+    let session_name = create_quiet_session(&handler, "websocket-metadata-policy").await;
+    let target = PaneTarget::new(session_name.clone(), 0);
+    handler
+        .wait_for_pane_startup_to_finish_for_test(&target)
+        .await;
+    let mut pane_bytes = b"\x1b]2;".to_vec();
+    pane_bytes.extend_from_slice(STACKED_TITLE);
+    pane_bytes.extend_from_slice(b"\x1b\\\x1b[22;2t\x1b]2;");
+    pane_bytes.extend_from_slice(CURRENT_TITLE);
+    pane_bytes.extend_from_slice(b"\x1b\\\x1b]7;");
+    pane_bytes.extend_from_slice(CURRENT_DIRECTORY);
+    pane_bytes.extend_from_slice(b"\x1b\\");
+    pane_bytes.extend_from_slice(VISIBLE_CONTENT);
+    handler
+        .publish_web_pane_bytes_for_test(&target.clone().into(), pane_bytes)
+        .await
+        .expect("publish pane metadata and visible content");
+
+    let spectator_share = create_share(
+        &handler,
+        share_request(WebShareScope::Pane(target.clone().into())),
+    )
+    .await;
+    let operator_share = create_share(
+        &handler,
+        CreateWebShareRequest {
+            operator: true,
+            ..share_request(WebShareScope::Pane(target.into()))
+        },
+    )
+    .await;
+    let auth = auth_text_with_pane_recovery_coverage();
+
+    let mut spectator = TestWebSocket::connect_with_auth(
+        Arc::clone(&handler),
+        &token_from_url(
+            spectator_share
+                .spectator_url
+                .as_deref()
+                .expect("spectator URL"),
+        ),
+        &auth,
+    )
+    .await;
+    assert_eq!(spectator.read_json().await["role"], "spectator");
+    let spectator_keyframe = spectator
+        .read_binary_with_prefix_payload(0x13, "spectator pane recovery keyframe")
+        .await;
+    assert!(
+        spectator_keyframe
+            .windows(VISIBLE_CONTENT.len())
+            .any(|window| window == VISIBLE_CONTENT),
+        "spectator keyframe must retain terminal rendering content"
+    );
+    for private_metadata in [STACKED_TITLE, CURRENT_TITLE, CURRENT_DIRECTORY] {
+        assert!(
+            !spectator_keyframe
+                .windows(private_metadata.len())
+                .any(|window| window == private_metadata),
+            "spectator keyframe leaked pane metadata {:?}",
+            String::from_utf8_lossy(private_metadata)
+        );
+    }
+
+    let mut operator = TestWebSocket::connect_with_auth(
+        Arc::clone(&handler),
+        &token_from_url(
+            operator_share
+                .operator_url
+                .as_deref()
+                .expect("operator URL"),
+        ),
+        &auth,
+    )
+    .await;
+    assert_eq!(operator.read_json().await["role"], "operator");
+    let operator_keyframe = operator
+        .read_binary_with_prefix_payload(0x13, "operator pane recovery keyframe")
+        .await;
+    for authorized_content in [
+        STACKED_TITLE,
+        CURRENT_TITLE,
+        CURRENT_DIRECTORY,
+        VISIBLE_CONTENT,
+    ] {
+        assert!(
+            operator_keyframe
+                .windows(authorized_content.len())
+                .any(|window| window == authorized_content),
+            "operator keyframe lost authorized content {:?}",
+            String::from_utf8_lossy(authorized_content)
+        );
+    }
+
+    spectator.close().await;
+    operator.close().await;
 }
 
 #[tokio::test]
@@ -1168,6 +1447,72 @@ async fn loopback_backoff_waiters_do_not_block_another_share_over_websocket() {
 }
 
 #[tokio::test]
+async fn shutdown_cancels_authentication_backoff_before_web_open_admission() {
+    let handler = Arc::new(RequestHandler::new_with_web_authentication_limits(
+        1, 8, 8, 4,
+    ));
+    let session_name = create_session(&handler, "websocket-shutdown-auth-wait").await;
+    let created = create_share(
+        &handler,
+        CreateWebShareRequest {
+            require_pin: true,
+            ..share_request(WebShareScope::Pane(PaneTarget::new(session_name, 0).into()))
+        },
+    )
+    .await;
+    let token = token_from_url(created.spectator_url.as_deref().expect("spectator URL"));
+    let pin = created
+        .spectator_pairing_code
+        .as_deref()
+        .expect("protected share has a PIN");
+    let wrong_pin = if pin == "000000" { "111111" } else { "000000" };
+    let token_id = SecretHashForCrypto::from_secret(&token).token_id();
+
+    // Four settled failures make the next valid attempt wait 800 ms.
+    for _ in 0..4 {
+        let HandshakeSession {
+            mut stream, task, ..
+        } = drive_handshake_through_auth(
+            Arc::clone(&handler),
+            &token,
+            &token_id,
+            &auth_text_with_pin(wrong_pin),
+        )
+        .await;
+        assert_close(&mut stream, 4000, "handshake_rejected").await;
+        drop(stream);
+        task.await
+            .expect("failed PIN task joins")
+            .expect("failed PIN task exits cleanly");
+    }
+
+    let HandshakeSession { stream, task, .. } = drive_handshake_through_auth(
+        Arc::clone(&handler),
+        &token,
+        &token_id,
+        &auth_text_with_pin(pin),
+    )
+    .await;
+    timeout(Duration::from_millis(100), async {
+        while handler.web_authentication_wait_count() != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("valid connection enters authentication backoff");
+
+    handler.close_normal_request_admission();
+    timeout(Duration::from_millis(500), task)
+        .await
+        .expect("shutdown cancels authentication before the 800 ms backoff")
+        .expect("authentication task joins")
+        .expect("authentication task exits cleanly");
+    drop(stream);
+    assert_eq!(handler.web_authentication_wait_count(), 0);
+    assert!(handler.normal_requests_quiesced());
+}
+
+#[tokio::test]
 async fn handshake_rejects_capacity_reached_with_collapsed_close() {
     // The share caps spectators at 1. Once that slot is held by a live viewer,
     // a second spectator hits the capacity-reached path after token auth. Keep
@@ -1345,6 +1690,59 @@ async fn create_session(handler: &RequestHandler, name: &str) -> SessionName {
     session_name
 }
 
+#[cfg(unix)]
+fn quiet_pane_command() -> Vec<String> {
+    vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        "exec sleep 120".to_owned(),
+    ]
+}
+
+#[cfg(windows)]
+fn quiet_pane_command() -> Vec<String> {
+    let system_root =
+        std::env::var_os("SystemRoot").unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+    vec![
+        std::path::PathBuf::from(system_root)
+            .join("System32")
+            .join("cmd.exe")
+            .to_string_lossy()
+            .into_owned(),
+        "/d".to_owned(),
+        "/q".to_owned(),
+        "/c".to_owned(),
+        "ping -n 120 127.0.0.1 >NUL".to_owned(),
+    ]
+}
+
+async fn create_quiet_session(handler: &RequestHandler, name: &str) -> SessionName {
+    let session_name = SessionName::new(name).expect("valid session");
+    let response = handler
+        .handle(Request::NewSessionExt(Box::new(NewSessionExtRequest {
+            session_name: Some(session_name.clone()),
+            working_directory: None,
+            detached: true,
+            size: Some(TerminalSize { cols: 80, rows: 24 }),
+            environment: None,
+            group_target: None,
+            attach_if_exists: false,
+            detach_other_clients: false,
+            kill_other_clients: false,
+            flags: None,
+            window_name: None,
+            print_session_info: false,
+            print_format: None,
+            command: Some(quiet_pane_command()),
+            process_command: None,
+            client_environment: None,
+            skip_environment_update: false,
+        })))
+        .await;
+    assert!(matches!(response, Response::NewSession(_)), "{response:?}");
+    session_name
+}
+
 async fn create_share(
     handler: &RequestHandler,
     request: CreateWebShareRequest,
@@ -1509,10 +1907,17 @@ async fn response_for(request: impl AsRef<[u8]>) -> String {
     let (server, _) = server.expect("server accepts");
     let pre_auth = PreAuthQueue::new(16);
     let pre_auth_admission = pre_auth.try_register().expect("pre-auth slot");
+    let handler = Arc::new(RequestHandler::new());
+    let shutdown = handler.normal_request_shutdown_receiver();
+    let connection_admission = handler
+        .try_begin_normal_request(false)
+        .expect("test connection is admitted");
     let task = tokio::spawn(serve_admitted_connection(
         server,
-        Arc::new(RequestHandler::new()),
+        handler,
         pre_auth_admission,
+        shutdown,
+        connection_admission,
     ));
 
     client
@@ -1810,6 +2215,13 @@ fn auth_text() -> String {
     )
 }
 
+fn auth_text_with_pane_recovery_coverage() -> String {
+    format!(
+        r#"{{"type":"auth","protocol_version":{},"capabilities":["e2ee-token-auth","terminal-palette-v1","{}"]}}"#,
+        WEB_SHARE_PROTOCOL_VERSION, PANE_RECOVERY_COVERAGE_CAPABILITY
+    )
+}
+
 fn auth_text_with_pin(pin: &str) -> String {
     format!(
         r#"{{"type":"auth","protocol_version":{},"capabilities":["e2ee-token-auth","terminal-palette-v1"],"pin":"{}"}}"#,
@@ -1850,10 +2262,16 @@ async fn raw_connection(
     let client = client.expect("client connects");
     let (server, _) = server.expect("server accepts");
     let pre_auth_admission = pre_auth.try_register().expect("pre-auth slot");
+    let shutdown = handler.normal_request_shutdown_receiver();
+    let connection_admission = handler
+        .try_begin_normal_request(false)
+        .expect("test connection is admitted");
     let task = tokio::spawn(serve_admitted_connection(
         server,
         handler,
         pre_auth_admission,
+        shutdown,
+        connection_admission,
     ));
     (client, task)
 }
@@ -1872,10 +2290,14 @@ async fn raw_peer_connection(
     let client = client.expect("client connects");
     let (server, peer_addr) = server.expect("server accepts");
     let pre_auth_admission = pre_auth.admit_peer(peer_addr.ip()).await?;
+    let shutdown = handler.normal_request_shutdown_receiver();
+    let connection_admission = handler.try_begin_normal_request(false)?;
     let task = tokio::spawn(serve_admitted_connection(
         server,
         handler,
         pre_auth_admission,
+        shutdown,
+        connection_admission,
     ));
     Some((client, task))
 }

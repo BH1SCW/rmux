@@ -8,7 +8,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -20,6 +20,7 @@ const AUDIT_DIGEST: &str =
 const TITLE: &str = "RMUX 1.2.3";
 const NOTES: &str = "Exact release notes.\n";
 const NOW: &str = "2026-07-19T00:05:00Z";
+static TEMP_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
 struct AssetSpec {
@@ -66,6 +67,7 @@ struct ServerState {
     assets: BTreeMap<String, Value>,
     requests: Vec<RequestRecord>,
     expected_assets: BTreeMap<String, AssetSpec>,
+    audit_run_status: String,
 }
 
 struct FakeServer {
@@ -120,6 +122,7 @@ impl FakeServer {
             assets,
             requests: Vec::new(),
             expected_assets,
+            audit_run_status: "in_progress".to_owned(),
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let thread_state = Arc::clone(&state);
@@ -127,7 +130,12 @@ impl FakeServer {
         let handle = thread::spawn(move || {
             while !thread_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
-                    Ok((stream, _)) => handle_request(stream, &thread_state),
+                    Ok((stream, _)) => {
+                        stream
+                            .set_nonblocking(false)
+                            .expect("set fake API client blocking");
+                        handle_request(stream, &thread_state);
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(2));
                     }
@@ -154,6 +162,10 @@ impl FakeServer {
     fn is_public(&self) -> bool {
         self.state.lock().expect("fake API state").draft == Some(false)
     }
+
+    fn set_audit_run_status(&self, status: &str) {
+        self.state.lock().expect("fake API state").audit_run_status = status.to_owned();
+    }
 }
 
 impl Drop for FakeServer {
@@ -175,8 +187,9 @@ fn temp_dir() -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .expect("clock before epoch")
         .as_nanos();
+    let sequence = TEMP_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
-        "rmux-release-github-publisher-{}-{nonce}",
+        "rmux-release-github-publisher-{}-{nonce}-{sequence}",
         std::process::id()
     ));
     fs::create_dir_all(&path).expect("create publisher fixture");
@@ -540,12 +553,27 @@ fn handle_request(mut stream: TcpStream, shared: &Arc<Mutex<ServerState>>) {
     let mut state = shared.lock().expect("fake API state");
     state.requests.push(request.clone());
     let release_path = "/repos/Helvesec/rmux/releases/tags/v1.2.3";
+    let release_list_path = "/repos/Helvesec/rmux/releases?per_page=100&page=1";
+    let release_id_path = "/repos/Helvesec/rmux/releases/42";
     let assets_path = "/repos/Helvesec/rmux/releases/42/assets?per_page=100";
     let (status, value) = match (request.method.as_str(), request.path.as_str()) {
         ("GET", path) if path == release_path => match state.draft {
-            Some(draft) => (200, release_json(draft)),
-            None => (404, json!({"message": "Not Found"})),
+            Some(false) => (200, release_json(false)),
+            Some(true) | None => (404, json!({"message": "Not Found"})),
         },
+        ("GET", path) if path == release_list_path => (
+            200,
+            Value::Array(
+                state
+                    .draft
+                    .map(release_json)
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+            ),
+        ),
+        ("GET", path) if path == release_id_path && state.draft.is_some() => {
+            (200, release_json(state.draft.expect("release state")))
+        }
         ("POST", "/repos/Helvesec/rmux/releases") if state.draft.is_none() => {
             let body: Value = serde_json::from_slice(&request.body).expect("create draft body");
             assert_eq!(body["tag_name"], "v1.2.3");
@@ -584,7 +612,7 @@ fn handle_request(mut stream: TcpStream, shared: &Arc<Mutex<ServerState>>) {
         ),
         ("GET", "/repos/Helvesec/rmux/actions/runs/501") => (
             200,
-            json!({"id": 501, "run_attempt": 1, "workflow_id": 316435346, "path": ".github/workflows/release-promote.yml", "head_sha": SOURCE, "status": "in_progress", "conclusion": null, "repository": {"id": 1239918790}}),
+            json!({"id": 501, "run_attempt": 1, "workflow_id": 316435346, "path": ".github/workflows/release-promote.yml", "head_sha": SOURCE, "status": state.audit_run_status.clone(), "conclusion": null, "repository": {"id": 1239918790}}),
         ),
         ("GET", "/repos/Helvesec/rmux/actions/artifacts/503") => (
             200,
@@ -659,7 +687,7 @@ fn default_mode_is_a_read_only_plan() {
     assert_eq!(result["action"], "create-draft");
     assert_eq!(result["mutations"], false);
     let requests = server.requests();
-    assert_eq!(requests.len(), 1);
+    assert_eq!(requests.len(), 2);
     assert!(requests.iter().all(|request| request.method == "GET"));
 }
 
@@ -767,6 +795,17 @@ fn creates_exact_draft_uploads_exact_bytes_then_publishes_once() {
 }
 
 #[test]
+fn publisher_accepts_nonterminal_policy_audit_run_states() {
+    for status in ["queued", "requested", "waiting", "pending"] {
+        let fixture = fixture(true);
+        let server = FakeServer::start(&fixture, InitialRelease::ExactDraft(fixture.assets.len()));
+        server.set_audit_run_status(status);
+        let result = assert_success(invoke(&fixture, &server, true));
+        assert_eq!(result["published"], true, "status={status}");
+    }
+}
+
+#[test]
 fn attestation_policy_pins_workflow_source_ref_and_hosted_runner() {
     let security = include_str!("../scripts/release/release_publish_security.py");
     for required in [
@@ -808,6 +847,12 @@ fn resumes_only_the_exact_draft_without_clobbering_existing_asset() {
             .count(),
         1
     );
+    assert!(requests.iter().any(|item| {
+        item.method == "GET" && item.path == "/repos/Helvesec/rmux/releases?per_page=100&page=1"
+    }));
+    assert!(requests
+        .iter()
+        .any(|item| { item.method == "GET" && item.path == "/repos/Helvesec/rmux/releases/42" }));
 }
 
 #[test]

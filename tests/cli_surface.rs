@@ -5,7 +5,7 @@ mod common;
 use std::error::Error;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -20,13 +20,17 @@ use common::{
     stderr, stdout, terminate_child, wait_for_socket, AttachedSession, CliHarness,
     BINARY_OVERRIDE_ENV, BINARY_OVERRIDE_TEST_OPT_IN_ENV,
 };
-use rmux_client::INTERNAL_DAEMON_FLAG;
+use rmux_client::{connect, INTERNAL_DAEMON_FLAG};
 use rmux_core::command_parser::COMMAND_TABLE;
 use rmux_proto::{
     encode_frame, CommandOutput, ErrorResponse, FrameDecoder, HandshakeResponse,
-    ListSessionsResponse, OptionScopeSelector, Request, Response, RmuxError, ShowOptionsResponse,
-    SourceFileResponse, CONTROL_CONTROL_END, CONTROL_CONTROL_START, RMUX_FRAME_MAGIC,
-    RMUX_WIRE_VERSION,
+    KillSessionRequest, ListSessionsRequest, ListSessionsResponse, OptionScopeSelector, Request,
+    Response, RmuxError, SessionName, ShowOptionsResponse, SourceFileResponse, CONTROL_CONTROL_END,
+    CONTROL_CONTROL_START, RMUX_FRAME_MAGIC, RMUX_WIRE_VERSION,
+};
+#[cfg(all(feature = "tiny-cli", not(debug_assertions)))]
+use rmux_proto::{
+    CAPABILITY_CLI_RUNTIME_COMMAND_EXPANSION, INTERNAL_RUNTIME_COMMAND_EXPANSION_PATH,
 };
 use rmux_pty::TerminalSize;
 
@@ -141,10 +145,10 @@ fn spawn_wire_v3_kill_server_after_parse_probes(
 ) -> io::Result<JoinHandle<io::Result<()>>> {
     prepare_fake_server_socket_parent(socket_path)?;
     let _ = fs::remove_file(socket_path);
-    let listener = UnixListener::bind(socket_path)?;
+    let listener = UnlinkingUnixListener::bind(socket_path)?;
     let handle = thread::spawn(move || {
         for _ in 0..capability_probe_count {
-            let (mut stream, request) = accept_current_wire_request(&listener)?;
+            let (mut stream, request) = accept_current_wire_request(listener.listener())?;
             if !matches!(request, Request::Handshake(_)) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -154,7 +158,7 @@ fn spawn_wire_v3_kill_server_after_parse_probes(
             write_legacy_incompatible_wire_response(&mut stream, 3)?;
         }
 
-        let (mut stream, request) = accept_current_wire_request(&listener)?;
+        let (mut stream, request) = accept_current_wire_request(listener.listener())?;
         if !matches!(request, Request::KillServer(_)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -164,7 +168,7 @@ fn spawn_wire_v3_kill_server_after_parse_probes(
         write_legacy_incompatible_wire_response(&mut stream, 3)?;
         drop(stream);
 
-        let (mut stream, _) = listener.accept()?;
+        let (mut stream, _) = listener.listener().accept()?;
         let mut buffer = [0_u8; 1024];
         let bytes_read = stream.read(&mut buffer)?;
         if bytes_read < 10 {
@@ -197,6 +201,33 @@ fn spawn_wire_v3_kill_server_after_parse_probes(
         Ok(())
     });
     Ok(handle)
+}
+
+struct UnlinkingUnixListener {
+    listener: Option<UnixListener>,
+    socket_path: PathBuf,
+}
+
+impl UnlinkingUnixListener {
+    fn bind(socket_path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            listener: Some(UnixListener::bind(socket_path)?),
+            socket_path: socket_path.to_path_buf(),
+        })
+    }
+
+    fn listener(&self) -> &UnixListener {
+        self.listener
+            .as_ref()
+            .expect("fake server listener remains open until drop")
+    }
+}
+
+impl Drop for UnlinkingUnixListener {
+    fn drop(&mut self) {
+        drop(self.listener.take());
+        let _ = fs::remove_file(&self.socket_path);
+    }
 }
 
 fn accept_current_wire_request(listener: &UnixListener) -> io::Result<(UnixStream, Request)> {
@@ -275,12 +306,19 @@ fn spawn_same_wire_server_without_runtime_expansion(
     let _ = fs::remove_file(socket_path);
     let listener = UnixListener::bind(socket_path)?;
     Ok(thread::spawn(move || {
-        drop(serve_same_wire_handshake_and_alias_snapshot(
-            &listener,
-            Vec::new(),
-        )?);
+        let command_stream = serve_same_wire_handshake_and_alias_snapshot(&listener, Vec::new())?;
 
-        let (mut command_stream, request) = accept_current_wire_request(&listener)?;
+        #[cfg(all(feature = "tiny-cli", not(debug_assertions)))]
+        let (mut command_stream, request) = {
+            let mut command_stream = command_stream;
+            let request = read_current_wire_request(&mut command_stream)?;
+            (command_stream, request)
+        };
+        #[cfg(not(all(feature = "tiny-cli", not(debug_assertions))))]
+        let (mut command_stream, request) = {
+            drop(command_stream);
+            accept_current_wire_request(&listener)?
+        };
         if !matches!(request, Request::ListSessions(_)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -290,6 +328,66 @@ fn spawn_same_wire_server_without_runtime_expansion(
         command_stream.write_all(
             &encode_frame(&Response::ListSessions(ListSessionsResponse {
                 output: CommandOutput::from_stdout("legacy-compatible\n"),
+            }))
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+        )?;
+        Ok(())
+    }))
+}
+
+#[cfg(all(feature = "tiny-cli", not(debug_assertions)))]
+fn spawn_runtime_expansion_server_expecting_one_connection(
+    socket_path: &Path,
+) -> io::Result<JoinHandle<io::Result<()>>> {
+    prepare_fake_server_socket_parent(socket_path)?;
+    let _ = fs::remove_file(socket_path);
+    let listener = UnixListener::bind(socket_path)?;
+    Ok(thread::spawn(move || {
+        let (mut stream, request) = accept_current_wire_request(&listener)?;
+        if !matches!(request, Request::Handshake(_)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("expected capability handshake, got {request:?}"),
+            ));
+        }
+        stream.write_all(
+            &encode_frame(&Response::Handshake(HandshakeResponse {
+                wire_version: RMUX_WIRE_VERSION,
+                capabilities: vec![CAPABILITY_CLI_RUNTIME_COMMAND_EXPANSION.to_owned()],
+            }))
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+        )?;
+
+        let request = read_current_wire_request(&mut stream)?;
+        let Request::SourceFile(request) = request else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("expected runtime command expansion, got {request:?}"),
+            ));
+        };
+        if request.paths != [INTERNAL_RUNTIME_COMMAND_EXPANSION_PATH] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected runtime expansion request: {request:?}"),
+            ));
+        }
+        stream.write_all(
+            &encode_frame(&Response::SourceFile(SourceFileResponse::from_output(
+                CommandOutput::from_stdout("list-sessions"),
+            )))
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+        )?;
+
+        let request = read_current_wire_request(&mut stream)?;
+        if !matches!(request, Request::ListSessions(_)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("expected direct list-sessions on first connection, got {request:?}"),
+            ));
+        }
+        stream.write_all(
+            &encode_frame(&Response::ListSessions(ListSessionsResponse {
+                output: CommandOutput::from_stdout("one-connection\n"),
             }))
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
         )?;
@@ -419,6 +517,31 @@ fn same_wire_daemon_without_runtime_expansion_keeps_direct_cli_compatible(
     assert_eq!(stdout(&output), "legacy-compatible\n");
     assert!(stderr(&output).is_empty());
     server.join().expect("fake same-wire server should exit")?;
+    Ok(())
+}
+
+#[cfg(all(feature = "tiny-cli", not(debug_assertions)))]
+#[test]
+fn tiny_runtime_alias_probe_and_direct_command_use_one_server_connection(
+) -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("tiny-runtime-alias-one-connection")?;
+    let server = spawn_runtime_expansion_server_expecting_one_connection(harness.socket_path())?;
+
+    let output = harness.run_with(&["list-sessions"], |command| {
+        command.env("RMUX_TINY_TRACE", "1");
+    })?;
+    let server_result = server.join().expect("single-accept fake server exits");
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout={:?} stderr={:?} server={server_result:?}",
+        stdout(&output),
+        stderr(&output),
+    );
+    assert_eq!(stdout(&output), "one-connection\n");
+    assert!(stderr(&output).contains("rmux tiny: direct: list-sessions"));
+    server_result?;
     Ok(())
 }
 
@@ -1472,8 +1595,8 @@ fn no_start_server_suppresses_start_server_auto_start() -> Result<(), Box<dyn Er
 }
 
 #[test]
-fn start_server_is_a_start_server_command() -> Result<(), Box<dyn Error>> {
-    let harness = CliHarness::new("start-server-command")?;
+fn start_server_exits_the_default_empty_daemon_after_reply() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("start-server-exit-empty")?;
     let _cleanup = harness.auto_start_cleanup()?;
 
     let output = harness.run_with(&["start-server"], |command| {
@@ -1481,8 +1604,221 @@ fn start_server_is_a_start_server_command() -> Result<(), Box<dyn Error>> {
     })?;
 
     assert_success(&output);
-    assert!(harness.pid_path().exists());
+    assert!(
+        harness.pid_path().exists(),
+        "the successful command must have launched a daemon before it exited"
+    );
+    wait_for_socket_cleanup(harness.socket_path())?;
+    let list = harness.run(&["list-sessions"])?;
+    assert_eq!(list.status.code(), Some(1));
+    assert_absent_server_error(&list, &harness, "list-sessions");
+    Ok(())
+}
+
+#[test]
+fn control_start_server_exits_the_default_empty_daemon_after_protocol_exit(
+) -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("control-start-server-exit-empty")?;
+    let _cleanup = harness.auto_start_cleanup()?;
+
+    let output = harness.run_with(&["-C", "start-server"], |command| {
+        command.env(BINARY_OVERRIDE_ENV, harness.launcher_path());
+    })?;
+
+    assert_eq!(output.status.code(), Some(0));
+    assert!(stderr(&output).is_empty(), "stderr={:?}", stderr(&output));
+    let rendered = stdout(&output);
+    assert!(rendered.contains("%end "), "rendered={rendered:?}");
+    assert!(rendered.contains("%exit\n"), "rendered={rendered:?}");
+    assert!(
+        harness.pid_path().exists(),
+        "control-mode must have launched the daemon before reporting %exit"
+    );
+    wait_for_socket_cleanup(harness.socket_path())?;
+    Ok(())
+}
+
+#[test]
+fn queued_start_server_with_observational_tail_exits_the_empty_daemon() -> Result<(), Box<dyn Error>>
+{
+    let harness = CliHarness::new("start-server-observational-tail")?;
+    let _cleanup = harness.auto_start_cleanup()?;
+
+    let output = harness.run_with(
+        &["start-server", ";", "display-message", "-p", "#{pid}"],
+        |command| {
+            command.env(BINARY_OVERRIDE_ENV, harness.launcher_path());
+        },
+    )?;
+
+    assert_eq!(output.status.code(), Some(0));
+    assert!(stderr(&output).is_empty(), "stderr={:?}", stderr(&output));
+    assert!(
+        stdout(&output).trim().parse::<u32>().is_ok(),
+        "the tail response must expose the daemon PID: {:?}",
+        stdout(&output)
+    );
+    wait_for_socket_cleanup(harness.socket_path())?;
+    Ok(())
+}
+
+#[test]
+fn control_start_server_with_observational_tail_exits_after_protocol_exit(
+) -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("control-start-server-observational-tail")?;
+    let _cleanup = harness.auto_start_cleanup()?;
+
+    let output = harness.run_with(
+        &["-C", "start-server", ";", "display-message", "-p", "#{pid}"],
+        |command| {
+            command.env(BINARY_OVERRIDE_ENV, harness.launcher_path());
+        },
+    )?;
+
+    assert_eq!(output.status.code(), Some(0));
+    assert!(stderr(&output).is_empty(), "stderr={:?}", stderr(&output));
+    let rendered = stdout(&output);
+    assert!(rendered.contains("%end "), "rendered={rendered:?}");
+    assert!(rendered.contains("%exit\n"), "rendered={rendered:?}");
+    assert!(
+        rendered.lines().any(|line| line.parse::<u32>().is_ok()),
+        "the tail response must expose the daemon PID: {rendered:?}"
+    );
+    wait_for_socket_cleanup(harness.socket_path())?;
+    Ok(())
+}
+
+#[test]
+fn control_start_server_keeps_a_session_created_by_the_initial_queue() -> Result<(), Box<dyn Error>>
+{
+    let harness = CliHarness::new("control-start-server-new-session")?;
+    let _cleanup = harness.auto_start_cleanup()?;
+
+    let output = harness.run_with(
+        &[
+            "-C",
+            "start-server",
+            ";",
+            "new-session",
+            "-d",
+            "-s",
+            "alpha",
+        ],
+        |command| {
+            command.env(BINARY_OVERRIDE_ENV, harness.launcher_path());
+        },
+    )?;
+
+    assert_eq!(output.status.code(), Some(0));
+    assert!(stderr(&output).is_empty(), "stderr={:?}", stderr(&output));
+    assert!(stdout(&output).contains("%exit\n"));
     assert!(harness.socket_path().exists());
+    assert_success(&harness.run(&["has-session", "-t", "alpha"])?);
+    assert_success(&harness.run(&["kill-session", "-t", "alpha"])?);
+    wait_for_socket_cleanup(harness.socket_path())?;
+    Ok(())
+}
+
+#[test]
+fn start_server_preserves_explicit_exit_empty_off() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("start-server-exit-empty-off")?;
+    let _cleanup = harness.auto_start_cleanup()?;
+    let config_path = harness.tmpdir().join("rmux.conf");
+    fs::write(&config_path, "set-option -g exit-empty off\n")?;
+    let config_path = config_path.to_string_lossy().into_owned();
+
+    let output = harness.run_with(&["-f", &config_path, "start-server"], |command| {
+        command.env(BINARY_OVERRIDE_ENV, harness.launcher_path());
+    })?;
+
+    assert_success(&output);
+    assert!(harness.socket_path().exists());
+    let policy = harness.run(&["show-options", "-gv", "exit-empty"])?;
+    assert_eq!(policy.status.code(), Some(0));
+    assert_eq!(stdout(&policy), "off\n");
+    assert!(stderr(&policy).is_empty());
+    assert_success(&harness.run(&["kill-server"])?);
+    wait_for_socket_cleanup(harness.socket_path())?;
+    Ok(())
+}
+
+#[test]
+fn start_server_preserves_a_preexisting_empty_daemon() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("start-server-existing-empty")?;
+    let mut daemon = harness.start_hidden_daemon()?;
+
+    let output = harness.run(&["start-server"])?;
+
+    assert_success(&output);
+    assert!(harness.socket_path().exists());
+    assert_eq!(daemon.child_mut().try_wait()?, None);
+    assert_success(&harness.run(&["kill-server"])?);
+    wait_for_socket_cleanup(harness.socket_path())?;
+    let _ = daemon.child_mut().wait();
+    Ok(())
+}
+
+#[test]
+fn queued_start_server_keeps_the_daemon_for_a_following_session() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("queued-start-server-new-session")?;
+    let _cleanup = harness.auto_start_cleanup()?;
+
+    let output = harness.run_with(
+        &["start-server", ";", "new-session", "-d", "-s", "alpha"],
+        |command| {
+            command.env(BINARY_OVERRIDE_ENV, harness.launcher_path());
+        },
+    )?;
+
+    assert_success(&output);
+    assert!(harness.socket_path().exists());
+    assert_success(&harness.run(&["has-session", "-t", "alpha"])?);
+    assert_success(&harness.run(&["kill-session", "-t", "alpha"])?);
+    wait_for_socket_cleanup(harness.socket_path())?;
+    Ok(())
+}
+
+#[test]
+fn queued_start_server_preserves_deferred_session_creation() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("start-server-deferred-session")?;
+    let _cleanup = harness.auto_start_cleanup()?;
+
+    let output = harness.run_with(
+        &[
+            "start-server",
+            ";",
+            "run-shell",
+            "-d",
+            "0.2",
+            "-C",
+            "new-session -d -s late /bin/sleep 60",
+        ],
+        |command| {
+            command.env(BINARY_OVERRIDE_ENV, harness.launcher_path());
+        },
+    )?;
+
+    assert_success(&output);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let has_session = harness.run(&["has-session", "-t", "late"])?;
+        if has_session.status.success() {
+            break;
+        }
+        assert!(
+            harness.socket_path().exists(),
+            "exit-empty stopped the admitted deferred producer before it created the session"
+        );
+        if Instant::now() >= deadline {
+            panic!(
+                "the admitted deferred producer did not create its session: {}",
+                stderr(&has_session)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_success(&harness.run(&["kill-session", "-t", "late"])?);
+    wait_for_socket_cleanup(harness.socket_path())?;
     Ok(())
 }
 
@@ -1500,14 +1836,10 @@ fn hidden_daemon_binary_override_is_ignored_without_test_opt_in() -> Result<(), 
 
     assert_success(&output);
     assert!(
-        harness.socket_path().exists(),
-        "rmux should still auto-start its own daemon"
-    );
-    assert!(
         !marker_path.exists(),
         "the undocumented override must be ignored without the test-only opt-in"
     );
-    assert_success(&harness.run(&["kill-server"])?);
+    wait_for_socket_cleanup(harness.socket_path())?;
     Ok(())
 }
 
@@ -1533,6 +1865,10 @@ fn kill_server_falls_back_to_wire_v3_shutdown_for_0_8_daemon() -> Result<(), Box
 
     assert_success(&output);
     server.join().expect("fake wire-v3 server should exit")?;
+    assert!(
+        !harness.socket_path().exists(),
+        "wire-v3 fake daemon left its socket pathname behind"
+    );
     Ok(())
 }
 
@@ -1552,6 +1888,10 @@ fn queued_kill_server_tolerates_parse_probe_against_wire_v3_daemon() -> Result<(
 
     assert_success(&output);
     server.join().expect("fake wire-v3 server should exit")?;
+    assert!(
+        !harness.socket_path().exists(),
+        "queued wire-v3 fake daemon left its socket pathname behind"
+    );
     assert!(!harness
         .run(&["has-session", "-t", "must-not-start"])?
         .status
@@ -1571,6 +1911,94 @@ fn server_access_list_succeeds_against_running_server() -> Result<(), Box<dyn Er
         assert!(stdout(&output).contains(" (W)"));
     }
     assert!(stderr(&output).is_empty());
+    Ok(())
+}
+
+#[test]
+fn server_access_updates_unix_transport_and_preserves_it_across_rebind(
+) -> Result<(), Box<dyn Error>> {
+    let Some(user) = delegated_unix_account() else {
+        return Ok(());
+    };
+    let harness = CliHarness::new("server-access-transport")?;
+    let daemon = harness.start_hidden_daemon()?;
+    let socket_path = harness.socket_path();
+    let socket_parent = socket_path.parent().expect("socket parent");
+    assert_unix_transport_modes(socket_parent, socket_path, 0o700, 0o600)?;
+
+    let read_only = harness.run(&["server-access", "-r", &user])?;
+    assert_success(&read_only);
+    assert_unix_transport_modes(socket_parent, socket_path, 0o711, 0o666)?;
+
+    let previous_inode = fs::symlink_metadata(socket_path)?.ino();
+    let pid = i32::try_from(daemon.pid())?;
+    let signal_result = unsafe {
+        // SAFETY: `pid` is the live child daemon owned by this test and SIGUSR1
+        // requests the server's documented socket recreation path.
+        libc::kill(pid, libc::SIGUSR1)
+    };
+    if signal_result != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match fs::symlink_metadata(socket_path) {
+            Ok(metadata) if metadata.ino() != previous_inode => break,
+            Ok(_) | Err(_) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(_) => return Err("SIGUSR1 did not replace the Unix socket inode".into()),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    assert_unix_transport_modes(socket_parent, socket_path, 0o711, 0o666)?;
+
+    let write = harness.run(&["server-access", "-w", &user])?;
+    assert_success(&write);
+    assert_unix_transport_modes(socket_parent, socket_path, 0o711, 0o666)?;
+
+    let deny = harness.run(&["server-access", "-d", &user])?;
+    assert_success(&deny);
+    assert_unix_transport_modes(socket_parent, socket_path, 0o700, 0o600)?;
+    Ok(())
+}
+
+fn delegated_unix_account() -> Option<String> {
+    let owner_uid = std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .and_then(|uid| uid.trim().parse::<u32>().ok())?;
+    ["nobody", "daemon", "_daemon", "www-data", "_www"]
+        .into_iter()
+        .find(|candidate| {
+            Command::new("id")
+                .args(["-u", candidate])
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+                .and_then(|output| String::from_utf8(output.stdout).ok())
+                .and_then(|uid| uid.trim().parse::<u32>().ok())
+                .is_some_and(|uid| uid != 0 && uid != owner_uid)
+        })
+        .map(str::to_owned)
+}
+
+fn assert_unix_transport_modes(
+    socket_parent: &Path,
+    socket_path: &Path,
+    expected_directory: u32,
+    expected_socket: u32,
+) -> Result<(), Box<dyn Error>> {
+    assert_eq!(
+        fs::metadata(socket_parent)?.permissions().mode() & 0o777,
+        expected_directory
+    );
+    assert_eq!(
+        fs::symlink_metadata(socket_path)?.permissions().mode() & 0o777,
+        expected_socket
+    );
     Ok(())
 }
 
@@ -1716,6 +2144,113 @@ fn direct_cli_list_windows_and_panes_forward_sort_and_reverse() -> Result<(), Bo
 }
 
 #[test]
+fn direct_new_window_k_prints_pre_hook_target_after_atomic_replacement(
+) -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("direct-new-window-k-atomic-hook")?;
+    let _daemon = harness.start_hidden_daemon()?;
+
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha", "-n", "base"])?);
+    assert_success(&harness.run(&["new-window", "-d", "-t", "alpha:5", "-n", "old"])?);
+    assert_success(&harness.run(&["set-hook", "-g", "after-new-window", "move-window -r"])?);
+
+    let replaced = harness.run(&[
+        "new-window",
+        "-d",
+        "-k",
+        "-P",
+        "-F",
+        "OUT=#{window_index}|#{window_name}",
+        "-t",
+        "alpha:5",
+        "-n",
+        "replacement",
+    ])?;
+    assert_eq!(replaced.status.code(), Some(0));
+    assert!(stderr(&replaced).is_empty());
+    assert_eq!(stdout(&replaced), "OUT=5|replacement\n");
+
+    let windows = harness.run(&[
+        "list-windows",
+        "-t",
+        "alpha",
+        "-F",
+        "#{window_index}:#{window_name}",
+    ])?;
+    assert_eq!(windows.status.code(), Some(0));
+    assert!(stderr(&windows).is_empty());
+    assert_eq!(stdout(&windows), "0:base\n1:replacement\n");
+    Ok(())
+}
+
+#[test]
+fn direct_new_window_k_preserves_payload_output_and_error_contract() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("direct-new-window-k-payload")?;
+    let _daemon = harness.start_hidden_daemon()?;
+    let start_dir = harness.tmpdir().join("cwd ; literal");
+    let output_path = harness.tmpdir().join("new-window-k-payload.txt");
+    fs::create_dir_all(&start_dir)?;
+
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha", "-n", "base"])?);
+    assert_success(&harness.run(&["new-window", "-d", "-t", "alpha:5", "-n", "old"])?);
+    let shell_command = format!(
+        "printf '%s|%s|%s|%s' \"$PWD\" \"$RMUX_K_VALUE\" \"$1\" \"$2\" > {}; sleep 30",
+        shell_quote(&output_path)
+    );
+    let start_dir_text = start_dir.to_string_lossy().to_string();
+    let replacement = harness.run(&[
+        "new-window",
+        "-dkP",
+        "-F",
+        "OUT=#{window_index}|#{window_name}",
+        "-t",
+        "alpha:5",
+        "-n",
+        "replacement ; literal",
+        "-c",
+        &start_dir_text,
+        "-e",
+        "RMUX_K_VALUE=value with spaces ; literal",
+        "--",
+        "sh",
+        "-c",
+        &shell_command,
+        "sh",
+        "argument with spaces",
+        "argument ; literal",
+    ])?;
+    assert_eq!(replacement.status.code(), Some(0));
+    assert!(stderr(&replacement).is_empty());
+    assert_eq!(stdout(&replacement), "OUT=5|replacement ; literal\n");
+
+    let expected_payload = format!(
+        "{start_dir_text}|value with spaces ; literal|argument with spaces|argument ; literal"
+    );
+    wait_for_file_contents(&output_path, &expected_payload, ATTACH_TIMEOUT)?;
+
+    let missing = harness.run(&[
+        "new-window",
+        "-dk",
+        "-t",
+        "missing:5",
+        "-n",
+        "must-not-exist",
+    ])?;
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(stdout(&missing).is_empty());
+    assert!(
+        stderr(&missing).contains("missing"),
+        "stderr={:?}",
+        stderr(&missing)
+    );
+    assert!(
+        !stderr(&missing).starts_with("-:"),
+        "queued transport details must not leak into direct CLI errors: {:?}",
+        stderr(&missing)
+    );
+    Ok(())
+}
+
+#[test]
 fn capture_pane_invalid_bounds_are_rejected() -> Result<(), Box<dyn Error>> {
     let harness = CliHarness::new("capture-pane-invalid-bounds")?;
     let _daemon = harness.start_hidden_daemon()?;
@@ -1778,8 +2313,10 @@ fn queued_attach_session_cleans_up_daemon_started_by_command() -> Result<(), Box
 }
 
 #[test]
-fn earlier_queued_command_does_not_consume_attach_startup_connection() -> Result<(), Box<dyn Error>>
-{
+fn queued_command_before_attach_still_cleans_up_the_started_daemon() -> Result<(), Box<dyn Error>> {
+    // `start-server` consumes the startup connection, so the attach that
+    // follows opens its own. The startup provenance still has to reach it, or
+    // the empty daemon this invocation created is left running.
     let harness = CliHarness::new("queued-command-before-attach")?;
     let _cleanup = harness.auto_start_cleanup()?;
 
@@ -1794,6 +2331,40 @@ fn earlier_queued_command_does_not_consume_attach_startup_connection() -> Result
     assert_eq!(stderr(&output).trim(), "no sessions");
     assert!(harness.pid_path().exists());
     wait_for_socket_cleanup(harness.socket_path())?;
+    Ok(())
+}
+
+#[test]
+fn queued_session_teardown_lets_the_started_daemon_exit_empty() -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("queued-teardown-exit-empty")?;
+    let _cleanup = harness.auto_start_cleanup()?;
+
+    let output = harness.run_with(
+        &[
+            "new-session",
+            "-d",
+            "-s",
+            "tmp",
+            ";",
+            "kill-session",
+            "-t",
+            "tmp",
+        ],
+        |command| {
+            command.env(BINARY_OVERRIDE_ENV, harness.launcher_path());
+        },
+    )?;
+
+    assert_success(&output);
+    assert!(harness.pid_path().exists());
+    // The startup connection must not outlive the command that consumed it:
+    // a second idle client connection cancels the daemon's exit-empty
+    // shutdown for good. tmux 3.7b stops its server here.
+    wait_for_socket_cleanup(harness.socket_path())?;
+
+    let listed = harness.run(&["list-sessions"])?;
+    assert_eq!(listed.status.code(), Some(1));
+    assert_absent_server_error(&listed, &harness, "list-sessions");
     Ok(())
 }
 
@@ -2039,6 +2610,232 @@ fn control_mode_argv_command_uses_initial_flags_zero_frame() -> Result<(), Box<d
     );
     assert!(rendered.contains("one\n"));
     assert!(rendered.contains("two\n"));
+    Ok(())
+}
+
+fn assert_control_attach_records(records: &[&str], offset: usize, session: &str, flags: &str) {
+    let begin = records
+        .get(offset)
+        .unwrap_or_else(|| panic!("missing %begin at offset {offset}: {records:?}"));
+    let end = records
+        .get(offset + 1)
+        .unwrap_or_else(|| panic!("missing %end at offset {}: {records:?}", offset + 1));
+    let session_changed = records.get(offset + 2).unwrap_or_else(|| {
+        panic!(
+            "missing %session-changed at offset {}: {records:?}",
+            offset + 2
+        )
+    });
+    let begin_fields = begin.split_whitespace().collect::<Vec<_>>();
+    let end_fields = end.split_whitespace().collect::<Vec<_>>();
+
+    assert_eq!(begin_fields.first(), Some(&"%begin"), "{records:?}");
+    assert_eq!(end_fields.first(), Some(&"%end"), "{records:?}");
+    assert_eq!(begin_fields.get(1..), end_fields.get(1..), "{records:?}");
+    assert_eq!(begin_fields.last(), Some(&flags), "{records:?}");
+    assert!(
+        session_changed.starts_with("%session-changed $")
+            && session_changed.ends_with(&format!(" {session}")),
+        "{records:?}"
+    );
+}
+
+#[test]
+fn control_attach_eof_cannot_overtake_session_change() -> Result<(), Box<dyn Error>> {
+    const EOF_ITERATIONS: usize = 64;
+
+    let harness = CliHarness::new("control-attach-eof-order")?;
+    let _daemon = harness.start_hidden_daemon()?;
+    assert_success(&harness.run(&["new-session", "-d", "-s", "alpha"])?);
+    assert_success(&harness.run(&["new-session", "-d", "-s", "beta"])?);
+
+    for iteration in 0..EOF_ITERATIONS {
+        let output = harness.run(&["-C", "attach-session", "-t", "alpha"])?;
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "iteration {iteration}: stderr={:?}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).is_empty(),
+            "iteration {iteration}: stderr={:?}",
+            stderr(&output)
+        );
+        let rendered = stdout(&output);
+        let records = rendered.lines().collect::<Vec<_>>();
+        assert!(records.len() >= 4, "iteration {iteration}: {rendered:?}");
+        assert_control_attach_records(&records, 0, "alpha", "0");
+        assert_eq!(
+            records.last(),
+            Some(&"%exit"),
+            "iteration {iteration}: {rendered:?}"
+        );
+    }
+
+    let mut child = harness
+        .base_command()
+        .args(["-C", "attach-session", "-t", "alpha"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().expect("control stdin");
+    let child_stdout = child.stdout.take().expect("control stdout");
+    let stderr_pipe = child.stderr.take().expect("control stderr");
+    let (stdout_buffer, stdout_thread) = spawn_pipe_collector(child_stdout);
+    let (_stderr_buffer, stderr_thread) = spawn_pipe_collector(stderr_pipe);
+
+    wait_for_output_condition(
+        &stdout_buffer,
+        ATTACH_TIMEOUT,
+        "initial control attach session change",
+        |rendered| rendered.matches("%session-changed ").count() == 1,
+    )?;
+    {
+        let buffered = stdout_buffer.lock().expect("control stdout buffer lock");
+        let rendered = String::from_utf8_lossy(&buffered);
+        let records = rendered.lines().collect::<Vec<_>>();
+        assert!(records.len() >= 3, "{rendered:?}");
+        assert_control_attach_records(&records, 0, "alpha", "0");
+        assert!(!rendered.contains("%exit"), "{rendered:?}");
+    }
+
+    stdin.write_all(b"attach-session -t beta\n")?;
+    stdin.flush()?;
+    drop(stdin);
+    let status = child.wait()?;
+    let rendered = String::from_utf8(read_pipe_output(stdout_thread, "stdout")?)?;
+    let stderr = String::from_utf8(read_pipe_output(stderr_thread, "stderr")?)?;
+    assert_eq!(status.code(), Some(0));
+    assert!(stderr.is_empty(), "stderr={stderr:?}");
+    let records = rendered.lines().collect::<Vec<_>>();
+    assert_control_attach_records(&records, 0, "alpha", "0");
+    let second_begin = records
+        .iter()
+        .enumerate()
+        .skip(3)
+        .find_map(|(index, record)| record.starts_with("%begin ").then_some(index))
+        .unwrap_or_else(|| panic!("missing second %begin record: {rendered:?}"));
+    assert_control_attach_records(&records, second_begin, "beta", "1");
+    assert_eq!(records.last(), Some(&"%exit"), "{rendered:?}");
+    assert_eq!(
+        rendered.matches("%session-changed ").count(),
+        2,
+        "{rendered:?}"
+    );
+    assert!(rendered.ends_with("%exit\n"), "{rendered:?}");
+
+    let failed = harness.run(&["-C", "attach-session", "-t", "missing"])?;
+    let rendered = stdout(&failed);
+    let records = rendered.lines().collect::<Vec<_>>();
+    let begin = records
+        .iter()
+        .position(|record| record.starts_with("%begin "))
+        .expect("failed attach has a begin guard");
+    let error = records
+        .iter()
+        .position(|record| record.starts_with("%error "))
+        .expect("failed attach has an error guard");
+    let exit = records
+        .iter()
+        .position(|record| *record == "%exit")
+        .expect("failed attach has an exit record");
+    assert!(begin < error && error < exit, "{rendered:?}");
+    assert!(!rendered.contains("%session-changed "), "{rendered:?}");
+    assert_eq!(rendered.matches("%exit").count(), 1, "{rendered:?}");
+    Ok(())
+}
+
+#[test]
+fn command_free_control_mode_creates_default_session_before_non_tty_eof(
+) -> Result<(), Box<dyn Error>> {
+    // Frozen tmux 3.7b oracle, measured 2026-07-26: `tmux -C` with non-TTY
+    // stdin at EOF runs `new-session` as its flags=0 command, then emits
+    // `%exit`; the resulting session remains detached.
+    let harness = CliHarness::new("control-default-session-eof")?;
+
+    let output = harness.run(&["-C"])?;
+
+    assert_eq!(output.status.code(), Some(0));
+    assert!(stderr(&output).is_empty(), "stderr={:?}", stderr(&output));
+    let rendered = stdout(&output);
+    assert!(
+        rendered.contains("%session-changed $0 0"),
+        "default new-session did not attach the control client: {rendered:?}"
+    );
+    assert!(rendered.ends_with("%exit\n"), "rendered={rendered:?}");
+
+    let sessions = harness.run(&["list-sessions", "-F", "#{session_name}:#{session_attached}"])?;
+    assert_eq!(sessions.status.code(), Some(0));
+    assert_eq!(stdout(&sessions), "0:0\n");
+    assert!(stderr(&sessions).is_empty());
+    Ok(())
+}
+
+#[test]
+fn command_free_control_mode_runs_stdin_commands_after_default_session(
+) -> Result<(), Box<dyn Error>> {
+    // Frozen tmux 3.7b oracle, measured 2026-07-26: the implicit
+    // `new-session` uses flags=0 and precedes commands read from stdin, which
+    // use flags=1 and inherit the newly attached session.
+    let harness = CliHarness::new("control-default-session-stdin")?;
+    let mut child = harness
+        .base_command()
+        .arg("-C")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().expect("control stdin");
+    stdin.write_all(b"display-message -p 'stdin-session=#{session_name}'\n")?;
+    drop(stdin);
+
+    let output = child.wait_with_output()?;
+
+    assert_eq!(output.status.code(), Some(0));
+    assert!(stderr(&output).is_empty(), "stderr={:?}", stderr(&output));
+    let rendered = stdout(&output);
+    assert!(
+        rendered.contains(" 0\n") && rendered.contains("%session-changed $0 0"),
+        "default command did not run in its flags=0 frame: {rendered:?}"
+    );
+    assert!(
+        rendered.contains(" 1\nstdin-session=0\n"),
+        "stdin command did not run after the default session: {rendered:?}"
+    );
+    assert!(rendered.ends_with("%exit\n"), "rendered={rendered:?}");
+    Ok(())
+}
+
+#[test]
+fn command_free_control_mode_creates_attached_default_session_on_tty() -> Result<(), Box<dyn Error>>
+{
+    // Frozen tmux 3.7b oracle, measured 2026-07-26: with an open TTY,
+    // `tmux -C` creates session 0 and keeps its control client attached.
+    let harness = CliHarness::new("control-default-session-tty")?;
+    let mut control = AttachedSession::spawn_command(&harness, &["-C"], TerminalSize::new(80, 24))?;
+
+    let transcript = read_until_contains(
+        control.master_mut(),
+        "%session-changed $0 0",
+        ATTACH_TIMEOUT,
+    )?;
+    assert!(
+        transcript.contains("%begin ") && transcript.contains(" 0\r\n"),
+        "default new-session did not use a flags=0 frame: {transcript:?}"
+    );
+    let sessions = harness.run(&["list-sessions", "-F", "#{session_name}:#{session_attached}"])?;
+    assert_eq!(sessions.status.code(), Some(0));
+    assert_eq!(stdout(&sessions), "0:1\n");
+    assert!(stderr(&sessions).is_empty());
+    assert!(
+        control.child_mut().try_wait()?.is_none(),
+        "TTY control client exited while stdin remained open"
+    );
+
+    control.send_bytes(b"detach-client\n")?;
+    assert!(control.wait_for_exit(ATTACH_TIMEOUT)?.success());
     Ok(())
 }
 
@@ -2786,7 +3583,7 @@ fn queued_run_shell_children_inherit_calling_pane_target() -> Result<(), Box<dyn
     fs::write(
         &child_script,
         format!(
-            "{binary} split-window -d \"sh -c 'printf queued > {}; sleep 2'\"\n",
+            "{binary} split-window -d \"sh -c 'printf queued > {}; sleep 30'\"\n",
             shell_quote(&marker)
         ),
     )?;
@@ -2795,7 +3592,7 @@ fn queued_run_shell_children_inherit_calling_pane_target() -> Result<(), Box<dyn
         format!("run-shell \"sh {}\"\n", shell_quote(&child_script)),
     )?;
     let pane_command = format!(
-        "while [ ! -f {} ]; do sleep 0.05; done; {binary} source-file {}; sleep 2",
+        "while [ ! -f {} ]; do sleep 0.05; done; {binary} source-file {}; sleep 30",
         shell_quote(&gate),
         shell_quote(&command_file)
     );
@@ -3588,6 +4385,60 @@ fn detach_client_can_control_the_sole_active_attach_from_another_process(
     let status = attach.wait_for_exit(ATTACH_TIMEOUT)?;
     assert_eq!(status.code(), Some(0));
     attach.assert_restored()?;
+    Ok(())
+}
+
+#[test]
+fn exit_empty_retries_after_a_replied_detached_client_drains_an_attached_exit(
+) -> Result<(), Box<dyn Error>> {
+    let harness = CliHarness::new("exit-empty-replied-client")?;
+    let _cleanup = harness.auto_start_cleanup()?;
+
+    let created = harness.run_with(
+        &["new-session", "-d", "-s", "alpha", "sleep 60"],
+        |command| {
+            command.env(BINARY_OVERRIDE_ENV, harness.launcher_path());
+        },
+    )?;
+    assert_success(&created);
+    std::thread::sleep(Duration::from_millis(250));
+
+    let mut attach = AttachedSession::spawn(&harness, "alpha", TerminalSize::new(80, 24))?;
+    attach.wait_for_raw_mode(NONBLOCKING_ATTACH_TIMEOUT)?;
+    let mut killer = connect(harness.socket_path())?;
+    let response = killer.kill_session(KillSessionRequest {
+        target: SessionName::new("alpha")?,
+        kill_all_except_target: false,
+        clear_alerts: false,
+        kill_group: false,
+    })?;
+    assert!(matches!(response, Response::KillSession(_)));
+
+    let (status, attached_output) = attach.wait_for_exit_with_output(ATTACH_TIMEOUT)?;
+    assert_eq!(status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&attached_output).contains("[exited]"),
+        "attached output={attached_output:?}"
+    );
+    attach.assert_restored()?;
+
+    let response = killer.list_sessions(ListSessionsRequest {
+        format: None,
+        filter: None,
+        sort_order: None,
+        reversed: false,
+    })?;
+    let Response::ListSessions(response) = response else {
+        panic!("expected empty list-sessions response, got {response:?}");
+    };
+    assert!(response.command_output().stdout().is_empty());
+    assert!(
+        harness.socket_path().exists(),
+        "the daemon must not close a client that is still receiving replies"
+    );
+
+    drop(killer);
+    wait_for_socket_cleanup(harness.socket_path())?;
     Ok(())
 }
 

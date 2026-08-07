@@ -8,9 +8,9 @@ use rmux_core::events::OutputCursorItem;
 use rmux_core::{OptionStore, PaneGeometry, TerminalPassthrough};
 use rmux_proto::{
     encode_attach_message, AttachFrameDecoder, AttachMessage, AttachShellCommand,
-    AttachedKeystroke, BindKeyRequest, KeyDispatched, KillSessionRequest, NewSessionRequest,
-    OptionName, PaneTarget, Request, Response, ScopeSelector, SessionName, SetOptionMode,
-    TerminalSize, WaitForMode, WaitForRequest,
+    AttachedKeystroke, BindKeyRequest, DisplayMessageExtRequest, KeyDispatched, KillSessionRequest,
+    NewSessionRequest, OptionName, PaneTarget, Request, Response, ScopeSelector, SessionName,
+    SetOptionMode, Target, TerminalSize, WaitForMode, WaitForRequest, DEFAULT_MAX_FRAME_LENGTH,
 };
 use rmux_pty::PtyPair;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -644,6 +644,9 @@ impl PendingEscapeSchedulerFixture {
             }))
             .await;
         assert!(matches!(created, Response::NewSession(_)), "{created:?}");
+        handler
+            .wait_for_pane_startup_to_finish_for_test(&target)
+            .await;
         let escape_time = handler
             .handle(Request::SetOption(rmux_proto::SetOptionRequest {
                 scope: rmux_proto::ScopeSelector::Global,
@@ -757,6 +760,65 @@ impl PendingEscapeSchedulerFixture {
             .expect("attach task join");
         assert!(result.is_ok(), "attach exits cleanly after prefix-d");
     }
+}
+
+async fn arm_ignored_display_message(fixture: &PendingEscapeSchedulerFixture, duration_ms: u32) {
+    let response = fixture
+        .handler
+        .handle(Request::DisplayMessageExt(Box::new(
+            DisplayMessageExtRequest {
+                target: Some(Target::Pane(fixture.target.clone())),
+                print: false,
+                message: Some("ignore input".to_owned()),
+                target_client: Some(std::process::id().to_string()),
+                empty_target_context: false,
+                duration_ms: Some(rmux_proto::DisplayMessageDurationMillis::new(duration_ms)),
+                ignore_input: true,
+            },
+        )))
+        .await;
+    assert!(
+        matches!(response, Response::DisplayMessage(_)),
+        "{response:?}"
+    );
+}
+
+#[tokio::test]
+async fn ignored_display_message_expiry_flushes_a_lone_retained_csi() {
+    let mut fixture = PendingEscapeSchedulerFixture::start("display-ignore-expiry-lone-csi").await;
+    arm_ignored_display_message(&fixture, 40).await;
+    fixture.send(AttachMessage::Data(b"\x1b[".to_vec())).await;
+
+    let captured = fixture
+        .wait_for_capture(
+            |captured| captured == b"\x1b[",
+            "ignored CSI after message and escape expiry",
+        )
+        .await;
+    assert_eq!(captured, b"\x1b[");
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn ignored_display_message_keeps_csi_contiguous_across_expiry() {
+    let mut fixture =
+        PendingEscapeSchedulerFixture::start("display-ignore-expiry-completed-csi").await;
+    arm_ignored_display_message(&fixture, 40).await;
+    fixture.send(AttachMessage::Data(b"\x1b[".to_vec())).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    fixture.send(AttachMessage::Data(b"A".to_vec())).await;
+
+    let captured = fixture
+        .wait_for_capture(
+            |captured| matches!(captured, b"\x1b[A" | b"\x1bOA"),
+            "ignored CSI completed after message expiry",
+        )
+        .await;
+    assert!(
+        matches!(captured.as_slice(), b"\x1b[A" | b"\x1bOA"),
+        "the split Up key must remain one contiguous key in either cursor-key mode"
+    );
+    fixture.finish().await;
 }
 
 #[tokio::test]
@@ -1457,6 +1519,40 @@ async fn live_render_delta_uses_data_message_for_stateful_frames() {
 }
 
 #[tokio::test]
+async fn live_replaceable_repaint_above_payload_ceiling_uses_ordered_data_fragments() {
+    let alpha = SessionName::new("alpha").expect("valid session name");
+    let target = test_attach_target(&alpha, b"", None);
+    let mut target = open_attach_target(target, true).expect("open attach target");
+    let frame = PaneRenderDeltaFrame::new(vec![b'x'; DEFAULT_MAX_FRAME_LENGTH + 1], None);
+    let (stream, mut peer) = tokio::io::duplex(DEFAULT_MAX_FRAME_LENGTH + 64);
+    let stream = AttachTransport::from_io(stream);
+
+    super::emit_live_render_frame(&stream, &mut target, &frame, true)
+        .await
+        .expect("emit oversized live repaint");
+
+    let mut decoder = AttachFrameDecoder::new();
+    let mut messages = Vec::new();
+    let mut bytes = [0_u8; 8192];
+    while messages.len() < 2 {
+        let count = peer.read(&mut bytes).await.expect("read emitted frame");
+        assert!(count > 0, "attach stream closed before both fragments");
+        decoder.push_bytes(&bytes[..count]);
+        while let Some(message) = decoder.next_message().expect("decode emitted frame") {
+            messages.push(message);
+        }
+    }
+
+    assert_eq!(
+        messages,
+        vec![
+            AttachMessage::Data(vec![b'x'; DEFAULT_MAX_FRAME_LENGTH]),
+            AttachMessage::Data(vec![b'x']),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn pane_output_receiver_reports_lag_and_resumes_from_oldest_retained_event() {
     let sender = pane_output_channel_with_limits(1, 32);
     let mut receiver = sender.subscribe();
@@ -1684,6 +1780,7 @@ async fn forward_attach_emits_stop_sequence_when_processing_errors() {
         pane_output_start_sequence,
         render_frame: Vec::new(),
         outer_terminal,
+        client_title: None,
         cursor_style: 0,
         active_pane_geometry: PaneGeometry::new(0, 0, 80, 24),
         raw_passthrough: false,
@@ -1937,6 +2034,7 @@ fn test_attach_target_with_protocols(
             &OptionStore::default(),
             OuterTerminalContext::default(),
         ),
+        client_title: None,
         cursor_style: 0,
         active_pane_geometry: PaneGeometry::new(0, 0, 80, 24),
         raw_passthrough: kitty_graphics_passthrough || sixel_passthrough,
@@ -1982,12 +2080,39 @@ fn live_output_is_preserved_only_for_coalescible_same_source_refreshes() {
     assert!(!preserves_live_output(&current, &different_source));
 
     let non_coalescible_same_source =
-        test_attach_target_with_output(&session_name, b"BASE-D", None, shared_output, true);
+        test_attach_target_with_output(&session_name, b"BASE-D", None, shared_output.clone(), true);
     assert!(!non_coalescible_same_source.is_coalescible_render_refresh());
     assert!(!preserves_live_output(
         &current,
         &non_coalescible_same_source
     ));
+
+    // A frame carrying OSC 0 is kept out of the queue's replaceable slot, but
+    // it is still a re-render of the same pane: its buffered kitty/sixel
+    // passthroughs must survive. Coupling the two predicates would drop them on
+    // every title change (issue #182).
+    let mut title_carrying =
+        test_attach_target_with_output(&session_name, b"BASE-E", None, shared_output, true);
+    title_carrying.pane_master = None;
+    let terminal = OuterTerminal::resolve(
+        &OptionStore::new(),
+        OuterTerminalContext::from_pairs(&[("TERM", "tmux-256color")]),
+    );
+    title_carrying.client_title =
+        terminal.rendered_client_title(crate::outer_terminal::ClientTitleUpdate {
+            resolved: Some("LIVE-OUTPUT-TITLE"),
+            path: crate::outer_terminal::ClientPathUpdate::Unread,
+            previous: None,
+        });
+    assert!(
+        !title_carrying.is_coalescible_render_refresh(),
+        "a title-carrying frame must not be replaceable in the queue"
+    );
+    assert!(title_carrying.is_plain_render_refresh());
+    assert!(
+        preserves_live_output(&current, &title_carrying),
+        "a title-carrying refresh of the same pane must keep its live output"
+    );
 }
 
 #[test]
@@ -2537,6 +2662,68 @@ async fn read_attach_data_until(peer: &mut tokio::net::UnixStream, needle: &[u8]
 }
 
 #[tokio::test]
+async fn initial_attach_repaint_above_two_mib_uses_bounded_ordered_fragments() {
+    let handler = Arc::new(RequestHandler::new());
+    let session_name = SessionName::new("large-initial-repaint").expect("valid session name");
+    let repaint = (0..(2 * DEFAULT_MAX_FRAME_LENGTH + 17))
+        .map(|index| (index % 251) as u8)
+        .collect::<Vec<_>>();
+    let (stream, mut peer) = tokio::net::UnixStream::pair().expect("attach stream pair");
+    let (shutdown_tx, shutdown_rx) = watch::channel(());
+    let (_control_tx, control_rx) = mpsc::unbounded_channel();
+    let attach_task = tokio::spawn(forward_attach(
+        stream,
+        test_render_only_attach_target(&session_name, &repaint),
+        Vec::new(),
+        shutdown_rx,
+        control_rx,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicU64::new(0)),
+        LiveAttachInputContext::unregistered_for_test(handler, std::process::id()),
+        true,
+    ));
+
+    let mut decoder = AttachFrameDecoder::new();
+    let mut reconstructed = Vec::with_capacity(repaint.len());
+    let mut fragment_lengths = Vec::new();
+    let mut bytes = [0_u8; 64 * 1024];
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while reconstructed.len() < repaint.len() {
+            let count = peer.read(&mut bytes).await.expect("read initial repaint");
+            assert!(count > 0, "attach stream closed during initial repaint");
+            decoder.push_bytes(&bytes[..count]);
+            while let Some(message) = decoder.next_message().expect("decode initial repaint") {
+                let AttachMessage::Data(fragment) = message else {
+                    panic!("oversized initial repaint must use strict ordered data");
+                };
+                if fragment.len() == DEFAULT_MAX_FRAME_LENGTH || !fragment_lengths.is_empty() {
+                    fragment_lengths.push(fragment.len());
+                    reconstructed.extend_from_slice(&fragment);
+                }
+            }
+        }
+    })
+    .await
+    .expect("initial repaint timed out");
+
+    assert_eq!(
+        fragment_lengths,
+        vec![DEFAULT_MAX_FRAME_LENGTH, DEFAULT_MAX_FRAME_LENGTH, 17]
+    );
+    assert_eq!(reconstructed, repaint);
+
+    shutdown_tx.send(()).expect("request attach shutdown");
+    assert!(
+        attach_task
+            .await
+            .expect("attach task joins after shutdown")
+            .is_ok(),
+        "large initial repaint must not terminate the attach forwarder"
+    );
+}
+
+#[tokio::test]
 async fn forward_attach_exited_control_wins_over_closing_shutdown() {
     let handler = Arc::new(RequestHandler::new());
     let session_name = SessionName::new("alpha").expect("valid session name");
@@ -2586,6 +2773,195 @@ async fn forward_attach_exited_control_wins_over_closing_shutdown() {
     assert!(
         result.is_ok(),
         "forward_attach should exit cleanly: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn admitted_attach_input_batch_drains_after_shutdown_admission_closes() {
+    let handler = Arc::new(RequestHandler::new());
+    let pane_target =
+        create_attach_input_test_session(&handler, "attach-admitted-shutdown-drain").await;
+    let session_name = pane_target.session_name().clone();
+    let attach_pid = 912_051;
+    let (control_tx, control_rx) = mpsc::unbounded_channel();
+    handler
+        .register_attach(attach_pid, session_name.clone(), control_tx)
+        .await;
+    let live_input =
+        LiveAttachInputContext::current_for_test(Arc::clone(&handler), attach_pid).await;
+    let live_input_identity = live_input.identity;
+    let (stream, mut peer) = tokio::net::UnixStream::pair().expect("attach stream pair");
+    let (shutdown_tx, shutdown_rx) = watch::channel(());
+    let attach_task = tokio::spawn(forward_attach(
+        stream,
+        test_attach_target(&session_name, b"BASE-ADMITTED", None),
+        Vec::new(),
+        shutdown_rx,
+        control_rx,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicU64::new(0)),
+        live_input,
+        false,
+    ));
+    let _ = read_attach_data_until(&mut peer, b"BASE-ADMITTED").await;
+    let pause = install_live_attach_input_validation_pause(live_input_identity);
+
+    peer.write_all(
+        &encode_attach_message(&AttachMessage::Data(b"ADMITTED-BEFORE-CLOSE".to_vec()))
+            .expect("encode attach input"),
+    )
+    .await
+    .expect("write admitted attach input");
+    tokio::time::timeout(Duration::from_secs(2), pause.reached.notified())
+        .await
+        .expect("attach input reaches the post-admission pause");
+    assert!(
+        handler
+            .attached_input_capture_for_test(&pane_target)
+            .await
+            .expect("input capture remains installed")
+            .is_empty(),
+        "the deterministic pause must precede the first attach mutation"
+    );
+
+    handler.close_normal_request_admission();
+    assert!(
+        !handler.normal_drain_requests_quiesced(),
+        "the admitted attach mutation must remain counted while paused"
+    );
+    shutdown_tx.send_replace(());
+    pause.release.notify_one();
+
+    tokio::time::timeout(Duration::from_secs(2), attach_task)
+        .await
+        .expect("admitted attach batch drains before shutdown")
+        .expect("attach task join")
+        .expect("attach exits cleanly");
+    assert_eq!(
+        handler
+            .attached_input_capture_for_test(&pane_target)
+            .await
+            .expect("input capture remains installed"),
+        b"ADMITTED-BEFORE-CLOSE",
+        "a batch admitted before the shutdown barrier must drain to completion"
+    );
+    assert!(
+        handler.normal_drain_requests_quiesced(),
+        "the attach Drain admission must release after the batch completes"
+    );
+}
+
+#[tokio::test]
+async fn attach_input_ready_after_shutdown_admission_closes_is_rejected() {
+    let handler = Arc::new(RequestHandler::new());
+    let pane_target =
+        create_attach_input_test_session(&handler, "attach-rejected-after-shutdown").await;
+    let session_name = pane_target.session_name().clone();
+    let attach_pid = 912_052;
+    let (control_tx, control_rx) = mpsc::unbounded_channel();
+    handler
+        .register_attach(attach_pid, session_name.clone(), control_tx)
+        .await;
+    let live_input =
+        LiveAttachInputContext::current_for_test(Arc::clone(&handler), attach_pid).await;
+    let (stream, _peer) = tokio::net::UnixStream::pair().expect("attach stream pair");
+    let (_shutdown_tx, shutdown_rx) = watch::channel(());
+    handler.close_normal_request_admission();
+
+    let initial_socket_bytes =
+        encode_attach_message(&AttachMessage::Data(b"REJECTED-AFTER-CLOSE".to_vec()))
+            .expect("encode buffered attach input");
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        forward_attach(
+            stream,
+            test_attach_target(&session_name, b"BASE-REJECTED", None),
+            initial_socket_bytes,
+            shutdown_rx,
+            control_rx,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+            live_input,
+            false,
+        ),
+    )
+    .await
+    .expect("admission-closed attach exits promptly")
+    .expect("attach exits cleanly");
+
+    assert!(
+        handler
+            .attached_input_capture_for_test(&pane_target)
+            .await
+            .expect("input capture remains installed")
+            .is_empty(),
+        "buffered socket input must not begin after shutdown admission closes"
+    );
+}
+
+#[tokio::test]
+async fn closing_shutdown_discards_mutating_controls_but_finishes_terminal_exit() {
+    let handler = Arc::new(RequestHandler::new());
+    let session_name =
+        SessionName::new("attach-closing-shutdown-barrier").expect("valid session name");
+    let (stream, mut peer) = tokio::net::UnixStream::pair().expect("attach stream pair");
+    let (_shutdown_tx, shutdown_rx) = watch::channel(());
+    let (control_tx, control_rx) = mpsc::unbounded_channel();
+    let closing = Arc::new(AtomicBool::new(false));
+
+    let attach_task = tokio::spawn(forward_attach(
+        stream,
+        test_attach_target(&session_name, b"BASE-CLOSING", None),
+        Vec::new(),
+        shutdown_rx,
+        control_rx,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::clone(&closing),
+        Arc::new(AtomicU64::new(0)),
+        LiveAttachInputContext::unregistered_for_test(Arc::clone(&handler), 912_053),
+        false,
+    ));
+    let _ = read_attach_data_until(&mut peer, b"BASE-CLOSING").await;
+
+    closing.store(true, Ordering::SeqCst);
+    handler.close_normal_request_admission();
+    control_tx
+        .send(AttachControl::Suspend)
+        .expect("queue mutating attach control");
+    control_tx
+        .send(AttachControl::Exited)
+        .expect("queue terminal attach control");
+
+    tokio::time::timeout(Duration::from_secs(2), attach_task)
+        .await
+        .expect("closing attach finishes terminal transport state")
+        .expect("attach task join")
+        .expect("attach exits cleanly");
+
+    let mut wire = Vec::new();
+    peer.read_to_end(&mut wire)
+        .await
+        .expect("read completed attach transport");
+    let mut decoder = AttachFrameDecoder::new();
+    decoder.push_bytes(&wire);
+    let mut messages = Vec::new();
+    while let Some(message) = decoder.next_message().expect("decode attach frame") {
+        messages.push(message);
+    }
+    assert!(
+        !messages.contains(&AttachMessage::Suspend),
+        "shutdown must discard a queued mutating attach control"
+    );
+    assert!(
+        messages.iter().any(|message| match message {
+            AttachMessage::Data(bytes) | AttachMessage::Render(bytes) => bytes
+                .windows(b"[exited]\r\n".len())
+                .any(|window| window == b"[exited]\r\n"),
+            _ => false,
+        }),
+        "the non-mutating terminal control must still finish the exit banner"
     );
 }
 
@@ -3634,6 +4010,7 @@ async fn forward_attach_emits_overlay_control_frames() {
             &OptionStore::default(),
             OuterTerminalContext::default(),
         ),
+        client_title: None,
         cursor_style: 0,
         active_pane_geometry: PaneGeometry::new(0, 0, 80, 24),
         raw_passthrough: false,

@@ -44,8 +44,9 @@ use super::session_commands::{
     run_has_session, run_kill_session, run_list_sessions, run_new_session, run_rename_session,
 };
 use super::target_resolution::{
-    resolve_current_pane_target, resolve_current_session_target, resolve_pane_target_or_current,
-    resolve_pane_target_spec, resolve_select_layout_target_spec, resolve_window_target_or_current,
+    resolve_canfail_pane_target_spec, resolve_current_pane_target, resolve_current_session_target,
+    resolve_pane_target_or_current, resolve_pane_target_spec, resolve_select_layout_target_spec,
+    resolve_window_target_or_current,
 };
 use super::web_commands::run_web_share;
 use super::window_commands::{
@@ -54,8 +55,11 @@ use super::window_commands::{
     run_respawn_window, run_rotate_window, run_select_window, run_swap_window, run_unlink_window,
 };
 use super::{connect_with_startserver, ExitFailure, StartupOptions};
-use crate::cli_args::{Command, NewSessionArgs, SetOptionCommandKind, ShowOptionsCommandKind};
+use crate::cli_args::{
+    Command, NewSessionArgs, SelectLayoutMode, SetOptionCommandKind, ShowOptionsCommandKind,
+};
 use crate::cli_response::tmux_cli_error_message;
+use crate::empty_server_lifecycle::shutdown_started_empty_server_at;
 use crate::tmux_error_surface::source_file_error_uses_stdout;
 
 pub(super) fn default_client_command() -> Command {
@@ -97,15 +101,14 @@ pub(super) fn dispatch_command_queue(
             .all(command_allows_detached_connection_reuse);
     if can_reuse_connection {
         return with_command_connection_cache(socket_path, || {
-            dispatch_commands(commands, socket_path, startup, client_terminal)
+            dispatch_commands(commands, startup, client_terminal)
         });
     }
-    dispatch_commands(commands, socket_path, startup, client_terminal)
+    dispatch_commands(commands, startup, client_terminal)
 }
 
 fn dispatch_commands(
     commands: Vec<Command>,
-    socket_path: &Path,
     startup: StartupOptions,
     client_terminal: ClientTerminalContext,
 ) -> Result<i32, ExitFailure> {
@@ -116,7 +119,16 @@ fn dispatch_commands(
         .count()
         > 1;
     let mut queued_attach_session = None::<QueuedAttachSession>;
+    let queue_includes_start_server = commands
+        .iter()
+        .any(|command| matches!(command, Command::StartServer(_)));
     for (index, command) in commands.iter().cloned().enumerate() {
+        // A queued command may auto-start the daemon on a different endpoint
+        // than the one resolved at process start (Windows rotates a stale
+        // managed generation), so every later command follows the daemon the
+        // queue is actually talking to.
+        let current_socket_path = startup.socket_path();
+        let socket_path = current_socket_path.as_path();
         let command_is_detach_client = matches!(&command, Command::DetachClient(_));
         let command_is_kill_server = matches!(&command, Command::KillServer);
         let queue_attach_sequence = queued_commands
@@ -170,6 +182,10 @@ fn dispatch_commands(
         if attach_exit_code != 0 {
             exit_code = attach_exit_code;
         }
+    }
+    if queue_includes_start_server {
+        shutdown_started_empty_server_at(&startup.socket_path(), startup.endpoint.provenance())
+            .map_err(|error| ExitFailure::new(1, error.to_string()))?;
     }
     Ok(exit_code)
 }
@@ -359,7 +375,32 @@ fn dispatch(
             })
         }
         Command::SelectLayout(args) => {
-            if args.spread {
+            let mode = args.mode();
+            if mode == Some(SelectLayoutMode::Next) {
+                return run_command_resolved(socket_path, "select-layout", move |connection| {
+                    let target = resolve_window_target_or_current(
+                        connection,
+                        args.target.as_ref(),
+                        "select-layout",
+                    )?;
+                    connection
+                        .next_layout(target)
+                        .map_err(ExitFailure::from_client)
+                });
+            }
+            if mode == Some(SelectLayoutMode::Previous) {
+                return run_command_resolved(socket_path, "select-layout", move |connection| {
+                    let target = resolve_window_target_or_current(
+                        connection,
+                        args.target.as_ref(),
+                        "select-layout",
+                    )?;
+                    connection
+                        .previous_layout(target)
+                        .map_err(ExitFailure::from_client)
+                });
+            }
+            if mode == Some(SelectLayoutMode::Spread) {
                 return run_command_resolved(socket_path, "select-layout", move |connection| {
                     let target = match args.target.as_ref() {
                         Some(target) => resolve_select_layout_target_spec(connection, target)?,
@@ -372,31 +413,7 @@ fn dispatch(
                         .map_err(ExitFailure::from_client)
                 });
             }
-            if args.next {
-                return run_command_resolved(socket_path, "select-layout", move |connection| {
-                    let target = resolve_window_target_or_current(
-                        connection,
-                        args.target.as_ref(),
-                        "select-layout",
-                    )?;
-                    connection
-                        .next_layout(target)
-                        .map_err(ExitFailure::from_client)
-                });
-            }
-            if args.previous {
-                return run_command_resolved(socket_path, "select-layout", move |connection| {
-                    let target = resolve_window_target_or_current(
-                        connection,
-                        args.target.as_ref(),
-                        "select-layout",
-                    )?;
-                    connection
-                        .previous_layout(target)
-                        .map_err(ExitFailure::from_client)
-                });
-            }
-            if args.old {
+            if mode == Some(SelectLayoutMode::Old) && args.layout.is_none() {
                 return run_command_resolved(socket_path, "select-layout", move |connection| {
                     let target = match args.target.as_ref() {
                         Some(target) => resolve_select_layout_target_spec(connection, target)?,
@@ -420,6 +437,11 @@ fn dispatch(
                     ),
                 };
                 let layout = args.layout.as_ref().expect("handled no-op layout");
+                if mode == Some(SelectLayoutMode::Old) {
+                    return connection
+                        .select_custom_layout(target, layout.clone())
+                        .map_err(ExitFailure::from_client);
+                }
                 match layout.parse::<LayoutName>() {
                     Ok(parsed) => connection
                         .select_layout(target, parsed)
@@ -671,7 +693,7 @@ fn dispatch(
             let (command, arguments) =
                 run_shell_command_and_arguments(args.command, args.as_commands)?;
             run_command_resolved(socket_path, "run-shell", move |connection| {
-                let target = resolve_run_shell_target(connection, args.target.as_ref())?;
+                let target = resolve_canfail_pane_target(connection, args.target.as_ref())?;
                 connection
                     .run_shell(
                         command,
@@ -728,7 +750,7 @@ fn run_shell_foreground(
     let (command, arguments) = run_shell_command_and_arguments(args.command, args.as_commands)?;
     let mut connection = connect(socket_path)
         .map_err(|error| ExitFailure::from_client_connect(socket_path, error))?;
-    let target = resolve_run_shell_target(&mut connection, args.target.as_ref())?;
+    let target = resolve_canfail_pane_target(&mut connection, args.target.as_ref())?;
     let response = connection
         .run_shell(
             command,
@@ -767,15 +789,12 @@ fn run_shell_command_and_arguments(
     Ok((shell_command, command.collect()))
 }
 
-fn resolve_run_shell_target(
+fn resolve_canfail_pane_target(
     connection: &mut rmux_client::Connection,
     target: Option<&crate::cli_args::TargetSpec>,
 ) -> Result<Option<rmux_proto::PaneTarget>, ExitFailure> {
     match target {
-        Some(target) => match resolve_pane_target_spec(connection, target) {
-            Ok(target) => Ok(Some(target)),
-            Err(_) => Ok(None),
-        },
+        Some(target) => resolve_canfail_pane_target_spec(connection, target),
         None => Ok(None),
     }
 }
@@ -878,7 +897,7 @@ fn run_source_file(
 
     let mut connection = connect_with_startserver(socket_path, startup)?;
     let target = match args.target.as_ref() {
-        Some(target) => Some(resolve_pane_target_spec(&mut connection, target)?),
+        Some(target) => resolve_canfail_pane_target_spec(&mut connection, target)?,
         None => inherited_pane_target(&mut connection, socket_path)?,
     };
     let response = connection

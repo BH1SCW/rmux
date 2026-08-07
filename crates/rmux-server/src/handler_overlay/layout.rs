@@ -179,7 +179,7 @@ pub(super) fn overlay_position_context(
         .unwrap_or_else(|| session.window());
     let pane = pane_geometry_for_target(session, target)
         .or_else(|| window.active_pane().map(|pane| pane.geometry()));
-    let status_layout = status_line_layout(session, &state.options, 0, None);
+    let status_layout = status_line_layout(session, &state.options, 0, None, Some(state));
     OverlayPositionContext {
         client_size,
         pane,
@@ -247,14 +247,14 @@ fn overlay_status_at(
 
     match options.resolve(Some(session.name()), OptionName::StatusPosition) {
         Some("top") => Some(0),
-        _ => Some(session.window().size().rows.saturating_sub(status_lines)),
+        _ => Some(session.terminal_size().rows.saturating_sub(status_lines)),
     }
 }
 
 fn overlay_status_lines(session: &rmux_core::Session, options: &rmux_core::OptionStore) -> u16 {
     status_line_count(
         options.resolve(Some(session.name()), OptionName::Status),
-        session.window().size().rows,
+        session.terminal_size().rows,
     )
 }
 

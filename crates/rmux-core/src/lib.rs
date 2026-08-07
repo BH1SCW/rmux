@@ -52,7 +52,7 @@ pub use buffers::{BufferStore, BufferView, RenameBufferOutcome, SetBufferOutcome
 pub use dec_modes::{render_dec_modes, render_dec_modes_for_snapshot};
 pub use environment::{EnvironmentStore, ShowEnvironmentEntry, ENVIRON_HIDDEN};
 pub use formats::format_skip_delimiter;
-pub use grid::GridRenderOptions;
+pub use grid::{GridRenderOptions, RenderedLineSpan};
 pub use hooks::{
     hook_explicit_scope_for_target, hook_global_root, hook_natural_scope_for_session_target,
     hook_natural_scope_for_target, validate_hook_registration, validate_hook_scope,
@@ -80,21 +80,24 @@ pub use options::{
     OptionStore, ShowOptionsMode,
 };
 pub use pane::{Pane, PaneGeometry};
-pub use screen::{Screen, ScreenCellRef, ScreenCellView, ScreenLineView};
+pub use screen::{
+    RecoveryRow, RecoveryRowRenderer, Screen, ScreenCellRef, ScreenCellView, ScreenLineView,
+};
 pub use session::{
     BreakPaneOptions, KillPaneOutcome, PaneJoinOptions, PaneSwapOptions, Session,
-    SessionPaneTarget, SessionStore,
+    SessionPaneTarget, SessionRecency, SessionStore,
 };
 pub use style::{
     colour_to_string, parse_colour, style_parse, style_tostring, ColourParseError, Style,
     StyleAlign, StyleCell, StyleDefaultType, StyleList, StyleParseError, StyleRange, StyleWidth,
 };
 pub use target_find::{
-    command_target_metadata, CommandTargetMetadata, CommandTargetSpec, TargetFindContext,
-    TargetFindFlags, TargetFindType, UnresolvedTarget,
+    command_target_metadata, CommandTargetMetadata, CommandTargetSpec,
+    MissingCurrentTargetFallback, TargetFindContext, TargetFindFlags, TargetFindType,
+    UnresolvedTarget,
 };
 pub use terminal_passthrough::{
-    TerminalPaletteIndex, TerminalPassthrough, TerminalPassthroughKind,
+    TerminalClipboardQuery, TerminalPaletteIndex, TerminalPassthrough, TerminalPassthroughKind,
 };
 pub use terminal_screen::TerminalScreen;
 pub use terminal_sequences::{alternate_screen_enter_sequence, alternate_screen_exit_sequence};
@@ -102,8 +105,8 @@ pub use transcript::{ScreenCaptureRange, Transcript};
 pub use utf8::{text_width, truncate_right_to_width, truncate_to_width, Utf8Config};
 pub use vis::encode_paste_bytes;
 pub use window::{
-    AlertFlags, Window, WINDOW_ACTIVITY, WINDOW_ALERTFLAGS, WINDOW_BELL, WINDOW_SILENCE,
-    WINLINK_ACTIVITY, WINLINK_ALERTFLAGS, WINLINK_BELL, WINLINK_SILENCE,
+    AlertFlags, Window, WindowPaneActivity, WINDOW_ACTIVITY, WINDOW_ALERTFLAGS, WINDOW_BELL,
+    WINDOW_SILENCE, WINLINK_ACTIVITY, WINLINK_ALERTFLAGS, WINLINK_BELL, WINLINK_SILENCE,
 };
 
 /// Returns whether `text` matches the tmux-style glob `pattern`.

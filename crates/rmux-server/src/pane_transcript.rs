@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 use crate::clock_mode::{ClockModeState, CLOCK_MODE_NAME};
 use crate::copy_mode::{CopyModeRenderSnapshot, CopyModeState, CopyModeSummary};
 use rmux_core::{
-    style::Style, GridRenderOptions, Screen, ScreenCaptureRange, TerminalPaletteIndex,
-    TerminalPassthrough, TerminalScreen, Utf8Config,
+    input::OscColourSlot, style::Style, GridRenderOptions, Screen, ScreenCaptureRange,
+    TerminalPaletteIndex, TerminalPassthrough, TerminalScreen, Utf8Config,
 };
 use rmux_proto::TerminalSize;
 
@@ -22,12 +22,30 @@ pub(crate) const PANE_INPUT_GROUND_TIMEOUT: Duration = Duration::from_secs(5);
 enum PaneModeState {
     Copy(Box<CopyModeState>),
     Clock(ClockModeState),
-    ModeTree(&'static str),
+    ModeTree {
+        name: &'static str,
+        previous: Option<Box<PaneModeState>>,
+    },
+}
+
+impl PaneModeState {
+    fn resize(&mut self, size: TerminalSize) {
+        match self {
+            Self::Copy(copy_mode) => copy_mode.resize(size),
+            Self::ModeTree { previous, .. } => {
+                if let Some(previous) = previous.as_mut() {
+                    previous.resize(size);
+                }
+            }
+            Self::Clock(_) => {}
+        }
+    }
 }
 
 pub(crate) struct PaneTranscript {
     terminal: TerminalScreen,
     mode: Option<PaneModeState>,
+    mode_revision: u64,
     output_sequence: u64,
     next_clock_generation: u64,
     ground_timer_started_at: Option<Instant>,
@@ -48,10 +66,16 @@ pub(crate) struct PaneAppendResult {
     pub(crate) bell_count: u64,
     pub(crate) title_changed: bool,
     pub(crate) title_change: Option<(String, String)>,
+    /// The pane reported a different OSC 7 working directory. It reaches the
+    /// outer terminal only through a client re-render, exactly like the title
+    /// (issue #182).
+    pub(crate) path_changed: bool,
     pub(crate) passthroughs: Vec<TerminalPassthrough>,
     pub(crate) dropped_passthrough_count: u64,
     pub(crate) replies: Vec<u8>,
     pub(crate) ground_timer: Option<PaneGroundTimer>,
+    pub(crate) alternate_mode_changed: bool,
+    pub(crate) recovery_rebase_required: bool,
 }
 
 pub(crate) struct PaneTranscriptRenderState {
@@ -83,6 +107,7 @@ impl PaneTranscript {
         Self {
             terminal: TerminalScreen::new(size, limit),
             mode: None,
+            mode_revision: 0,
             output_sequence: 0,
             next_clock_generation: 1,
             ground_timer_started_at: None,
@@ -112,14 +137,19 @@ impl PaneTranscript {
 
     pub(crate) fn append_bytes_with_effects(&mut self, bytes: &[u8]) -> PaneAppendResult {
         let now = Instant::now();
-        self.expire_ground_timer_if_due(now);
+        let ground_timer_expired = self.expire_ground_timer_if_due(now);
         if !bytes.is_empty() {
             self.output_sequence = self.output_sequence.saturating_add(1);
         }
         let title_before = self.terminal.screen().title().to_owned();
+        let path_before = self.terminal.screen().path().to_owned();
+        let alternate_before = self.terminal.screen().is_alternate();
         self.terminal.feed(bytes);
+        let recovery_rebase_required =
+            ground_timer_expired || self.terminal.take_recovery_rebase_required();
         let title_after = self.terminal.screen().title().to_owned();
         let title_changed = title_after != title_before;
+        let path_changed = self.terminal.screen().path() != path_before;
         let passthroughs = self.terminal.take_terminal_passthrough();
         self.pending_palette_queries.register(&passthroughs, now);
         let dropped_passthrough_count = self.terminal.take_terminal_passthrough_dropped_count();
@@ -129,10 +159,13 @@ impl PaneTranscript {
             bell_count: self.terminal.screen_mut().take_bell_count(),
             title_changed,
             title_change: title_changed.then_some((title_before, title_after)),
+            path_changed,
             passthroughs,
             dropped_passthrough_count,
             replies,
             ground_timer,
+            alternate_mode_changed: self.terminal.screen().is_alternate() != alternate_before,
+            recovery_rebase_required,
         }
     }
 
@@ -204,6 +237,13 @@ impl PaneTranscript {
             return false;
         }
         self.expire_ground_timer_now()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn make_ground_timer_due_for_test(&mut self) {
+        if self.ground_timer_started_at.is_some() {
+            self.ground_timer_started_at = Some(Instant::now() - PANE_INPUT_GROUND_TIMEOUT);
+        }
     }
 
     pub(crate) fn reset_terminal_state(&mut self) {
@@ -336,7 +376,7 @@ impl PaneTranscript {
             Some(PaneModeState::Copy(mode)) => {
                 Some(mode.render_screen().capture_transcript(range, options))
             }
-            Some(PaneModeState::Clock(_) | PaneModeState::ModeTree(_)) | None => None,
+            Some(PaneModeState::Clock(_) | PaneModeState::ModeTree { .. }) | None => None,
         }
     }
 
@@ -348,12 +388,44 @@ impl PaneTranscript {
             Some(PaneModeState::Copy(mode)) => {
                 Some(mode.render_screen().capture_line_format_flags(range))
             }
-            Some(PaneModeState::Clock(_) | PaneModeState::ModeTree(_)) | None => None,
+            Some(PaneModeState::Clock(_) | PaneModeState::ModeTree { .. }) | None => None,
         }
     }
 
     pub(crate) fn pending_bytes(&self) -> Vec<u8> {
         self.terminal.pending_bytes()
+    }
+
+    pub(crate) fn pending_bytes_ref(&self) -> &[u8] {
+        self.terminal.pending_bytes_ref()
+    }
+
+    pub(crate) fn active_cell_state_ansi_bounded(
+        &self,
+        max_hyperlink_bytes: usize,
+    ) -> (Vec<u8>, bool) {
+        self.terminal
+            .active_cell_state_ansi_bounded(max_hyperlink_bytes)
+    }
+
+    pub(crate) fn saved_cell_state_ansi_bounded(
+        &self,
+        max_hyperlink_bytes: usize,
+    ) -> (Vec<u8>, bool) {
+        self.terminal
+            .saved_cell_state_ansi_bounded(max_hyperlink_bytes)
+    }
+
+    pub(crate) fn saved_cursor_state(&self) -> (u32, u32, bool) {
+        self.terminal.saved_cursor_state()
+    }
+
+    pub(crate) fn recovery_parser_state_ansi(&self) -> Vec<u8> {
+        self.terminal.recovery_parser_state_ansi()
+    }
+
+    pub(crate) fn dynamic_colour(&self, slot: OscColourSlot) -> Option<&str> {
+        self.terminal.dynamic_colour(slot)
     }
 
     pub(crate) fn clear_history(&mut self, reset_hyperlinks: bool) {
@@ -406,8 +478,8 @@ impl PaneTranscript {
 
     pub(crate) fn resize(&mut self, size: TerminalSize) {
         self.terminal.resize(size);
-        if let Some(PaneModeState::Copy(copy_mode)) = &mut self.mode {
-            copy_mode.resize(size);
+        if let Some(mode) = self.mode.as_mut() {
+            mode.resize(size);
         }
     }
 
@@ -422,19 +494,20 @@ impl PaneTranscript {
     pub(crate) fn copy_mode_state(&self) -> Option<&CopyModeState> {
         match &self.mode {
             Some(PaneModeState::Copy(mode)) => Some(mode.as_ref()),
-            Some(PaneModeState::Clock(_) | PaneModeState::ModeTree(_)) | None => None,
+            Some(PaneModeState::Clock(_) | PaneModeState::ModeTree { .. }) | None => None,
         }
     }
 
     pub(crate) fn copy_mode_state_mut(&mut self) -> Option<&mut CopyModeState> {
         match &mut self.mode {
             Some(PaneModeState::Copy(mode)) => Some(mode.as_mut()),
-            Some(PaneModeState::Clock(_) | PaneModeState::ModeTree(_)) | None => None,
+            Some(PaneModeState::Clock(_) | PaneModeState::ModeTree { .. }) | None => None,
         }
     }
 
     pub(crate) fn set_copy_mode_state(&mut self, state: Option<CopyModeState>) {
         self.mode = state.map(Box::new).map(PaneModeState::Copy);
+        self.bump_mode_revision();
     }
 
     pub(crate) fn copy_mode_summary(&self) -> Option<CopyModeSummary> {
@@ -446,16 +519,66 @@ impl PaneTranscript {
     }
 
     pub(crate) fn copy_mode_render_snapshot(&self) -> Option<CopyModeRenderSnapshot> {
-        self.copy_mode_state().map(CopyModeState::render_snapshot)
+        self.copy_mode_state().map(|mode| {
+            let mut snapshot = mode.render_snapshot();
+            // tmux suppresses pane scrollbars from the live base screen's
+            // alternate-screen state, even while copy-mode renders its own
+            // backing snapshot.
+            snapshot.alternate_on = self.terminal.screen().is_alternate();
+            snapshot
+        })
+    }
+
+    #[cfg(feature = "web")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn copy_mode_render_snapshot_bounded(
+        &self,
+        max_string_bytes: usize,
+        max_title_stack_bytes: usize,
+        max_hyperlink_entry_bytes: usize,
+        max_hyperlink_total_bytes: usize,
+    ) -> Option<CopyModeRenderSnapshot> {
+        self.copy_mode_state().map(|mode| {
+            let mut snapshot = mode.render_snapshot_bounded(
+                max_string_bytes,
+                max_title_stack_bytes,
+                max_hyperlink_entry_bytes,
+                max_hyperlink_total_bytes,
+            );
+            snapshot.alternate_on = self.terminal.screen().is_alternate();
+            snapshot
+        })
+    }
+
+    /// Reports whether the copy-mode backing screen's metadata fits the
+    /// bounded Web recovery budgets, or `None` when the pane is not in copy
+    /// mode.
+    #[cfg(feature = "web")]
+    pub(crate) fn copy_mode_recovery_metadata_fits(
+        &self,
+        max_string_bytes: usize,
+        max_title_stack_bytes: usize,
+        max_hyperlink_entry_bytes: usize,
+        max_hyperlink_total_bytes: usize,
+    ) -> Option<bool> {
+        self.copy_mode_state().map(|mode| {
+            mode.recovery_metadata_fits(
+                max_string_bytes,
+                max_title_stack_bytes,
+                max_hyperlink_entry_bytes,
+                max_hyperlink_total_bytes,
+            )
+        })
     }
 
     pub(crate) fn clear_copy_mode(&mut self) -> bool {
         match self.mode {
             Some(PaneModeState::Copy(_)) => {
                 self.mode = None;
+                self.bump_mode_revision();
                 true
             }
-            Some(PaneModeState::Clock(_) | PaneModeState::ModeTree(_)) | None => false,
+            Some(PaneModeState::Clock(_) | PaneModeState::ModeTree { .. }) | None => false,
         }
     }
 
@@ -463,13 +586,14 @@ impl PaneTranscript {
         let generation = self.next_clock_generation;
         self.next_clock_generation = self.next_clock_generation.saturating_add(1);
         self.mode = Some(PaneModeState::Clock(ClockModeState::new(generation)));
+        self.bump_mode_revision();
         generation
     }
 
     pub(crate) fn clock_mode_generation(&self) -> Option<u64> {
         match self.mode {
             Some(PaneModeState::Clock(mode)) => Some(mode.generation()),
-            Some(PaneModeState::Copy(_) | PaneModeState::ModeTree(_)) | None => None,
+            Some(PaneModeState::Copy(_) | PaneModeState::ModeTree { .. }) | None => None,
         }
     }
 
@@ -477,30 +601,56 @@ impl PaneTranscript {
         match self.mode {
             Some(PaneModeState::Clock(_)) => {
                 self.mode = None;
+                self.bump_mode_revision();
                 true
             }
-            Some(PaneModeState::Copy(_) | PaneModeState::ModeTree(_)) | None => false,
+            Some(PaneModeState::Copy(_) | PaneModeState::ModeTree { .. }) | None => false,
         }
     }
 
     pub(crate) fn enter_mode_tree(&mut self, mode_name: &'static str) -> bool {
-        let changed = self.pane_mode_name() != Some(mode_name);
-        self.mode = Some(PaneModeState::ModeTree(mode_name));
-        changed
+        if matches!(
+            self.mode.as_ref(),
+            Some(PaneModeState::ModeTree { name, .. }) if *name == mode_name
+        ) {
+            return false;
+        }
+        let previous = match self.mode.take() {
+            Some(PaneModeState::ModeTree { previous, .. }) => previous,
+            previous => previous.map(Box::new),
+        };
+        self.mode = Some(PaneModeState::ModeTree {
+            name: mode_name,
+            previous,
+        });
+        self.bump_mode_revision();
+        true
     }
 
     pub(crate) fn clear_mode_tree(&mut self) -> bool {
-        match self.mode {
-            Some(PaneModeState::ModeTree(_)) => {
-                self.mode = None;
+        match self.mode.take() {
+            Some(PaneModeState::ModeTree { previous, .. }) => {
+                self.mode = previous.map(|previous| *previous);
+                self.bump_mode_revision();
                 true
             }
-            Some(PaneModeState::Copy(_) | PaneModeState::Clock(_)) | None => false,
+            mode @ (Some(PaneModeState::Copy(_) | PaneModeState::Clock(_)) | None) => {
+                self.mode = mode;
+                false
+            }
         }
     }
 
     pub(crate) fn pane_in_mode(&self) -> bool {
         self.mode.is_some()
+    }
+
+    pub(crate) const fn pane_mode_revision(&self) -> u64 {
+        self.mode_revision
+    }
+
+    fn bump_mode_revision(&mut self) {
+        self.mode_revision = self.mode_revision.saturating_add(1);
     }
 
     pub(crate) fn pane_mode_name(&self) -> Option<&'static str> {
@@ -511,21 +661,13 @@ impl PaneTranscript {
                 "copy-mode"
             }),
             Some(PaneModeState::Clock(_)) => Some(CLOCK_MODE_NAME),
-            Some(PaneModeState::ModeTree(mode_name)) => Some(mode_name),
+            Some(PaneModeState::ModeTree { name, .. }) => Some(*name),
             None => None,
         }
     }
 
     pub(crate) fn mode(&self) -> u32 {
         self.terminal.screen().mode()
-    }
-
-    pub(crate) fn cursor_style(&self) -> u32 {
-        self.terminal.screen().cursor_style()
-    }
-
-    pub(crate) fn cursor_position(&self) -> (u32, u32) {
-        self.terminal.screen().cursor_position()
     }
 
     pub(crate) fn is_alternate(&self) -> bool {
@@ -541,10 +683,6 @@ impl PaneTranscript {
         let new_title = title.into();
         self.terminal.screen_mut().set_title(new_title.clone());
         (old_title != new_title).then_some((old_title, new_title))
-    }
-
-    pub(crate) fn path(&self) -> &str {
-        self.terminal.screen().path()
     }
 
     fn absolute_line_matches(&self, absolute_y: usize, submitted_text: &str) -> bool {
@@ -682,6 +820,33 @@ mod tests {
         )
         .expect("capture is utf8");
         assert!(!capture.contains("Gf=100"));
+    }
+
+    #[test]
+    fn append_reports_rep_that_crosses_an_output_boundary() {
+        let mut transcript = transcript(8, 2, 10);
+        assert!(
+            !transcript
+                .append_bytes_with_effects("界".as_bytes())
+                .recovery_rebase_required
+        );
+
+        let result = transcript.append_bytes_with_effects(b"\x1b[2b");
+
+        assert!(result.recovery_rebase_required);
+        assert_eq!(
+            transcript.capture_main(ScreenCaptureRange::default(), GridRenderOptions::default()),
+            "界界界\n\n".as_bytes()
+        );
+    }
+
+    #[test]
+    fn append_keeps_same_boundary_rep_raw_replayable() {
+        let mut transcript = transcript(8, 2, 10);
+
+        let result = transcript.append_bytes_with_effects(b"X\x1b[2b");
+
+        assert!(!result.recovery_rebase_required);
     }
 
     #[test]
@@ -963,8 +1128,8 @@ mod tests {
     fn alternate_screen_keeps_saved_visible_grid() {
         let mut transcript = transcript(8, 2, 10);
         transcript.append_bytes(b"main\n");
-        transcript.append_bytes(b"\x1b[?1049h");
-        transcript.append_bytes(b"alt\n");
+        let entered = transcript.append_bytes_with_effects(b"\x1b[?1049h");
+        let unchanged = transcript.append_bytes_with_effects(b"alt\n");
 
         let capture = String::from_utf8(
             transcript
@@ -972,8 +1137,14 @@ mod tests {
                 .expect("alternate capture exists"),
         )
         .expect("utf8");
+        assert!(entered.alternate_mode_changed);
+        assert!(!unchanged.alternate_mode_changed);
         assert!(capture.contains("main"));
         assert!(!capture.contains("alt"));
+
+        let exited = transcript.append_bytes_with_effects(b"\x1b[?1049l");
+        assert!(exited.alternate_mode_changed);
+        assert!(!transcript.is_alternate());
     }
 
     #[test]

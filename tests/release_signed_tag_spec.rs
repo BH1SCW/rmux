@@ -313,6 +313,11 @@ fn write_github_tag_fixture(fixture: &Fixture, message: &Path) -> (PathBuf, Path
         String::from_utf8(raw.stdout[..marker_index].to_vec()).expect("signature payload UTF-8");
     let signature =
         String::from_utf8(raw.stdout[marker_index..].to_vec()).expect("signature envelope UTF-8");
+    let github_message = format!(
+        "{}{}",
+        fs::read_to_string(message).expect("read canonical message"),
+        signature
+    );
     let ref_json = fixture.root.join("ref.json");
     let tag_json = fixture.root.join("tag.json");
     fs::write(
@@ -329,7 +334,7 @@ fn write_github_tag_fixture(fixture: &Fixture, message: &Path) -> (PathBuf, Path
         serde_json::to_vec(&serde_json::json!({
             "sha": tag_sha,
             "tag": "v0.9.1",
-            "message": fs::read_to_string(message).expect("read canonical message"),
+            "message": github_message,
             "object": {
                 "type": "commit",
                 "sha": fixture.source_sha,
@@ -392,14 +397,14 @@ fn verifier_requires_exact_allowlisted_ssh_signature_and_identity() {
     verify_args[run_index + 1] = original;
 
     let lightweight = run(Command::new("git")
-        .args(["tag", "v0.9.2", &fixture.source_sha])
+        .args(["tag", "v0.10.0", &fixture.source_sha])
         .current_dir(&fixture.repository));
     assert!(lightweight.status.success());
     let ref_index = verify_args
         .iter()
         .position(|value| value == "--release-ref")
         .expect("release ref argument");
-    verify_args[ref_index + 1] = "v0.9.2".to_owned();
+    verify_args[ref_index + 1] = "v0.10.0".to_owned();
     let not_annotated = run(Command::new(&verifier).args(&verify_args));
     assert!(!not_annotated.status.success());
     assert!(stderr(&not_annotated).contains("annotated tag object"));
@@ -566,7 +571,21 @@ fn tag_driver_is_local_only_in_dry_run_and_fails_without_app_authority() {
     );
 
     args.retain(|value| value != "--dry-run");
-    let no_app = run(Command::new(&driver).args(&args));
+    let authority_bin = fixture.root.join("authority-bin");
+    fs::create_dir_all(&authority_bin).expect("create authority bin");
+    let inert_gh = authority_bin.join("gh");
+    fs::write(&inert_gh, "#!/bin/sh\nexit 99\n").expect("write inert gh");
+    make_executable(&inert_gh);
+    let authority_path = format!(
+        "{}:{}",
+        authority_bin.display(),
+        std::env::var("PATH").expect("PATH")
+    );
+    let no_app = run(Command::new(&driver)
+        .args(&args)
+        .env("PATH", authority_path)
+        .env_remove("RMUX_RELEASE_APP_ID")
+        .env_remove("RMUX_RELEASE_APP_TOKEN"));
     assert!(!no_app.status.success());
     assert!(stderr(&no_app).contains("RMUX_RELEASE_APP_ID"));
 
@@ -600,6 +619,17 @@ if [[ ! -f $body ]]; then
   printf 'HTTP/2.0 404 Not Found\nContent-Type: application/json\n\n{}\n'
   exit 1
 fi
+if [[ $endpoint == */git/ref/tags/v0.9.1 && ${FAKE_REF_VISIBILITY_MISSES:-0} -gt 0 ]]; then
+  seen=0
+  if [[ -f $FAKE_VISIBILITY_STATE ]]; then
+    read -r seen < "$FAKE_VISIBILITY_STATE"
+  fi
+  if (( seen < FAKE_REF_VISIBILITY_MISSES )); then
+    printf '%s\n' "$((seen + 1))" > "$FAKE_VISIBILITY_STATE"
+    printf 'HTTP/2.0 404 Not Found\nContent-Type: application/json\n\n{}\n'
+    exit 1
+  fi
+fi
 printf 'HTTP/2.0 200 OK\nContent-Type: application/json\n\n'
 cat "$body"
 "#,
@@ -629,7 +659,7 @@ headers, message = payload.split("\n\n", 1)
 header = dict(line.split(" ", 1) for line in headers.splitlines()[:3])
 ref = {"ref": "refs/tags/v0.9.1", "object": {"type": "tag", "sha": sys.argv[2]}}
 tag = {
-    "sha": sys.argv[2], "tag": "v0.9.1", "message": message,
+    "sha": sys.argv[2], "tag": "v0.9.1", "message": message + signature,
     "object": {"type": "commit", "sha": header["object"]},
     "verification": {
         "verified": sys.argv[5] == "true", "reason": "valid" if sys.argv[5] == "true" else "unknown_key",
@@ -639,6 +669,9 @@ tag = {
 Path(sys.argv[3]).write_text(json.dumps(ref), encoding="utf-8")
 Path(sys.argv[4]).write_text(json.dumps(tag), encoding="utf-8")
 PY
+  printf 'To https://github.com/Helvesec/rmux.git\n'
+  printf '*\trefs/tags/v0.9.1:refs/tags/v0.9.1\t[new tag]\n'
+  printf 'Done\n'
   exit 0
 fi
 exec "$REAL_GIT" "$@"
@@ -655,7 +688,8 @@ exec "$REAL_GIT" "$@"
         .expect("git path UTF-8")
         .trim()
         .to_owned();
-    let invoke_created = |verified: &str| {
+    let visibility_state = fixture.root.join("ref-visibility-count");
+    let invoke_created = |verified: &str, visibility_misses: &str| {
         run(Command::new(&driver)
             .args(&args)
             .env("PATH", &path)
@@ -663,15 +697,17 @@ exec "$REAL_GIT" "$@"
             .env("FAKE_REF_JSON", &ref_json)
             .env("FAKE_TAG_JSON", &tag_json)
             .env("FAKE_GITHUB_VERIFIED", verified)
+            .env("FAKE_REF_VISIBILITY_MISSES", visibility_misses)
+            .env("FAKE_VISIBILITY_STATE", &visibility_state)
             .env("RMUX_RELEASE_APP_ID", "4339867")
             .env("RMUX_RELEASE_APP_TOKEN", "fixture-installation-token"))
     };
-    let unverified = invoke_created("false");
+    let unverified = invoke_created("false", "0");
     assert!(!unverified.status.success());
     assert!(stderr(&unverified).contains("GitHub did not verify the tag signature"));
     fs::remove_file(&ref_json).expect("reset fake ref");
     fs::remove_file(&tag_json).expect("reset fake tag");
-    let created = invoke_created("true");
+    let created = invoke_created("true", "1");
     assert!(created.status.success(), "{}", stderr(&created));
     let created_json: serde_json::Value =
         serde_json::from_slice(&created.stdout).expect("created JSON");

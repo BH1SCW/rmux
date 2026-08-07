@@ -8,12 +8,12 @@ use rmux_proto::{
 
 use super::super::{
     attach_support::{
-        attach_target_for_session, ActiveAttachIdentity, DisplayPanesClientState, DisplayPanesLabel,
+        append_transient_message_frame, attach_target_for_session, ActiveAttachIdentity,
+        DisplayPanesClientState, DisplayPanesLabel,
     },
     prompt_support::{substitute_prompt_template, PromptInputEvent},
-    scripting_support::command_parser_from_state,
-    scripting_support::QueueExecutionContext,
-    RequestHandler,
+    scripting_support::{command_parser_from_state, queued_command_context, QueueExecutionContext},
+    with_expected_stable_target_identities, RequestHandler, RequesterOrigin, StableTargetIdentity,
 };
 use super::{
     decode_prompt_input_event, io_other, retain_partial_attached_escape_input,
@@ -36,12 +36,14 @@ const DEFAULT_DISPLAY_PANES_TEMPLATE: &str = "select-pane -t '%%'";
 
 struct DisplayPanesArmRequest<'a> {
     attach_pid: u32,
+    origin: RequesterOrigin,
     identity: Option<ActiveAttachIdentity>,
     session_name: &'a rmux_proto::SessionName,
     window: WindowTarget,
     clear_frame: Vec<u8>,
     no_command: bool,
     template: Option<String>,
+    command_context: QueueExecutionContext,
 }
 
 impl RequestHandler {
@@ -70,6 +72,7 @@ impl RequestHandler {
         identity: Option<ActiveAttachIdentity>,
         request: rmux_proto::DisplayPanesRequest,
     ) -> Response {
+        let origin = self.capture_requester_origin(requester_pid).await;
         let attach_pid = match identity {
             Some(identity) => identity.attach_pid(),
             None => match self
@@ -109,7 +112,8 @@ impl RequestHandler {
                 Some(session) => {
                     let overlay_frame =
                         renderer::render_display_panes_overlay(session, &state.options);
-                    let clear_frame = renderer::render_display_panes_clear(session, &state.options);
+                    let clear_frame =
+                        renderer::render_display_panes_clear(session, &state.options, &state);
                     (
                         Response::DisplayPanes(DisplayPanesResponse {
                             target: WindowTarget::with_window(
@@ -137,17 +141,33 @@ impl RequestHandler {
             }
         };
 
+        let command_context =
+            queued_command_context().unwrap_or_else(QueueExecutionContext::without_caller_cwd);
+        let command_context = if request.non_blocking {
+            command_context
+                .with_mouse_target(None)
+                .without_mouse_event()
+        } else {
+            command_context
+        };
         let armed_state = if let Response::DisplayPanes(success) = &response {
-            self.arm_display_panes_state(DisplayPanesArmRequest {
-                attach_pid,
-                identity,
-                session_name: &session_name,
-                window: success.target.clone(),
-                clear_frame: clear_frame.clone(),
-                no_command: request.no_command,
-                template: request.template.clone(),
-            })
-            .await
+            match self
+                .arm_display_panes_state(DisplayPanesArmRequest {
+                    attach_pid,
+                    origin,
+                    identity,
+                    session_name: &session_name,
+                    window: success.target.clone(),
+                    clear_frame: clear_frame.clone(),
+                    no_command: request.no_command,
+                    template: request.template.clone(),
+                    command_context,
+                })
+                .await
+            {
+                Ok(armed) => armed,
+                Err(error) => return Response::Error(ErrorResponse { error }),
+            }
         } else {
             None
         };
@@ -211,23 +231,40 @@ impl RequestHandler {
     async fn arm_display_panes_state(
         &self,
         request: DisplayPanesArmRequest<'_>,
-    ) -> Option<(ActiveAttachIdentity, u64)> {
+    ) -> Result<Option<(ActiveAttachIdentity, u64)>, RmuxError> {
         let DisplayPanesArmRequest {
             attach_pid,
+            origin,
             identity,
             session_name,
             window,
             clear_frame,
             no_command,
             template,
+            command_context,
         } = request;
         let labels = {
-            let state = self.state.lock().await;
-            state
+            let mut state = self.state.lock().await;
+            let rendered = state
                 .sessions
                 .session(session_name)
                 .map(|session| renderer::display_pane_targets(session, &state.options))
-                .unwrap_or_default()
+                .unwrap_or_default();
+            rendered
+                .into_iter()
+                .map(|label| {
+                    let target_identity = StableTargetIdentity::capture(
+                        &mut state,
+                        Target::Pane(label.target.clone()),
+                    )?;
+                    Ok(DisplayPanesLabel {
+                        label: label.label,
+                        target: label.target,
+                        target_string: label.target_string,
+                        target_identity,
+                    })
+                })
+                .collect::<Result<Vec<_>, RmuxError>>()?
         };
         let template = if no_command {
             None
@@ -238,28 +275,26 @@ impl RequestHandler {
         let active = active_attach
             .by_pid
             .get_mut(&attach_pid)
-            .filter(|active| identity.is_none_or(|identity| identity.matches_active(active)))?;
+            .filter(|active| identity.is_none_or(|identity| identity.matches_active(active)));
+        let Some(active) = active else {
+            return Ok(None);
+        };
         if active.session_name != *session_name || active.suspended {
-            return None;
+            return Ok(None);
         }
         active.display_panes_state_id = active.display_panes_state_id.saturating_add(1);
         let id = active.display_panes_state_id;
         active.display_panes = Some(DisplayPanesClientState {
             id,
+            origin,
+            command_context,
             window,
-            labels: labels
-                .iter()
-                .map(|label| DisplayPanesLabel {
-                    label: label.label.clone(),
-                    target: label.target.clone(),
-                    target_string: label.target_string.clone(),
-                })
-                .collect(),
+            labels,
             input: String::new(),
             template,
             clear_frame,
         });
-        Some((active.identity(attach_pid), id))
+        Ok(Some((active.identity(attach_pid), id)))
     }
 
     async fn send_attached_display_panes_overlay_now(
@@ -295,6 +330,7 @@ impl RequestHandler {
                 clear_frame
             };
         frame.extend_from_slice(&overlay_frame);
+        append_transient_message_frame(active, &mut frame);
 
         let delivered = active
             .control_tx
@@ -321,21 +357,25 @@ impl RequestHandler {
             expected_attach_id,
             session_name,
             None,
+            None,
         )
         .await
+        .map(|_| ())
     }
 
-    pub(in crate::handler) async fn refresh_display_panes_overlay_for_session_identity(
+    pub(in crate::handler) async fn refresh_display_panes_overlay_for_session_identity_guarded(
         &self,
         identity: ActiveAttachIdentity,
         session_name: &rmux_proto::SessionName,
         session_id: rmux_proto::SessionId,
-    ) -> Result<(), RmuxError> {
+        restore_guard: Option<crate::handler::attach_support::TransientMessageRestoreGuard>,
+    ) -> Result<bool, RmuxError> {
         self.refresh_display_panes_overlay_with_expected_identity(
             identity.attach_pid(),
             identity.attach_id(),
             session_name,
             Some(session_id),
+            restore_guard,
         )
         .await
     }
@@ -346,7 +386,8 @@ impl RequestHandler {
         expected_attach_id: u64,
         session_name: &rmux_proto::SessionName,
         expected_session_id: Option<rmux_proto::SessionId>,
-    ) -> Result<(), RmuxError> {
+        restore_guard: Option<crate::handler::attach_support::TransientMessageRestoreGuard>,
+    ) -> Result<bool, RmuxError> {
         let expected_state_id = {
             let active_attach = self.active_attach.lock().await;
             let active = active_attach
@@ -359,10 +400,11 @@ impl RequestHandler {
                         && (expected_session_id.is_none() || active.prompt.is_none())
                         && !active.suspended
                         && !active.closing.load(std::sync::atomic::Ordering::SeqCst)
+                        && restore_guard.is_none_or(|guard| guard.matches(active))
                 })
                 .ok_or_else(|| attached_client_required("refresh-client"))?;
             let Some(display_panes) = active.display_panes.as_ref() else {
-                return Ok(());
+                return Ok(false);
             };
             display_panes.id
         };
@@ -377,7 +419,7 @@ impl RequestHandler {
             }
             (
                 renderer::render_display_panes_overlay(session, &state.options),
-                renderer::render_display_panes_clear(session, &state.options),
+                renderer::render_display_panes_clear(session, &state.options, &state),
             )
         };
 
@@ -392,6 +434,7 @@ impl RequestHandler {
                     && (expected_session_id.is_none() || active.prompt.is_none())
                     && !active.suspended
                     && !active.closing.load(std::sync::atomic::Ordering::SeqCst)
+                    && restore_guard.is_none_or(|guard| guard.matches(active))
             })
             .ok_or_else(|| attached_client_required("refresh-client"))?;
         if active
@@ -399,7 +442,7 @@ impl RequestHandler {
             .as_ref()
             .is_none_or(|display_panes| display_panes.id != expected_state_id)
         {
-            return Ok(());
+            return Ok(false);
         }
 
         active.overlay_generation = active.overlay_generation.saturating_add(1);
@@ -410,6 +453,7 @@ impl RequestHandler {
                 clear_frame
             };
         frame.extend_from_slice(&overlay_frame);
+        append_transient_message_frame(active, &mut frame);
         active
             .control_tx
             .send(AttachControl::Overlay(OverlayFrame::new(
@@ -417,6 +461,7 @@ impl RequestHandler {
                 active.render_generation,
                 active.overlay_generation,
             )))
+            .map(|_| true)
             .map_err(|_| attached_client_required("refresh-client"))
     }
 
@@ -527,8 +572,10 @@ impl RequestHandler {
             let overlay = if send_clear {
                 active.overlay_generation = active.overlay_generation.saturating_add(1);
                 let frame = if let Some(overlay) = active.overlay.as_ref() {
+                    let mut frame = overlay.render();
+                    append_transient_message_frame(active, &mut frame);
                     OverlayFrame::persistent(
-                        overlay.render(),
+                        frame,
                         active.render_generation,
                         active.overlay_generation,
                     )
@@ -537,6 +584,7 @@ impl RequestHandler {
                 {
                     let mut frame = clear_frame;
                     frame.extend_from_slice(mode_tree_frame);
+                    append_transient_message_frame(active, &mut frame);
                     OverlayFrame::persistent_with_state(
                         frame,
                         active.render_generation,
@@ -544,6 +592,8 @@ impl RequestHandler {
                         active.mode_tree_state_id,
                     )
                 } else {
+                    let mut clear_frame = clear_frame;
+                    append_transient_message_frame(active, &mut clear_frame);
                     OverlayFrame::new(
                         clear_frame,
                         active.render_generation,
@@ -566,10 +616,17 @@ impl RequestHandler {
     }
 
     async fn render_attached_display_panes_clear_frame(&self, attach_pid: u32) -> Option<Vec<u8>> {
-        let (session_name, terminal_context) = {
+        let (session_name, terminal_context, client_title, client) = {
             let active_attach = self.active_attach.lock().await;
             let active = active_attach.by_pid.get(&attach_pid)?;
-            (active.session_name.clone(), active.terminal_context.clone())
+            (
+                active.session_name.clone(),
+                active.terminal_context.clone(),
+                active.client_title.clone(),
+                crate::handler::client_runtime_support::ListClientSnapshot::from_attached_client(
+                    attach_pid, active,
+                ),
+            )
         };
         let attached_count = self.attached_count(&session_name).await;
         let state = self.state.lock().await;
@@ -579,6 +636,10 @@ impl RequestHandler {
             &session_name,
             attached_count,
             &terminal_context,
+            // Dismissing the overlay replays the base frame; the outer terminal
+            // still shows this client's title, so it must not be rewritten.
+            Some(&client_title),
+            Some(&client),
             &self.socket_path(),
         )
         .ok()?;
@@ -791,12 +852,15 @@ impl RequestHandler {
                         active.overlay_generation = active.overlay_generation.saturating_add(1);
                         Some(DisplayPanesAction::Execute {
                             attach_pid,
+                            origin: state.origin,
+                            command_context: Box::new(state.command_context),
                             control_tx: active.control_tx.clone(),
                             render_generation: active.render_generation,
                             overlay_generation: active.overlay_generation,
                             fallback_clear_frame: state.clear_frame,
                             target: label.target,
                             target_string: label.target_string,
+                            target_identity: Box::new(label.target_identity),
                             template: state.template,
                         })
                     }
@@ -829,26 +893,48 @@ impl RequestHandler {
             }
             Some(DisplayPanesAction::Execute {
                 attach_pid,
+                origin,
+                command_context,
                 control_tx,
                 render_generation,
                 overlay_generation,
                 fallback_clear_frame,
                 target,
                 target_string,
+                target_identity,
                 template,
             }) => {
+                let requester_pid = origin.requester_pid();
+                let stable_target = Target::Pane(target.clone());
+                let validation = {
+                    let state = self.state.lock().await;
+                    command_context
+                        .require_live_retained_lifecycle_target(&state, "display-panes selection")
+                        .and_then(|()| {
+                            target_identity.require(
+                                &state,
+                                &stable_target,
+                                "display-panes selection",
+                            )
+                        })
+                };
+                let _access = self.require_requester_origin_write(&origin).await?;
                 let clear_frame = self
                     .render_attached_display_panes_clear_frame(attach_pid)
                     .await
                     .unwrap_or(fallback_clear_frame);
                 let overlay = OverlayFrame::new(clear_frame, render_generation, overlay_generation);
                 let _ = control_tx.send(AttachControl::Overlay(overlay));
+                validation?;
                 if let Some(template) = template {
                     if template == DEFAULT_DISPLAY_PANES_TEMPLATE {
-                        let outcome = self
-                            .dispatch_for_connection(
-                                attach_pid,
-                                u64::from(attach_pid),
+                        let outcome = with_expected_stable_target_identities(
+                            vec![*target_identity],
+                            None,
+                            None,
+                            self.dispatch_for_connection(
+                                requester_pid,
+                                u64::from(requester_pid),
                                 Request::SelectPane(Box::new(SelectPaneRequest {
                                     target,
                                     title: None,
@@ -856,8 +942,9 @@ impl RequestHandler {
                                     input_disabled: None,
                                     preserve_zoom: false,
                                 })),
-                            )
-                            .await;
+                            ),
+                        )
+                        .await;
                         match outcome.response {
                             Response::SelectPane(_) => return Ok(()),
                             Response::Error(ErrorResponse { error }) => return Err(error),
@@ -880,10 +967,11 @@ impl RequestHandler {
                             error.message()
                         ))
                     })?;
-                    let context = QueueExecutionContext::without_caller_cwd()
-                        .with_current_target(Some(Target::Pane(target)));
+                    let context = (*command_context)
+                        .with_current_target(Some(stable_target))
+                        .with_pinned_current_target_identity(Some(*target_identity));
                     let _ = self
-                        .execute_parsed_commands(attach_pid, parsed, context)
+                        .execute_parsed_commands(requester_pid, parsed, context)
                         .await?;
                 }
             }
@@ -912,12 +1000,15 @@ enum DisplayPanesAction {
     },
     Execute {
         attach_pid: u32,
+        origin: RequesterOrigin,
+        command_context: Box<QueueExecutionContext>,
         control_tx: AttachControlSender,
         render_generation: u64,
         overlay_generation: u64,
         fallback_clear_frame: Vec<u8>,
         target: PaneTarget,
         target_string: String,
+        target_identity: Box<StableTargetIdentity>,
         template: Option<String>,
     },
 }

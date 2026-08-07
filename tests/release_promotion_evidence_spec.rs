@@ -6,10 +6,12 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SOURCE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const TAG_OBJECT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+static TEMP_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 struct Fixture {
     root: PathBuf,
@@ -39,8 +41,9 @@ fn temp_dir() -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .expect("clock before epoch")
         .as_nanos();
+    let sequence = TEMP_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
-        "rmux-release-promotion-evidence-{}-{nonce}",
+        "rmux-release-promotion-evidence-{}-{nonce}-{sequence}",
         std::process::id()
     ));
     fs::create_dir_all(&path).expect("create fixture directory");
@@ -64,7 +67,11 @@ fn read_json(path: &Path) -> Value {
 
 #[test]
 fn publication_receipt_modules_stay_below_the_release_file_budget() {
-    for filename in ["publication-receipt.py", "publication_release_state.py"] {
+    for filename in [
+        "publication-receipt.py",
+        "publication_authorization.py",
+        "publication_release_state.py",
+    ] {
         let path = repo_root().join("scripts/release").join(filename);
         let source = fs::read_to_string(&path).expect("read publication receipt module");
         assert!(
@@ -341,7 +348,7 @@ fn fixture() -> Fixture {
             "source_git_sha": SOURCE, "candidate_run_id": 500,
             "candidate_run_attempt": 1, "release_intent_id": "release:v1.0.0:test",
             "planned_release_ref": "v1.0.0", "release_kind": "stable",
-            "release_version": "1.0.0", "is_prerelease": false,
+            "release_version": "1.0.0", "package_version": "1.0.0", "is_prerelease": false,
             "release_policy": {"sha256": hex(20), "contract_blob_oid": SOURCE, "record_count": 150},
             "created_at": "2026-07-19T00:00:00Z", "expires_at": "2026-07-21T00:00:00Z",
             "artifacts": artifacts
@@ -480,14 +487,14 @@ fn complete_release_state(fixture: &Fixture) {
             "repository_id": 1239918790, "release_id": 1234,
             "release_ref": "v1.0.0", "source_git_sha": SOURCE,
             "tag_object_sha": TAG_OBJECT, "draft": false, "prerelease": false,
-            "immutable": true, "created_at": "2026-07-19T00:32:00Z",
+            "immutable": true, "created_at": "2026-07-19T00:29:00Z",
             "published_at": "2026-07-19T00:33:00Z", "assets": assets
         }),
     );
 }
 
 #[test]
-fn authority_schemas_are_split_disarmed_and_non_circular() {
+fn authority_schemas_are_split_atomic_and_non_circular() {
     let schemas = repo_root().join(".github/release/schemas");
     assert!(!schemas.join("promotion-authorization.schema.json").exists());
     assert!(!schemas.join("publication-receipt.schema.json").exists());
@@ -498,12 +505,12 @@ fn authority_schemas_are_split_disarmed_and_non_circular() {
         "publication-receipt-envelope.schema.json",
     ] {
         let schema = read_json(&schemas.join(name));
-        assert_eq!(schema["x-rmux-status"], "disarmed-non-authoritative");
+        assert_eq!(schema["x-rmux-status"], "atomic-authority-bound");
         assert_eq!(schema["additionalProperties"], false);
-        assert!(schema["description"]
-            .as_str()
-            .unwrap()
-            .contains("MUST NOT authorize"));
+        assert_eq!(
+            schema["oneOf"].as_array().expect("authority states").len(),
+            2
+        );
     }
     for name in [
         "promotion-authorization-predicate.schema.json",
@@ -533,8 +540,8 @@ fn promotion_authorization_round_trip_rejects_forged_evidence() {
         &auth_verify_args(&fixture, &fixture.authorization),
     ));
     let predicate = read_json(&fixture.authorization);
-    assert_eq!(predicate["status"], "disarmed-non-authoritative");
-    assert_eq!(predicate["publication_authority"], false);
+    assert_eq!(predicate["status"], "promotion-authorized");
+    assert_eq!(predicate["publication_authority"], true);
     assert!(predicate.get("attestation_id").is_none());
     let envelope_duplicate = fixture.root.join("authorization-envelope-2.json");
     assert_success(invoke(
@@ -609,6 +616,17 @@ fn promotion_authorization_round_trip_rejects_forged_evidence() {
             &auth_predicate_args(&fixture, "--output", &duplicate),
         ),
         "at most fifteen minutes",
+    );
+    let mut expired_audit = original_audit.clone();
+    expired_audit["emitted_at"] = json!("2026-07-19T00:20:00Z");
+    expired_audit["expires_at"] = json!("2026-07-19T00:25:00Z");
+    write_json(&fixture.audit, &expired_audit);
+    assert_rejected(
+        invoke(
+            "promotion-authorization.py",
+            &auth_predicate_args(&fixture, "--output", &duplicate),
+        ),
+        "policy audit expired before authorization",
     );
     write_json(&fixture.audit, &original_audit);
     let mut forged = predicate;
@@ -708,7 +726,7 @@ fn publication_receipt_round_trip_rejects_asset_and_authorization_drift() {
         &receipt_envelope,
     );
     let receipt = read_json(&fixture.receipt);
-    assert_eq!(receipt["downstream_authority"], false);
+    assert_eq!(receipt["downstream_authority"], true);
     assert!(receipt.get("attestation_id").is_none());
     let original_state = read_json(&fixture.release_state);
     let mut missing = original_state.clone();
@@ -731,6 +749,18 @@ fn publication_receipt_round_trip_rejects_asset_and_authorization_drift() {
         ),
         "authorized immutable release",
     );
+    for published_at in ["2026-07-19T00:30:00Z", "2026-07-19T00:41:00Z"] {
+        let mut outside_ttl = original_state.clone();
+        outside_ttl["published_at"] = json!(published_at);
+        write_json(&fixture.release_state, &outside_ttl);
+        assert_rejected(
+            invoke(
+                "publication-receipt.py",
+                &receipt_predicate_args(&fixture, "--output", &duplicate),
+            ),
+            "outside the authorization TTL",
+        );
+    }
     write_json(&fixture.release_state, &original_state);
     let original_envelope = read_json(&fixture.authorization_envelope);
     let mut forged_envelope = original_envelope.clone();

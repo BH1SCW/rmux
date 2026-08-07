@@ -76,7 +76,7 @@ use rmux_proto::{
 
 use crate::handles::session::unexpected_response;
 use crate::transport::{DropGuard, TransportClient};
-use crate::{Result, RmuxError};
+use crate::{PaneId, Result, RmuxError};
 
 const PANE_OUTPUT_BATCH_SIZE: u16 = 256;
 const POLL_INITIAL_DELAY: Duration = Duration::from_millis(2);
@@ -212,8 +212,11 @@ pub enum PaneLineItem {
 /// type.
 pub struct PaneOutputStream {
     inner: PaneSubscription,
+    pane_id: PaneId,
     pending: VecDeque<PaneOutputChunk>,
+    next_sequence: u64,
     poll_delay: Duration,
+    cursor_request: Option<tokio::task::JoinHandle<Result<Response>>>,
 }
 
 /// Opaque live stream of rendered pane output lines.
@@ -266,8 +269,12 @@ impl PaneOutputStream {
             }
         };
 
-        let subscription_id = match response {
-            Response::SubscribePaneOutput(response) => response.subscription_id,
+        let (subscription_id, pane_id, next_sequence) = match response {
+            Response::SubscribePaneOutput(response) => (
+                response.subscription_id,
+                response.pane_id,
+                response.cursor.next_sequence,
+            ),
             response => return Err(unexpected_response("subscribe-pane-output", response)),
         };
 
@@ -285,8 +292,11 @@ impl PaneOutputStream {
                 _drop_guard: drop_guard,
                 closed: false,
             },
+            pane_id,
             pending: VecDeque::new(),
+            next_sequence,
             poll_delay: POLL_INITIAL_DELAY,
+            cursor_request: None,
         })
     }
 
@@ -331,41 +341,73 @@ impl PaneOutputStream {
     /// makes it the appropriate primitive for callers that want explicit
     /// control over their own backoff.
     pub async fn poll_once(&mut self) -> Result<Vec<PaneOutputChunk>> {
-        let mut buffered: Vec<PaneOutputChunk> = self.pending.drain(..).collect();
         if self.inner.closed {
-            return Ok(buffered);
+            return Ok(self.pending.drain(..).collect());
         }
 
         match self.refill_once().await? {
             RefillOutcome::Closed => {
                 self.inner.closed = true;
             }
-            RefillOutcome::Filled => {
-                buffered.extend(self.pending.drain(..));
-                if buffered.iter().any(output_chunk_is_eof) {
-                    self.inner.closed = true;
-                }
-            }
+            RefillOutcome::Filled => {}
+        }
+        let buffered: Vec<PaneOutputChunk> = self.pending.drain(..).collect();
+        if buffered.iter().any(output_chunk_is_eof) {
+            self.inner.closed = true;
         }
         Ok(buffered)
     }
 
-    async fn refill_once(&mut self) -> Result<RefillOutcome> {
-        let request = Request::PaneOutputCursor(PaneOutputCursorRequest {
-            subscription_id: self.inner.subscription_id,
-            max_events: Some(PANE_OUTPUT_BATCH_SIZE),
-        });
+    pub(crate) const fn next_sequence(&self) -> u64 {
+        self.next_sequence
+    }
 
-        match self.inner.transport.request(request).await {
+    pub(crate) const fn is_closed(&self) -> bool {
+        self.inner.closed
+    }
+
+    pub(crate) const fn pane_id(&self) -> PaneId {
+        self.pane_id
+    }
+
+    async fn refill_once(&mut self) -> Result<RefillOutcome> {
+        if self.cursor_request.is_none() {
+            let transport = self.inner.transport.clone();
+            let request = Request::PaneOutputCursor(PaneOutputCursorRequest {
+                subscription_id: self.inner.subscription_id,
+                max_events: Some(PANE_OUTPUT_BATCH_SIZE),
+            });
+            self.cursor_request = Some(tokio::spawn(
+                async move { transport.request(request).await },
+            ));
+        }
+        let response = self
+            .cursor_request
+            .as_mut()
+            .expect("cursor request exists")
+            .await;
+        self.cursor_request = None;
+        let response = response.map_err(|error| {
+            RmuxError::transport(
+                "join pane-output cursor poll",
+                std::io::Error::other(error.to_string()),
+            )
+        })?;
+
+        match response {
             Ok(Response::PaneOutputCursor(cursor)) => {
                 self.inner
                     .validate_response_subscription("pane-output-cursor", cursor.subscription_id)?;
+                if let Some(last) = cursor.events.last() {
+                    self.next_sequence = last.sequence.saturating_add(1);
+                }
                 ingest_cursor(&mut self.pending, cursor.events);
                 Ok(RefillOutcome::Filled)
             }
             Ok(Response::PaneOutputLag(lag)) => {
                 self.inner
                     .validate_response_subscription("pane-output-lag", lag.subscription_id)?;
+                self.next_sequence = lag.lag.resume_sequence;
                 self.pending
                     .push_back(PaneOutputChunk::Lag(PaneLagNotice::from_proto(lag.lag)));
                 Ok(RefillOutcome::Filled)

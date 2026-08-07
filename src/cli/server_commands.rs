@@ -1,8 +1,10 @@
 use std::path::Path;
-#[cfg(unix)]
-use std::time::{Duration, Instant};
 
-use rmux_client::{connect, ClientError, Connection, StartServerError};
+#[cfg(not(windows))]
+use rmux_client::connect;
+use rmux_client::ClientError;
+#[cfg(windows)]
+use rmux_client::{connect_for_server_shutdown, Connection};
 use rmux_client::{connect_or_absent, ConnectResult};
 use rmux_proto::RmuxError;
 #[cfg(windows)]
@@ -10,36 +12,18 @@ use rmux_proto::CAPABILITY_DAEMON_STATUS;
 use rmux_proto::{ListSessionsRequest, RMUX_WIRE_VERSION};
 
 use super::{
-    expect_command_output, resolve_session_target_or_current, run_command, run_command_resolved,
-    run_payload_command, ExitFailure, StartupOptions,
+    connect_with_startserver, expect_command_output, resolve_session_target_or_current,
+    run_command, run_command_resolved, run_payload_command, ExitFailure, StartupOptions,
 };
 #[cfg(not(windows))]
 use super::{expect_command_success, write_command_output};
 use crate::cli_args::{ClientTargetArgs, ServerAccessArgs, SessionTargetArgs};
 
-#[cfg(unix)]
-// The daemon may spend up to five seconds draining accepted lifecycle hooks
-// before it releases the endpoint. Keep enough margin for connection cleanup
-// and scheduler contention so a successful kill-server is a restart barrier.
-const KILL_SERVER_SOCKET_CLEANUP_TIMEOUT: Duration = Duration::from_secs(7);
-#[cfg(unix)]
-const KILL_SERVER_SOCKET_CLEANUP_MIN_POLL: Duration = Duration::from_millis(1);
-#[cfg(unix)]
-const KILL_SERVER_SOCKET_CLEANUP_MAX_POLL: Duration = Duration::from_millis(10);
-
 pub(super) fn run_start_server(
     socket_path: &Path,
     startup: StartupOptions,
 ) -> Result<i32, ExitFailure> {
-    let mut connection = Connection::start_server(
-        socket_path,
-        startup.no_start_server,
-        startup.config,
-    )
-    .map_err(|error| match error {
-        StartServerError::Client(error) => ExitFailure::from_client_connect(socket_path, error),
-        StartServerError::AutoStart(error) => ExitFailure::from_auto_start(error),
-    })?;
+    let mut connection = connect_with_startserver(socket_path, startup)?;
     let response = connection
         .list_sessions(ListSessionsRequest {
             format: None,
@@ -54,21 +38,33 @@ pub(super) fn run_start_server(
 
 #[cfg(windows)]
 pub(super) fn run_kill_server(socket_path: &Path) -> Result<i32, ExitFailure> {
-    let mut connection = connect(socket_path)
+    let (mut connection, selected_socket_path) = connect_for_server_shutdown(socket_path)
         .map_err(|error| ExitFailure::from_client_connect(socket_path, error))?;
     match probe_kill_server_compatible(&mut connection) {
         Ok(()) => {}
-        Err(error) if kill_server_connection_closed(&error) => return Ok(0),
+        Err(error) if kill_server_connection_closed(&error) => {
+            drop(connection);
+            wait_for_killed_server_socket_cleanup(&selected_socket_path)?;
+            return Ok(0);
+        }
         Err(error) => {
             if let Some(wire_version) = legacy_shutdown_fallback_wire_version(&error) {
-                return run_legacy_wire_kill_server(socket_path, wire_version);
+                return run_legacy_wire_kill_server(&selected_socket_path, wire_version);
             }
             return Err(ExitFailure::from_client(error));
         }
     }
-    match connection.kill_server_after_write() {
-        Ok(()) => Ok(0),
-        Err(error) if kill_server_connection_closed(&error) => Ok(0),
+    let shutdown = connection.kill_server_after_write();
+    drop(connection);
+    match shutdown {
+        Ok(()) => {
+            wait_for_killed_server_socket_cleanup(&selected_socket_path)?;
+            Ok(0)
+        }
+        Err(error) if kill_server_connection_closed(&error) => {
+            wait_for_killed_server_socket_cleanup(&selected_socket_path)?;
+            Ok(0)
+        }
         Err(error) => Err(ExitFailure::from_client(error)),
     }
 }
@@ -84,11 +80,13 @@ pub(super) fn run_kill_server(socket_path: &Path) -> Result<i32, ExitFailure> {
             if let Some(output) = output {
                 write_command_output(&output)?;
             }
-            wait_for_killed_server_socket_cleanup(socket_path);
+            drop(connection);
+            wait_for_killed_server_socket_cleanup(socket_path)?;
             Ok(0)
         }
         Err(error) if kill_server_connection_closed(&error) => {
-            wait_for_killed_server_socket_cleanup(socket_path);
+            drop(connection);
+            wait_for_killed_server_socket_cleanup(socket_path)?;
             Ok(0)
         }
         Err(error) => {
@@ -114,36 +112,29 @@ fn run_legacy_wire_kill_server(socket_path: &Path, wire_version: u32) -> Result<
     {
         ConnectResult::Connected(connection) => connection,
         ConnectResult::Absent => {
-            wait_for_killed_server_socket_cleanup(socket_path);
+            wait_for_killed_server_socket_cleanup(socket_path)?;
             return Ok(0);
         }
     };
 
-    match connection.kill_server_legacy_wire(wire_version) {
+    let shutdown = connection.kill_server_legacy_wire(wire_version);
+    drop(connection);
+    match shutdown {
         Ok(()) => {
-            wait_for_killed_server_socket_cleanup(socket_path);
+            wait_for_killed_server_socket_cleanup(socket_path)?;
             Ok(0)
         }
         Err(error) if kill_server_connection_closed(&error) => {
-            wait_for_killed_server_socket_cleanup(socket_path);
+            wait_for_killed_server_socket_cleanup(socket_path)?;
             Ok(0)
         }
         Err(error) => Err(ExitFailure::from_client(error)),
     }
 }
 
-#[cfg(unix)]
-fn wait_for_killed_server_socket_cleanup(socket_path: &Path) {
-    let deadline = Instant::now() + KILL_SERVER_SOCKET_CLEANUP_TIMEOUT;
-    let mut next_poll = KILL_SERVER_SOCKET_CLEANUP_MIN_POLL;
-    while socket_path.exists() && Instant::now() < deadline {
-        std::thread::sleep(next_poll);
-        next_poll = (next_poll + next_poll).min(KILL_SERVER_SOCKET_CLEANUP_MAX_POLL);
-    }
+fn wait_for_killed_server_socket_cleanup(socket_path: &Path) -> Result<(), ExitFailure> {
+    rmux_client::wait_for_server_endpoint_cleanup(socket_path).map_err(ExitFailure::from_client)
 }
-
-#[cfg(not(unix))]
-fn wait_for_killed_server_socket_cleanup(_socket_path: &Path) {}
 
 pub(super) fn run_server_access(
     args: ServerAccessArgs,

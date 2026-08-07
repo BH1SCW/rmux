@@ -1,6 +1,8 @@
 #[cfg(unix)]
 use std::fs;
 #[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::{Command, Output};
@@ -33,6 +35,14 @@ fn run(program: &Path, args: &[&str]) -> Output {
         .current_dir(repo_root())
         .output()
         .unwrap_or_else(|error| panic!("failed to run {}: {error}", program.display()))
+}
+
+#[cfg(unix)]
+fn write_executable(path: &Path, source: &str) {
+    fs::write(path, source).expect("write executable fixture");
+    let mut permissions = fs::metadata(path).expect("fixture metadata").permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(path, permissions).expect("set fixture permissions");
 }
 
 #[test]
@@ -288,6 +298,62 @@ fn exact_run_verifier_accepts_only_the_contracted_job_set() {
     assert_eq!(hosted["runner_group_name"], "GitHub Actions");
 
     let original_jobs = fs::read_to_string(&jobs_path).expect("read accepted jobs fixture");
+    let mut unassigned_sentinel: serde_json::Value =
+        serde_json::from_str(&original_jobs).expect("parse accepted jobs fixture");
+    let skipped = unassigned_sentinel["jobs"]
+        .as_array_mut()
+        .expect("jobs array")
+        .iter_mut()
+        .find(|job| {
+            job["conclusion"] == "skipped"
+                && job["labels"]
+                    .as_array()
+                    .is_some_and(|labels| !labels.is_empty())
+        })
+        .expect("skipped fixture job");
+    skipped["runner_id"] = serde_json::json!(0);
+    skipped["runner_name"] = serde_json::json!("");
+    skipped["runner_group_id"] = serde_json::json!(0);
+    skipped["runner_group_name"] = serde_json::json!("");
+    fs::write(&jobs_path, unassigned_sentinel.to_string())
+        .expect("write unassigned runner sentinel");
+    let accepted_sentinel = run(&verifier, &common);
+    assert!(
+        accepted_sentinel.status.success(),
+        "{}",
+        String::from_utf8_lossy(&accepted_sentinel.stderr)
+    );
+
+    let mut boolean_sentinel = unassigned_sentinel.clone();
+    let skipped = boolean_sentinel["jobs"]
+        .as_array_mut()
+        .expect("jobs array")
+        .iter_mut()
+        .find(|job| job["runner_id"] == 0)
+        .expect("sentinel fixture job");
+    skipped["runner_id"] = serde_json::json!(false);
+    fs::write(&jobs_path, boolean_sentinel.to_string())
+        .expect("write boolean unassigned runner sentinel");
+    let rejected_boolean_sentinel = run(&verifier, &common);
+    assert!(!rejected_boolean_sentinel.status.success());
+    assert!(String::from_utf8_lossy(&rejected_boolean_sentinel.stderr)
+        .contains("exact unassigned API sentinel"));
+
+    let mut mixed_sentinel = unassigned_sentinel.clone();
+    let skipped = mixed_sentinel["jobs"]
+        .as_array_mut()
+        .expect("jobs array")
+        .iter_mut()
+        .find(|job| job["runner_id"] == 0)
+        .expect("sentinel fixture job");
+    skipped["runner_group_name"] = serde_json::json!("GitHub Actions");
+    fs::write(&jobs_path, mixed_sentinel.to_string())
+        .expect("write mixed unassigned runner sentinel");
+    let rejected_mixed_sentinel = run(&verifier, &common);
+    assert!(!rejected_mixed_sentinel.status.success());
+    assert!(String::from_utf8_lossy(&rejected_mixed_sentinel.stderr)
+        .contains("exact unassigned API sentinel"));
+
     let mut self_hosted: serde_json::Value =
         serde_json::from_str(&original_jobs).expect("parse accepted jobs fixture");
     let executed = self_hosted["jobs"]
@@ -710,6 +776,18 @@ fn local_actions_are_confined_to_the_policy_directory() {
 
     fs::remove_file(root.join("tools/release-action/action.yml"))
         .expect("remove foreign action manifest");
+    let removed = Command::new("git")
+        .args([
+            "rm",
+            "--cached",
+            "-f",
+            "--",
+            "tools/release-action/action.yml",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("remove lowercase action manifest from fixture index");
+    assert!(removed.status.success());
     fs::write(
         root.join("tools/release-action/Action.yml"),
         "name: wrong-case\nruns:\n  using: composite\n  steps: []\n",
@@ -748,7 +826,7 @@ fn candidate_artifacts_allow_only_standard_github_runner_labels() {
 
 #[test]
 #[cfg(unix)]
-fn disarmed_authority_schemas_cannot_drive_a_workflow() {
+fn atomic_authority_schemas_cannot_drive_a_workflow_directly() {
     let candidate: serde_json::Value = serde_json::from_str(include_str!(
         "../.github/release/schemas/candidate-manifest.schema.json"
     ))
@@ -765,13 +843,12 @@ fn disarmed_authority_schemas_cannot_drive_a_workflow() {
         include_str!("../.github/release/schemas/publication-receipt-predicate.schema.json"),
         include_str!("../.github/release/schemas/publication-receipt-envelope.schema.json"),
     ] {
-        let schema: serde_json::Value =
-            serde_json::from_str(schema).expect("parse disarmed schema");
-        assert_eq!(schema["x-rmux-status"], "disarmed-non-authoritative");
-        assert!(schema["description"]
-            .as_str()
-            .expect("schema description")
-            .contains("MUST NOT authorize"));
+        let schema: serde_json::Value = serde_json::from_str(schema).expect("parse schema");
+        assert_eq!(schema["x-rmux-status"], "atomic-authority-bound");
+        assert_eq!(
+            schema["oneOf"].as_array().expect("authority states").len(),
+            2
+        );
     }
 
     for entry in
@@ -803,11 +880,71 @@ fn disarmed_authority_schemas_cannot_drive_a_workflow() {
 #[test]
 fn release_verification_cli_is_pinned_and_capability_checked() {
     let installer = include_str!("../scripts/release/install-gh-2.93.0.sh");
+    let result = include_str!("../.github/actions/release-channel-result/action.yml");
     assert!(installer.contains("version=2.93.0"));
     assert!(installer.contains("02d1290eba130e0b896f3709ffff22e1c75a51475ddb70476a85abc6b5807af0"));
+    assert!(installer.contains("gh_${version}_windows_amd64.zip"));
+    assert!(installer.contains("77aa01ed7317295ad550de0ad04f3f276b1ef0e9272e3d002ac28dd99853d211"));
+    assert!(installer.contains("$work/bin/gh.exe"));
+    assert!(installer.contains("Expand-Archive"));
     assert!(installer.contains("release verify --help"));
     assert!(installer.contains("release verify-asset --help"));
     assert!(installer.contains("attestation verify --help"));
+    assert!(result.contains("if [[ -x \"$install_root/gh.exe\" ]]"));
+    assert!(result.contains("echo \"binary=$binary\" >> \"$GITHUB_OUTPUT\""));
+}
+
+#[cfg(unix)]
+#[test]
+fn release_verification_cli_installer_supports_git_bash_windows() {
+    let root = temp_dir("gh-windows-installer");
+    let bin = root.join("bin");
+    let install = root.join("installed");
+    fs::create_dir(&bin).expect("create fake command directory");
+    write_executable(
+        &bin.join("uname"),
+        "#!/usr/bin/env bash\ncase \"$1\" in -s) echo MINGW64_NT-10.0-22631;; -m) echo x86_64;; *) exit 2;; esac\n",
+    );
+    write_executable(
+        &bin.join("curl"),
+        "#!/usr/bin/env bash\nset -euo pipefail\nout=\nwhile (( $# )); do\n  if [[ $1 == --output ]]; then out=$2; shift 2; else shift; fi\ndone\nprintf fixture > \"$out\"\n",
+    );
+    write_executable(
+        &bin.join("sha256sum"),
+        "#!/usr/bin/env bash\ncat >/dev/null\n",
+    );
+    write_executable(
+        &bin.join("cygpath"),
+        "#!/usr/bin/env bash\ntest \"$1\" = -w\nprintf '%s\\n' \"$2\"\n",
+    );
+    write_executable(
+        &bin.join("powershell.exe"),
+        "#!/usr/bin/env bash\nset -euo pipefail\nmkdir -p \"$RMUX_GH_DEST/bin\"\nprintf '%s\\n' '#!/usr/bin/env bash' 'if [[ $1 == --version ]]; then echo \"gh version 2.93.0 (fixture)\"; fi' > \"$RMUX_GH_DEST/bin/gh.exe\"\nchmod 755 \"$RMUX_GH_DEST/bin/gh.exe\"\n",
+    );
+
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").expect("PATH is set")
+    );
+    let output = Command::new("bash")
+        .arg(repo_root().join("scripts/release/install-gh-2.93.0.sh"))
+        .arg(&install)
+        .env("PATH", path)
+        .current_dir(repo_root())
+        .output()
+        .expect("run Windows verifier installer fixture");
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(install.join("gh.exe").is_file());
+    assert!(!install.join("gh").exists());
+    assert!(String::from_utf8_lossy(&output.stdout)
+        .contains(&format!("gh-bin={}", install.join("gh.exe").display())));
+    fs::remove_dir_all(root).expect("remove installer fixture");
 }
 
 #[test]

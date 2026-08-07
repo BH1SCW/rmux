@@ -5,24 +5,43 @@ use rmux_core::{
 };
 use rmux_proto::request::Request;
 use rmux_proto::{
-    CommandOutput, DisplayMessageRequest, PaneTarget, ResizePaneAdjustment, ResizePaneRequest,
-    Response, RmuxError, ScopeSelector, Target,
+    CommandOutput, DisplayMessageRequest, HookName, PaneTarget, ResizePaneAdjustment,
+    ResizePaneRequest, Response, RmuxError, ScopeSelector, Target,
 };
 use std::collections::VecDeque;
+use std::future::Future;
 
 use super::attach_support::ActiveAttachIdentity;
 use super::client_support::capture_switch_client_target_identity;
 use super::control_support::{
-    control_queue_eof_action, current_control_queue_identity, with_control_queue_identity,
-    ControlClientIdentity, ControlQueueEofAction,
+    control_command_response_stream_is_active, control_queue_eof_action,
+    current_control_queue_identity, send_control_command_response_event,
+    with_control_command_response_capture, with_control_queue_identity, ControlClientIdentity,
+    ControlQueueEofAction, ManagedClient,
 };
+#[cfg(windows)]
+use super::pane_support::format_references_pane_pid;
 use super::{
     active_session_target, current_expected_attach_identity, expected_attach_follows_registration,
     rebase_expected_attach_session_after_switch, validate_expected_attach_identity, RequestHandler,
 };
-use crate::control::ControlCommandResult;
+use crate::client_names::control_client_name;
+use crate::control::{
+    ControlCommandResponseEvent, ControlCommandResult, ControlQueueCommandOrigin,
+};
 use crate::hook_runtime::capture_inline_hooks;
 use crate::mouse::{AttachedMouseEvent, MouseLocation};
+
+async fn maybe_capture_control_command_response<T, F>(capture: bool, future: F) -> T
+where
+    F: Future<Output = T>,
+{
+    if capture {
+        with_control_command_response_capture(future).await
+    } else {
+        future.await
+    }
+}
 
 #[path = "handler_scripting/buffer_parse.rs"]
 mod buffer_parse;
@@ -62,10 +81,24 @@ mod prompt_parse;
 mod prompt_runtime;
 #[path = "handler_scripting/queue.rs"]
 mod queue;
+#[path = "handler_scripting/queue_current_session_transition.rs"]
+mod queue_current_session_transition;
+#[path = "handler_scripting/queue_exact_target.rs"]
+mod queue_exact_target;
+#[path = "handler_scripting/queue_lifecycle_target.rs"]
+mod queue_lifecycle_target;
 #[path = "handler_scripting/queue_parse.rs"]
 mod queue_parse;
+#[path = "handler_scripting/queue_session_rename.rs"]
+mod queue_session_rename;
+#[path = "handler_scripting/queue_special_target.rs"]
+mod queue_special_target;
+#[path = "handler_scripting/read_only_client_action.rs"]
+mod read_only_client_action;
 #[path = "handler_scripting/request_parse.rs"]
 mod request_parse;
+#[path = "handler_scripting/run_shell_dispatch.rs"]
+mod run_shell_dispatch;
 #[path = "handler_scripting/runtime.rs"]
 mod runtime;
 #[path = "handler_scripting/session_parse.rs"]
@@ -109,10 +142,22 @@ pub(in crate::handler) use self::queue::{
     rename_pane_target_session, rename_target_session, rename_window_target_session,
 };
 pub(super) use self::queue::{QueueCommandAction, QueueExecutionContext};
+pub(in crate::handler) use self::queue_current_session_transition::record_queued_new_session_transition;
+use self::queue_current_session_transition::QueuedCurrentSessionTransition;
+use self::queue_exact_target::QueueExactTargetCapture;
+#[cfg(test)]
+pub(crate) use self::queue_exact_target::{
+    install_queue_exact_target_capture_pause, QueueExactTargetCapturePause,
+};
+use self::queue_lifecycle_target::{QueueLifecycleTargetCapture, QueueLifecycleTargetPlan};
+use self::queue_session_rename::QueuedSessionRename;
+use self::queue_special_target::QueueSpecialTargetPlan;
+pub(in crate::handler) use self::read_only_client_action::{
+    read_only_client_action, ReadOnlyClientAction,
+};
 use self::request_parse::parse_queue_invocation;
 #[cfg(test)]
 pub(crate) use self::request_parse::parse_request_from_parts;
-pub(super) use self::runtime::spawn_background_async;
 use self::targets::{
     implicit_pane_target, implicit_session_name, implicit_split_target, implicit_window_target,
     marked_pane_target, marked_pane_target_or_current, parse_layout_name, parse_move_window_target,
@@ -125,10 +170,111 @@ use super::target_support::requester_environment_pane_id;
 const SOURCE_FILE_NESTING_LIMIT: usize = 50;
 pub(in crate::handler) const CONTROL_QUEUE_INSERTED_COMMAND_LIMIT: usize = 1024;
 pub(in crate::handler) const CONTROL_QUEUE_STDOUT_LIMIT: usize = 4 * 1024 * 1024;
+// Command-mode nesting is queue-driven; this bounds hostile expansion without
+// rejecting the deep chains accepted by the tmux oracle.
+pub(in crate::handler) const RUN_SHELL_COMMAND_NESTING_LIMIT: usize = 1024;
+
+tokio::task_local! {
+    static QUEUED_COMMAND_CONTEXT: QueueExecutionContext;
+    static QUEUED_DISPLAY_TARGET_CLIENT: QueuedDisplayTargetClient;
+}
+
+#[derive(Clone)]
+pub(in crate::handler) enum QueuedDisplayTargetClient {
+    Missing,
+    Attached(ActiveAttachIdentity),
+    Control(ControlClientIdentity),
+    ResolutionError(RmuxError),
+}
+
+pub(in crate::handler) fn queued_display_target_client() -> Option<QueuedDisplayTargetClient> {
+    QUEUED_DISPLAY_TARGET_CLIENT.try_with(Clone::clone).ok()
+}
+
+async fn with_queued_display_target_client<T, F>(
+    target_client: Option<QueuedDisplayTargetClient>,
+    future: F,
+) -> T
+where
+    F: Future<Output = T>,
+{
+    match target_client {
+        Some(target_client) => {
+            QUEUED_DISPLAY_TARGET_CLIENT
+                .scope(target_client, future)
+                .await
+        }
+        None => future.await,
+    }
+}
+
+impl RequestHandler {
+    async fn capture_queued_display_target_client(
+        &self,
+        requester_pid: u32,
+        invocation: &QueueInvocation,
+    ) -> Option<QueuedDisplayTargetClient> {
+        let target_client = match invocation {
+            QueueInvocation::Request(Request::DisplayMessage(_)) => None,
+            QueueInvocation::Request(Request::DisplayMessageExt(request)) => {
+                request.target_client.as_deref()
+            }
+            _ => return None,
+        };
+        if target_client.is_none() {
+            return current_expected_attach_identity()
+                .map(QueuedDisplayTargetClient::Attached)
+                .or_else(|| {
+                    current_control_queue_identity(requester_pid)
+                        .map(QueuedDisplayTargetClient::Control)
+                });
+        }
+        Some(
+            match self
+                .find_display_message_client(
+                    requester_pid,
+                    target_client.expect("target client was checked above"),
+                )
+                .await
+            {
+                Ok(Some(ManagedClient::Attach { pid, attach_id })) => {
+                    let active_attach = self.active_attach.lock().await;
+                    match active_attach
+                        .by_pid
+                        .get(&pid)
+                        .filter(|active| active.id == attach_id)
+                    {
+                        Some(active) => QueuedDisplayTargetClient::Attached(active.identity(pid)),
+                        None => QueuedDisplayTargetClient::Missing,
+                    }
+                }
+                Ok(Some(ManagedClient::Control(identity))) => {
+                    QueuedDisplayTargetClient::Control(identity)
+                }
+                Ok(None) => QueuedDisplayTargetClient::Missing,
+                Err(error) => QueuedDisplayTargetClient::ResolutionError(error),
+            },
+        )
+    }
+}
+
+pub(in crate::handler) fn queued_command_has_mouse_origin() -> bool {
+    queued_command_mouse_event().is_some()
+}
+
+pub(in crate::handler) fn queued_command_mouse_event() -> Option<AttachedMouseEvent> {
+    queued_command_context().and_then(|context| context.mouse_event)
+}
+
+pub(in crate::handler) fn queued_command_context() -> Option<QueueExecutionContext> {
+    QUEUED_COMMAND_CONTEXT.try_with(Clone::clone).ok()
+}
 
 struct QueuedCommandExecution {
     action: QueueCommandAction,
     attached_switch_target: Option<Target>,
+    current_session_transition: Option<QueuedCurrentSessionTransition>,
+    session_rename: Option<QueuedSessionRename>,
 }
 
 impl RequestHandler {
@@ -197,10 +343,16 @@ impl RequestHandler {
         &self,
         requester_pid: u32,
         commands: ParsedCommands,
-        context: QueueExecutionContext,
+        mut context: QueueExecutionContext,
     ) -> Result<CommandOutput, RmuxError> {
         let result = self
-            .execute_command_queue(requester_pid, commands, context, QueueMode::Detached, None)
+            .execute_command_queue(
+                requester_pid,
+                commands,
+                &mut context,
+                QueueMode::Detached,
+                None,
+            )
             .await;
         match result.error {
             Some(error) => Err(error),
@@ -214,10 +366,11 @@ impl RequestHandler {
         expected_control_id: u64,
         commands: ParsedCommands,
     ) -> ControlCommandResult {
+        let mut context = QueueExecutionContext::without_caller_cwd();
         self.execute_command_queue(
             requester_pid,
             commands,
-            QueueExecutionContext::without_caller_cwd(),
+            &mut context,
             QueueMode::Control,
             Some(expected_control_id),
         )
@@ -346,6 +499,7 @@ impl RequestHandler {
                 requester_pane_id,
                 attached_session: attached_session.as_ref(),
                 current_target: context.current_target.as_ref(),
+                missing_current_target_fallback: context.missing_current_target_fallback(),
                 mouse_target: context.mouse_target.as_ref(),
                 marked_target: marked_target.as_ref(),
             });
@@ -411,7 +565,7 @@ impl RequestHandler {
         &self,
         requester_pid: u32,
         commands: ParsedCommands,
-        context: QueueExecutionContext,
+        context: &mut QueueExecutionContext,
         mode: QueueMode,
         expected_control_id: Option<u64>,
     ) -> ControlCommandResult {
@@ -427,6 +581,8 @@ impl RequestHandler {
         }
         let control_identity = expected_control_id
             .map(|control_id| ControlClientIdentity::new(requester_pid, control_id));
+        let response_stream_is_active =
+            control_identity.is_some_and(control_command_response_stream_is_active);
         if control_queue_eof_action(control_identity) == ControlQueueEofAction::StopFrame {
             return ControlCommandResult {
                 stdout: Vec::new(),
@@ -451,7 +607,7 @@ impl RequestHandler {
             };
         }
         let mut queue = CommandQueue::from_parsed(commands);
-        let mut contexts = VecDeque::from(vec![context; queue.len()]);
+        let mut contexts = VecDeque::from(vec![context.clone(); queue.len()]);
         let mut stdout = Vec::new();
         let mut errors = Vec::new();
         let mut source_file_errors = Vec::new();
@@ -459,6 +615,7 @@ impl RequestHandler {
         let mut exit_status = None;
         let mut inserted_command_count = 0_usize;
         let mut server_shutdown_started = false;
+        let mut child_guard_stream_started = false;
 
         'command_queue: loop {
             if queue.is_empty() {
@@ -512,6 +669,17 @@ impl RequestHandler {
             let item_context = contexts
                 .pop_front()
                 .expect("queue item context must stay aligned");
+            if response_stream_is_active && child_guard_stream_started {
+                let origin = item_context
+                    .control_queue_origin()
+                    .unwrap_or(ControlQueueCommandOrigin::QueueContinuation);
+                if !send_control_command_response_event(
+                    control_identity.expect("response streams have a control identity"),
+                    ControlCommandResponseEvent::FrameStarted { origin },
+                ) {
+                    break 'command_queue;
+                }
+            }
             let command_execution = self.execute_queued_command(
                 requester_pid,
                 item.command().clone(),
@@ -543,8 +711,46 @@ impl RequestHandler {
                         context.rebase_current_target_after_attached_switch(target.clone());
                     }
                 }
+                if let Some(rename) = execution.session_rename {
+                    rename.apply(context);
+                    for context in &mut contexts {
+                        rename.apply(context);
+                    }
+                }
+                if let Some(transition) = execution.current_session_transition {
+                    transition.apply(context);
+                    for context in &mut contexts {
+                        transition.apply(context);
+                    }
+                }
                 execution.action
             });
+            let starts_child_guard_stream = response_stream_is_active
+                && !child_guard_stream_started
+                && command_action.as_ref().is_ok_and(|action| {
+                    let QueueCommandAction::InsertAfter { batches, .. } = action else {
+                        return false;
+                    };
+                    let inserted = batches.iter().fold(0_usize, |count, (commands, _)| {
+                        count.saturating_add(parsed_command_count(commands))
+                    });
+                    let insertion_fits = inserted_command_count.saturating_add(inserted)
+                        <= CONTROL_QUEUE_INSERTED_COMMAND_LIMIT;
+                    insertion_fits
+                        && batches
+                            .iter()
+                            .any(|(_, context)| context.control_queue_origin().is_some())
+                });
+            if child_guard_stream_started || starts_child_guard_stream {
+                let (stdout, error) = control_command_frame_outcome(&command_action);
+                if !send_control_command_response_event(
+                    control_identity.expect("response streams have a control identity"),
+                    ControlCommandResponseEvent::FrameCompleted { stdout, error },
+                ) {
+                    break 'command_queue;
+                }
+                child_guard_stream_started = true;
+            }
             match command_action {
                 Ok(QueueCommandAction::Normal {
                     output: Some(output),
@@ -684,7 +890,7 @@ impl RequestHandler {
                     {
                         *context = context
                             .clone()
-                            .with_implicit_current_target(updated_target.clone());
+                            .refresh_implicit_current_target(updated_target.clone());
                     }
                 }
             }
@@ -704,8 +910,38 @@ impl RequestHandler {
         }
     }
 
-    #[async_recursion::async_recursion]
     async fn execute_queued_command(
+        &self,
+        requester_pid: u32,
+        command: ParsedCommand,
+        context: &QueueExecutionContext,
+        mode: QueueMode,
+        expected_control_id: Option<u64>,
+    ) -> Result<QueuedCommandExecution, RmuxError> {
+        let execution = QUEUED_COMMAND_CONTEXT
+            .scope(
+                context.clone(),
+                self.execute_queued_command_scoped(
+                    requester_pid,
+                    command,
+                    context,
+                    mode,
+                    expected_control_id,
+                ),
+            )
+            .await;
+        // Same applied-window-resize backstop as `run_dispatched_hooks`, for
+        // the invocations that never dispatch a `Request` (new-window,
+        // split-window, choose-tree, display-popup, source-file, ...). Every
+        // queued command therefore leaves the geometry queue empty, whether it
+        // came from a control client, a multi-command CLI invocation, a hook or
+        // a key binding.
+        self.publish_applied_window_resizes().await;
+        execution
+    }
+
+    #[async_recursion::async_recursion]
+    async fn execute_queued_command_scoped(
         &self,
         requester_pid: u32,
         command: ParsedCommand,
@@ -729,34 +965,126 @@ impl RequestHandler {
             .then(|| requester_environment_pane_id(requester_pid, &socket_path))
             .flatten();
         let invocation = {
-            let state = self.state.lock().await;
-            let marked_target = state.marked_pane_target();
-            let find_context = queue_target_find_context(QueueTargetFindContextInput {
-                sessions: &state.sessions,
-                options: &state.options,
-                requester_pane_id,
-                attached_session: attached_session.as_ref(),
-                current_target: context.current_target.as_ref(),
-                mouse_target: context.mouse_target.as_ref(),
-                marked_target: marked_target.as_ref(),
-            });
-            let run_shell_canfail_fallback_target =
-                context.run_shell_canfail_fallback_target().or_else(|| {
-                    (mode == QueueMode::Control)
-                        .then(|| find_context.current())
-                        .flatten()
+            let mut state = self.state.lock().await;
+            (|| -> Result<_, RmuxError> {
+                context.require_pinned_current_target(&state)?;
+                let retained_target = context.retained_lifecycle_target().cloned();
+                let lifecycle_plan = retained_target
+                    .as_ref()
+                    .map(|_| QueueLifecycleTargetPlan::for_command(&command_for_hooks))
+                    .transpose()?
+                    .flatten();
+                let special_target_plan = QueueSpecialTargetPlan::for_command(&command_for_hooks)?;
+                let retained_parse_target = match (&lifecycle_plan, retained_target.as_ref()) {
+                    (Some(plan), Some(retained_target)) => {
+                        plan.resolve_parse_target(retained_target, &state)?
+                    }
+                    _ => None,
+                };
+                let special_retained_parse_target = match special_target_plan.as_ref() {
+                    Some(plan) => plan.resolve_parse_target(retained_target.as_ref(), &state)?,
+                    None => None,
+                };
+                let current_target = if lifecycle_plan.is_some() {
+                    retained_parse_target.as_ref()
+                } else if special_retained_parse_target.is_some() {
+                    special_retained_parse_target.as_ref()
+                } else {
+                    context.current_target.as_ref()
+                };
+                let marked_target = state.marked_pane_target();
+                let find_context = queue_target_find_context(QueueTargetFindContextInput {
+                    sessions: &state.sessions,
+                    options: &state.options,
+                    requester_pane_id,
+                    attached_session: attached_session.as_ref(),
+                    current_target,
+                    missing_current_target_fallback: context.missing_current_target_fallback(),
+                    mouse_target: context.mouse_target.as_ref(),
+                    marked_target: marked_target.as_ref(),
                 });
-            parse_queue_invocation(
-                command,
-                context.caller_cwd.as_deref(),
-                &state.sessions,
-                &state.options,
-                &find_context,
-                context.canfail_fallback_target(),
-                run_shell_canfail_fallback_target,
-            )
+                let run_shell_canfail_fallback_target =
+                    context.run_shell_canfail_fallback_target().or_else(|| {
+                        (mode == QueueMode::Control)
+                            .then(|| find_context.current())
+                            .flatten()
+                    });
+                let queue_current_target = if lifecycle_plan.is_some() {
+                    retained_parse_target
+                        .as_ref()
+                        .or(special_retained_parse_target.as_ref())
+                } else {
+                    special_retained_parse_target
+                        .as_ref()
+                        .or(retained_parse_target.as_ref())
+                        .or(context.canfail_fallback_target())
+                };
+                let mut invocation = parse_queue_invocation(
+                    command,
+                    context.caller_cwd.as_deref(),
+                    &state.sessions,
+                    &state.options,
+                    &find_context,
+                    queue_current_target,
+                    run_shell_canfail_fallback_target,
+                )?;
+                if let Some(plan) = lifecycle_plan.as_ref() {
+                    plan.bind_implicit_target(&mut invocation, &state.sessions, &find_context)?;
+                }
+                let special_target_pending = match special_target_plan {
+                    Some(plan) => plan.bind(
+                        &mut invocation,
+                        &state,
+                        &find_context,
+                        retained_target.clone(),
+                    )?,
+                    None => None,
+                };
+                drop(find_context);
+                let special_target_binding = special_target_pending
+                    .map(|pending| pending.capture(&mut state))
+                    .transpose()?
+                    .map(Box::new);
+                if let QueueInvocation::NewWindow(command) = &mut invocation {
+                    let witness = new_window_runtime::QueuedNewWindowTargetWitness::capture(
+                        &mut state, command,
+                    )?;
+                    command.target_witness = Some(Box::new(witness));
+                }
+                let session_rename = QueuedSessionRename::capture(&invocation, &state)?;
+                let exact_target =
+                    QueueExactTargetCapture::capture(&command_for_hooks, &invocation, &mut state)
+                        .into_identity()?;
+                let lifecycle_target = match (lifecycle_plan, retained_target) {
+                    (Some(plan), Some(retained_target)) => {
+                        plan.capture(&invocation, &mut state, retained_target)?
+                    }
+                    _ => QueueLifecycleTargetCapture::default(),
+                };
+                let (mut target_identities, retained_lifecycle_target, retained_lifecycle_identity) =
+                    lifecycle_target.into_parts();
+                if let Some(exact_target) = exact_target {
+                    target_identities.push(exact_target);
+                }
+                target_identities.dedup();
+                Ok::<_, RmuxError>((
+                    invocation,
+                    target_identities,
+                    retained_lifecycle_target,
+                    retained_lifecycle_identity,
+                    special_target_binding,
+                    session_rename,
+                ))
+            })()
         };
-        let invocation = match invocation {
+        let (
+            invocation,
+            target_identities,
+            retained_lifecycle_target,
+            retained_lifecycle_identity,
+            special_target_binding,
+            session_rename,
+        ) = match invocation {
             Ok(invocation) => invocation,
             Err(error) => {
                 self.run_command_error_hook_for_parsed_command(
@@ -773,19 +1101,40 @@ impl RequestHandler {
                 ));
             }
         };
+        let queued_display_target_client = self
+            .capture_queued_display_target_client(requester_pid, &invocation)
+            .await;
+        #[cfg(test)]
+        queue_exact_target::pause_after_queue_exact_target_capture(self, command_for_hooks.name())
+            .await;
         let can_write = self.requester_can_write(requester_pid).await;
         if !can_write && !queue_invocation_allowed_for_read_only(&invocation) {
             return Err(RmuxError::Server("client is read-only".to_owned()));
         }
-        let request_invocation = matches!(
-            &invocation,
+        let request_invocation = match &invocation {
+            QueueInvocation::RunShell(command) => {
+                !command.request.as_commands || command.request.background
+            }
             QueueInvocation::Request(_)
-                | QueueInvocation::RunShell(_)
-                | QueueInvocation::NewWindow(_)
-                | QueueInvocation::SplitWindow(_)
-        );
+            | QueueInvocation::NewWindow(_)
+            | QueueInvocation::SplitWindow(_) => true,
+            _ => false,
+        };
+        let queued_success_hook = match &invocation {
+            QueueInvocation::ListWindowsAll(command) => Some((
+                HookName::AfterListWindows,
+                command.hook_target.clone().map(Target::Session),
+            )),
+            _ => None,
+        };
+        let hook_current_target = queued_success_hook
+            .as_ref()
+            .and_then(|(_, target)| target.clone())
+            .or_else(|| context.current_target.clone());
 
         let mut attached_switch_target = None;
+        let mut committed_current_session_transition = None;
+        let mut committed_session_rename = None;
         let result = match invocation {
             QueueInvocation::NoOp => Ok(QueueCommandAction::Normal {
                 output: None,
@@ -795,7 +1144,7 @@ impl RequestHandler {
             }),
             QueueInvocation::Request(request) => {
                 let explicit_target_run_shell = match &request {
-                    Request::RunShell(request) => request.target.clone(),
+                    Request::RunShell(request) if !request.as_commands => request.target.clone(),
                     _ => None,
                 };
                 let explicit_target_run_shell = match explicit_target_run_shell {
@@ -807,20 +1156,44 @@ impl RequestHandler {
                 };
                 let request = apply_queue_context_to_request(request, context, false);
                 let request = crate::server_access::apply_access_policy(request, can_write)?;
+                let capture_control_response = mode == QueueMode::Control
+                    && (context.run_shell_command_depth() == 0
+                        || context.control_queue_origin().is_some())
+                    && matches!(
+                        &request,
+                        Request::DisplayMessage(_) | Request::DisplayMessageExt(_)
+                    );
                 let request_for_hooks = request.clone();
                 let captures_client_transition = captures_attached_client_transition(&request);
-                let dispatch = Box::pin(self.dispatch_captured_with_client_name(
-                    requester_pid,
-                    u64::from(requester_pid),
-                    request,
-                    context.client_name.clone(),
+                let dispatch = Box::pin(maybe_capture_control_command_response(
+                    capture_control_response,
+                    with_queued_display_target_client(
+                        queued_display_target_client,
+                        super::with_expected_stable_target_identities(
+                            target_identities,
+                            retained_lifecycle_target,
+                            retained_lifecycle_identity,
+                            self.dispatch_captured_with_client_name(
+                                requester_pid,
+                                u64::from(requester_pid),
+                                request,
+                                context.client_name.clone(),
+                            ),
+                        ),
+                    ),
                 ));
-                let ((outcome, inline_hooks), switch_client_capture) = if captures_client_transition
-                {
-                    capture_switch_client_target_identity(dispatch).await
-                } else {
-                    (dispatch.await, Default::default())
-                };
+                let dispatch =
+                    QueuedCurrentSessionTransition::capture(context, &request_for_hooks, dispatch);
+                let (((outcome, inline_hooks), current_session_transition), switch_client_capture) =
+                    if captures_client_transition {
+                        capture_switch_client_target_identity(dispatch).await
+                    } else {
+                        (dispatch.await, Default::default())
+                    };
+                committed_current_session_transition = current_session_transition
+                    .and_then(|transition| transition.commit(&outcome.response));
+                committed_session_rename =
+                    session_rename.and_then(|rename| rename.commit(&outcome.response));
                 if captures_client_transition {
                     if let Response::SwitchClient(response) = &outcome.response {
                         let targeted_client =
@@ -852,18 +1225,12 @@ impl RequestHandler {
                     } else {
                         false
                     };
-                let inline_hook_names = inline_hooks
-                    .iter()
-                    .map(|pending| pending.hook)
-                    .collect::<Vec<_>>();
-                self.run_inline_hooks(requester_pid, inline_hooks, Some(&command_for_hooks))
-                    .await;
-                self.run_request_hooks(
+                self.run_dispatched_hooks(
                     requester_pid,
                     &request_for_hooks,
                     &outcome.response,
+                    inline_hooks,
                     Some(&command_for_hooks),
-                    &inline_hook_names,
                 )
                 .await;
                 let action = match mode {
@@ -886,79 +1253,89 @@ impl RequestHandler {
             }
             QueueInvocation::RunShell(command) => {
                 let target_missing_canfail = command.target_missing_canfail;
+                let inserts_commands = command.request.as_commands && !command.request.background;
                 let explicit_target_run_shell = command.request.target.clone();
                 let request = Request::RunShell(Box::new(command.request));
-                let explicit_target_run_shell = match explicit_target_run_shell {
-                    Some(target) => self
-                        .pane_id_for_slot_target(&target)
-                        .await
-                        .map(|pane_id| (target, pane_id)),
-                    None => None,
-                };
                 let request =
                     apply_queue_context_to_request(request, context, target_missing_canfail);
                 let request = crate::server_access::apply_access_policy(request, can_write)?;
-                let request_for_hooks = request.clone();
                 let Request::RunShell(request) = request else {
                     return Err(RmuxError::Server(
                         "queued run-shell lost its request payload".to_owned(),
                     ));
                 };
                 let client_name = context.client_name.clone();
-                let (outcome, inline_hooks) = capture_inline_hooks(async {
-                    crate::pane_io::HandleOutcome::response(
-                        self.handle_queued_run_shell_with_client_name(
-                            requester_pid,
-                            *request,
-                            client_name,
-                            target_missing_canfail,
-                        )
-                        .await,
+                if inserts_commands {
+                    self.execute_queued_run_shell_commands(
+                        requester_pid,
+                        *request,
+                        client_name,
+                        target_missing_canfail,
+                        context,
+                        special_target_binding.as_deref(),
                     )
-                })
-                .await;
-                let targeted_output_delivered =
-                    if let Some((target, pane_id)) = explicit_target_run_shell.as_ref() {
-                        self.deliver_targeted_run_shell_output(
-                            requester_pid,
-                            target,
-                            *pane_id,
-                            &outcome.response,
-                        )
-                        .await
-                    } else {
-                        false
-                    };
-                let inline_hook_names = inline_hooks
-                    .iter()
-                    .map(|pending| pending.hook)
-                    .collect::<Vec<_>>();
-                self.run_inline_hooks(requester_pid, inline_hooks, Some(&command_for_hooks))
-                    .await;
-                self.run_request_hooks(
-                    requester_pid,
-                    &request_for_hooks,
-                    &outcome.response,
-                    Some(&command_for_hooks),
-                    &inline_hook_names,
-                )
-                .await;
-                let action = match mode {
-                    QueueMode::Detached => queue_action_from_response(outcome.response),
-                    QueueMode::Control => {
-                        self.control_queue_action_from_outcome(
-                            requester_pid,
-                            expected_control_id.expect("control queues capture a client identity"),
-                            request_for_hooks,
-                            outcome,
-                        )
-                        .await
-                    }
-                };
-                if targeted_output_delivered {
-                    action.map(QueueCommandAction::without_output)
+                    .await
                 } else {
-                    action
+                    let explicit_target_run_shell = match explicit_target_run_shell {
+                        Some(target) => self
+                            .pane_id_for_slot_target(&target)
+                            .await
+                            .map(|pane_id| (target, pane_id)),
+                        None => None,
+                    };
+                    let request_for_hooks = Request::RunShell(request.clone());
+                    let (outcome, inline_hooks) = capture_inline_hooks(async {
+                        crate::pane_io::HandleOutcome::response(
+                            self.handle_queued_run_shell_with_client_name(
+                                requester_pid,
+                                *request,
+                                client_name,
+                                target_missing_canfail,
+                                context,
+                                special_target_binding.as_deref(),
+                            )
+                            .await,
+                        )
+                    })
+                    .await;
+                    let targeted_output_delivered =
+                        if let Some((target, pane_id)) = explicit_target_run_shell.as_ref() {
+                            self.deliver_targeted_run_shell_output(
+                                requester_pid,
+                                target,
+                                *pane_id,
+                                &outcome.response,
+                            )
+                            .await
+                        } else {
+                            false
+                        };
+                    self.run_dispatched_hooks(
+                        requester_pid,
+                        &request_for_hooks,
+                        &outcome.response,
+                        inline_hooks,
+                        Some(&command_for_hooks),
+                    )
+                    .await;
+                    let action = match mode {
+                        QueueMode::Detached => queue_action_from_response(outcome.response),
+                        QueueMode::Control => {
+                            self.control_queue_action_from_outcome(
+                                requester_pid,
+                                expected_control_id
+                                    .expect("control queues capture a client identity"),
+                                request_for_hooks,
+                                outcome,
+                            )
+                            .await
+                        }
+                    };
+                    if targeted_output_delivered {
+                        action.map(QueueCommandAction::without_output)
+                    } else {
+                        action
+                    }
                 }
             }
             QueueInvocation::StartServer => Ok(QueueCommandAction::Normal {
@@ -969,19 +1346,38 @@ impl RequestHandler {
             }),
             QueueInvocation::ListCommands(command) => self.execute_queued_list_commands(command),
             QueueInvocation::NewWindow(command) => {
-                self.execute_queued_new_window(requester_pid, command, context)
-                    .await
+                super::with_expected_stable_target_identities(
+                    target_identities,
+                    retained_lifecycle_target,
+                    retained_lifecycle_identity,
+                    // Keep the transaction future out of every recursive queue frame.
+                    Box::pin(self.execute_queued_new_window(requester_pid, command, context)),
+                )
+                .await
             }
             QueueInvocation::IfShell(command) => {
-                self.execute_queued_if_shell(requester_pid, command, context)
-                    .await
+                self.execute_queued_if_shell(
+                    requester_pid,
+                    command,
+                    context,
+                    special_target_binding.as_deref(),
+                )
+                .await
             }
             QueueInvocation::SourceFile(command) => {
-                self.execute_queued_source_file(requester_pid, command, context)
-                    .await
+                self.execute_queued_source_file(
+                    requester_pid,
+                    command,
+                    context,
+                    special_target_binding.as_deref(),
+                )
+                .await
             }
             QueueInvocation::ListPanesAll(command) => {
                 self.execute_queued_list_panes_all(command).await
+            }
+            QueueInvocation::ListWindowsAll(command) => {
+                self.execute_queued_list_windows_all(command).await
             }
             QueueInvocation::SplitWindow(command) => {
                 self.execute_queued_split_window(
@@ -1017,11 +1413,24 @@ impl RequestHandler {
             }
         };
 
+        if result.is_ok() {
+            if let Some((hook, _)) = queued_success_hook {
+                self.run_command_success_hook_for_parsed_command(
+                    requester_pid,
+                    hook,
+                    &command_for_hooks,
+                    hook_current_target.clone(),
+                    attached_session.as_ref(),
+                )
+                .await;
+            }
+        }
+
         if result.is_err() && !request_invocation {
             self.run_command_error_hook_for_parsed_command(
                 requester_pid,
                 &command_for_hooks,
-                context.current_target.clone(),
+                hook_current_target,
                 attached_session.as_ref(),
             )
             .await;
@@ -1031,6 +1440,8 @@ impl RequestHandler {
             .map(|action| QueuedCommandExecution {
                 action,
                 attached_switch_target,
+                current_session_transition: committed_current_session_transition,
+                session_rename: committed_session_rename,
             })
             .map_err(|error| source_file_context_error(error, &command_for_hooks, context))
     }
@@ -1184,6 +1595,45 @@ impl RequestHandler {
         })
     }
 
+    async fn execute_queued_list_windows_all(
+        &self,
+        command: self::list_parse::ParsedListWindowsAllCommand,
+    ) -> Result<QueueCommandAction, RmuxError> {
+        #[cfg(windows)]
+        if format_references_pane_pid(command.format.as_deref())
+            || format_references_pane_pid(command.filter.as_deref())
+        {
+            self.wait_for_windows_deferred_all_pane_pids().await;
+        }
+        let session_names = {
+            let state = self.state.lock().await;
+            state
+                .sessions
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect::<Vec<_>>()
+        };
+        let mut attached_counts = std::collections::HashMap::new();
+        for session_name in session_names {
+            attached_counts.insert(
+                session_name.clone(),
+                self.attached_count(&session_name).await,
+            );
+        }
+        let response = {
+            let state = self.state.lock().await;
+            state.list_windows_all(crate::pane_terminals::ListWindowsAllSelection {
+                socket_path: &self.socket_path(),
+                format: command.format.as_deref(),
+                attached_counts: &attached_counts,
+                filter: command.filter.as_deref(),
+                sort_order: command.sort_order.as_deref(),
+                reversed: command.reversed,
+            })?
+        };
+        queue_action_from_response(Response::ListWindows(response))
+    }
+
     async fn execute_queued_mouse_resize_pane(
         &self,
         requester_pid: u32,
@@ -1264,6 +1714,7 @@ fn queue_invocation_allowed_for_read_only(invocation: &QueueInvocation) -> bool 
             | QueueInvocation::ListCommands(_)
             | QueueInvocation::NewWindow(_)
             | QueueInvocation::ListPanesAll(_)
+            | QueueInvocation::ListWindowsAll(_)
             | QueueInvocation::SplitWindow(_)
     )
 }
@@ -1328,6 +1779,37 @@ fn append_queue_stdout(
     }
     stdout.extend_from_slice(bytes);
     Ok(())
+}
+
+fn control_command_frame_outcome(
+    action: &Result<QueueCommandAction, RmuxError>,
+) -> (Vec<u8>, Option<RmuxError>) {
+    match action {
+        Ok(QueueCommandAction::Normal {
+            output,
+            error,
+            source_file_error,
+            ..
+        })
+        | Ok(QueueCommandAction::InsertAfter {
+            output,
+            error,
+            source_file_error,
+            ..
+        }) => (
+            output
+                .as_ref()
+                .map(|output| output.stdout().to_vec())
+                .unwrap_or_default(),
+            aggregate_rmux_errors(
+                [error.clone(), source_file_error.clone()]
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+            ),
+        ),
+        Err(error) => (Vec::new(), Some(error.clone())),
+    }
 }
 
 fn parsed_command_count(commands: &ParsedCommands) -> usize {
@@ -1522,7 +2004,7 @@ impl RequestHandler {
                 )
                 .await?;
                 self.emit_client_attached_identity(
-                    requester_pid,
+                    control_client_name(requester_pid),
                     response.session_name.clone(),
                     session_id,
                 )

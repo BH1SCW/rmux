@@ -4,9 +4,12 @@ pub(crate) use crate::control_mode::ControlModeUpgrade;
 use crate::daemon::ShutdownHandle;
 #[cfg(any(unix, windows))]
 use crate::handler::{
-    with_control_queue_eof_cancellation, with_control_queue_identity, ControlClientIdentity,
+    with_control_command_response_sink, with_control_queue_eof_cancellation,
+    with_control_queue_identity, ControlClientIdentity, ControlCommandResponseSink,
     ControlQueueDrainLease, ControlQueueEofCancellation, RequestHandler,
 };
+#[cfg(any(unix, windows))]
+use rmux_core::command_parser::{CommandArgument, ParsedCommands};
 #[cfg(any(unix, windows))]
 use rmux_ipc::LocalStream;
 #[cfg(windows)]
@@ -45,7 +48,7 @@ use output_queue::{ensure_control_newline, flush_output_queue, ControlOutputQueu
 #[path = "control/command_numbering.rs"]
 mod command_numbering;
 #[cfg(any(unix, windows))]
-use command_numbering::ControlCommandNumbering;
+use command_numbering::{ControlCommandNumbering, ControlCommandOrigin};
 
 #[path = "control/command_validation.rs"]
 mod command_validation;
@@ -59,6 +62,16 @@ use subscriptions::{
     drain_ready_pane_events, handle_pane_event, refresh_subscriptions, PaneEvent, PaneSubscription,
     PaneSubscriptionStart,
 };
+
+#[path = "control/session_attachment.rs"]
+mod session_attachment;
+#[cfg(any(unix, windows))]
+use session_attachment::ControlSessionAttachment;
+
+#[path = "control/eof_completion.rs"]
+mod eof_completion;
+#[cfg(any(unix, windows))]
+use eof_completion::ControlEofCompletion;
 
 #[cfg(any(unix, windows))]
 const MAX_DEFERRED_CONTROL_NOTIFICATIONS: usize = 1024;
@@ -75,6 +88,29 @@ pub(crate) fn validate_initial_control_command_count(count: usize) -> Result<(),
     Err(RmuxError::Server(format!(
         "too many initial control-mode commands: {count} (maximum {MAX_INITIAL_CONTROL_COMMANDS})"
     )))
+}
+
+#[cfg(any(unix, windows))]
+fn control_commands_require_drain(commands: &ParsedCommands) -> bool {
+    !commands.assignments().is_empty()
+        || !commands
+            .commands()
+            .iter()
+            .all(control_command_is_cancel_safe_wait)
+}
+
+#[cfg(any(unix, windows))]
+fn control_command_is_cancel_safe_wait(command: &rmux_core::command_parser::ParsedCommand) -> bool {
+    if command.name() != "wait-for" {
+        return false;
+    }
+    match command.arguments() {
+        [CommandArgument::String(_channel)] => true,
+        [CommandArgument::String(flag), CommandArgument::String(_channel)] => {
+            matches!(flag.as_str(), "--" | "-L")
+        }
+        _ => false,
+    }
 }
 #[cfg(any(unix, windows))]
 const MAX_CONTROL_LINE_BYTES: usize = 1024 * 1024;
@@ -130,6 +166,26 @@ pub(crate) enum ControlServerEvent {
     Refresh,
     Notification(String),
     Exit(Option<String>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ControlQueueCommandOrigin {
+    SourceFile { depth: usize },
+    IfShell,
+    RunShell { depth: usize },
+    QueueContinuation,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum ControlCommandResponseEvent {
+    FrameStarted {
+        origin: ControlQueueCommandOrigin,
+    },
+    Notification(String),
+    FrameCompleted {
+        stdout: Vec<u8>,
+        error: Option<RmuxError>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -233,8 +289,17 @@ async fn forward_control_inner(
         &initial_socket_bytes,
     )?;
     let mut read_buffer = [0_u8; 8192];
-    while queued_lines.len() < initial_command_count {
-        let bytes_read = read_half.read(&mut read_buffer).await?;
+    let mut shutdown_draining = shutdown.has_changed().unwrap_or(true);
+    while queued_lines.len() < initial_command_count && !shutdown_draining {
+        let bytes_read = tokio::select! {
+            biased;
+            result = shutdown.changed() => {
+                let _ = result;
+                shutdown_draining = true;
+                continue;
+            }
+            result = read_half.read(&mut read_buffer) => result?,
+        };
         if bytes_read == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -251,29 +316,46 @@ async fn forward_control_inner(
             &read_buffer[..bytes_read],
         )?;
     }
+    if shutdown_draining {
+        input_buffer.clear();
+        queued_lines.clear();
+        queued_input_bytes = 0;
+    }
     let mut output_queue = ControlOutputQueue::default();
     let mut subscriptions = HashMap::new();
     let mut paused_panes = HashSet::new();
     let mut deferred_server_events = DeferredServerEvents::default();
-    let mut input_closed = false;
+    let mut input_closed = shutdown_draining;
     let mut eof_queue_lease = None;
     let mut eof_transition = None;
     #[cfg(windows)]
-    if consume_control_eof_marker(
+    let initial_stdin_eof_marker = consume_control_eof_marker(
         &mut input_buffer,
         &mut queued_lines,
         &mut queued_input_bytes,
-    ) {
+    );
+    #[cfg(windows)]
+    if initial_stdin_eof_marker {
         input_closed = true;
         acquire_control_eof_queue_lease(&mut eof_queue_lease, &handler, control_identity).await;
         arm_control_eof_transition(&mut eof_transition);
     }
-    let mut session_name: Option<SessionName> = handler.control_session_name(requester_pid).await;
+    let mut attachment =
+        ControlSessionAttachment::new(handler.control_session_name(requester_pid).await);
     let mut flags: ControlClientFlags = handler
         .control_client_flags(requester_pid)
         .await
         .unwrap_or_default();
     let mut current_command: Option<ActiveControlCommand> = None;
+    let mut current_response_frame: Option<ActiveControlResponseFrame> = None;
+    let mut current_response_notifications: Option<mpsc::Receiver<ControlCommandResponseEvent>> =
+        None;
+    let mut initial_command_completion_pending = false;
+    let mut eof_completion = ControlEofCompletion::default();
+    #[cfg(windows)]
+    if initial_stdin_eof_marker {
+        eof_completion.observe_stdin_eof_marker(attachment.is_attached(), !queued_lines.is_empty());
+    }
     let mut command_numbering = if initial_command_count == 0 {
         let initial_timestamp = unix_epoch_seconds();
         output_queue.enqueue_line(
@@ -292,7 +374,7 @@ async fn forward_control_inner(
     refresh_subscriptions(
         &handler,
         control_identity,
-        session_name.as_ref(),
+        attachment.session_name(),
         &mut subscriptions,
         pane_event_tx.clone(),
         PaneSubscriptionStart::Now,
@@ -303,7 +385,7 @@ async fn forward_control_inner(
             handler: &handler,
             control_identity,
             requester_pid,
-            session_name: &mut session_name,
+            session_name: attachment.session_name_mut(),
             subscriptions: &mut subscriptions,
             pane_event_tx: pane_event_tx.clone(),
             pane_event_rx: &mut pane_event_rx,
@@ -319,14 +401,25 @@ async fn forward_control_inner(
     }
 
     loop {
+        if !shutdown_draining && shutdown.has_changed().unwrap_or(true) {
+            shutdown_draining = true;
+            input_closed = true;
+            input_buffer.clear();
+            queued_lines.clear();
+            queued_input_bytes = 0;
+            eof_transition = None;
+            if let Some(command) = current_command.as_ref() {
+                command.eof_cancellation.cancel_for_eof();
+            }
+        }
         if current_command.is_none() {
-            let reconcile_ready_control_attach =
-                input_closed && mode.is_control_control() && session_name.is_none();
+            let reconcile_ready_control_events = initial_command_completion_pending
+                || (input_closed && !control_control_waits_for_attached_session(mode, &attachment));
             let mut event_context = ServerEventContext {
                 handler: &handler,
                 control_identity,
                 requester_pid,
-                session_name: &mut session_name,
+                session_name: attachment.session_name_mut(),
                 subscriptions: &mut subscriptions,
                 pane_event_tx: pane_event_tx.clone(),
                 pane_event_rx: &mut pane_event_rx,
@@ -339,14 +432,15 @@ async fn forward_control_inner(
             if flush_deferred_server_events(&mut event_context).await? {
                 return Ok(());
             }
-            if reconcile_ready_control_attach {
+            if reconcile_ready_control_events {
                 // A successful attach publishes its session-change event before
-                // the command task returns. When EOF and both futures are ready,
-                // the biased select below deliberately observes command
+                // the command task returns. When completion and both futures are
+                // ready, the biased select below deliberately observes command
                 // completion first. Reconcile the bounded snapshot of events
-                // that were already published before treating a still-unbound
-                // -CC client as terminal. New arrivals are left to the select,
-                // so a continuous producer cannot starve EOF.
+                // already published before deciding whether the completed CLI
+                // batch is unattached or treating an EOF-bound client as
+                // terminal. New arrivals are left to the select, so a continuous
+                // producer cannot starve either terminal decision.
                 let ready_server_event_count = server_events.len();
                 for _ in 0..ready_server_event_count {
                     let Ok(event) = server_events.try_recv() else {
@@ -358,16 +452,52 @@ async fn forward_control_inner(
                 }
             }
         }
+        eof_completion.observe_attachment(
+            attachment.is_attached(),
+            current_command.is_some() || !queued_lines.is_empty(),
+        );
+        if output_queue.is_transport_closed()
+            && input_closed
+            && current_command.is_none()
+            && queued_lines.is_empty()
+        {
+            // A terminal write failure makes an already-closed input queue
+            // reclaimable, including persistent attached `-CC`. It does not
+            // itself prove read EOF: complete frames may still be buffered in
+            // the pipe, so open input must keep draining until the read side
+            // independently closes.
+            return Ok(());
+        }
+        if shutdown_draining && current_command.is_none() {
+            output_queue.enqueue_line(
+                format_exit_line(Some("server shutting down")).into_bytes(),
+                false,
+            );
+            flush_output_queue(&mut output_queue, &mut write_half, flags, &mut paused_panes)
+                .await?;
+            return Ok(());
+        }
         if lifecycle.closing.load(Ordering::SeqCst) && current_command.is_none() {
             output_queue.enqueue_line(format_exit_line(None).into_bytes(), false);
             flush_output_queue(&mut output_queue, &mut write_half, flags, &mut paused_panes)
                 .await?;
             return Ok(());
         }
-        if input_closed
+        if initial_command_completion_pending && current_command.is_none() {
+            initial_command_completion_pending = false;
+            if !attachment.is_attached() {
+                output_queue.enqueue_line(format_exit_line(None).into_bytes(), false);
+                flush_output_queue(&mut output_queue, &mut write_half, flags, &mut paused_panes)
+                    .await?;
+                write_half.shutdown().await?;
+                return Ok(());
+            }
+        }
+        if !shutdown_draining
+            && input_closed
             && current_command.is_none()
             && queued_lines.is_empty()
-            && !control_control_waits_for_attached_session(mode, session_name.as_ref())
+            && !control_control_waits_for_attached_session(mode, &attachment)
         {
             // Any incomplete line remaining in input_buffer after EOF is
             // discarded, matching tmux's `evbuffer_readln` semantics. EOF
@@ -380,13 +510,15 @@ async fn forward_control_inner(
             return Ok(());
         }
 
-        while current_command.is_none() {
-            let Some(line) = queued_lines.pop_front() else {
+        while !shutdown_draining && current_command.is_none() {
+            let Some(next_line) = queued_lines.front() else {
                 break;
             };
-            queued_input_bytes = queued_input_bytes.saturating_sub(line.len());
             #[cfg(windows)]
-            if line == CONTROL_STDIN_EOF_MARKER {
+            if next_line == CONTROL_STDIN_EOF_MARKER {
+                queued_lines
+                    .pop_front()
+                    .expect("peeked control EOF marker remains queued");
                 input_closed = true;
                 acquire_control_eof_queue_lease(&mut eof_queue_lease, &handler, control_identity)
                     .await;
@@ -394,14 +526,39 @@ async fn forward_control_inner(
                 input_buffer.clear();
                 queued_lines.clear();
                 queued_input_bytes = 0;
+                eof_completion.observe_stdin_eof_marker(attachment.is_attached(), false);
                 break;
             }
-            if line.is_empty() {
+            if next_line.is_empty() {
+                queued_lines
+                    .pop_front()
+                    .expect("peeked empty control line remains queued");
                 output_queue.enqueue_line(format_exit_line(None).into_bytes(), false);
                 flush_output_queue(&mut output_queue, &mut write_half, flags, &mut paused_panes)
                     .await?;
                 return Ok(());
             }
+            let parsed_commands = handler
+                .parse_control_commands(next_line)
+                .await
+                .and_then(validate_control_command_arguments);
+            let requires_drain = parsed_commands
+                .as_ref()
+                .is_ok_and(control_commands_require_drain);
+            let Some(normal_request_guard) = handler.try_begin_normal_request(requires_drain)
+            else {
+                shutdown_draining = true;
+                input_closed = true;
+                input_buffer.clear();
+                queued_lines.clear();
+                queued_input_bytes = 0;
+                eof_transition = None;
+                break;
+            };
+            let line = queued_lines
+                .pop_front()
+                .expect("admitted control command remains queued");
+            queued_input_bytes = queued_input_bytes.saturating_sub(line.len());
 
             let timestamp = unix_epoch_seconds();
             let command_frame = command_numbering.next_frame();
@@ -418,30 +575,40 @@ async fn forward_control_inner(
             flush_output_queue(&mut output_queue, &mut write_half, flags, &mut paused_panes)
                 .await?;
 
-            match handler
-                .parse_control_commands(&line)
-                .await
-                .and_then(validate_control_command_arguments)
-            {
+            match parsed_commands {
                 Ok(commands) => {
+                    eof_completion.command_started(&commands);
                     let handler = Arc::clone(&handler);
                     let eof_cancellation = ControlQueueEofCancellation::new(control_identity);
                     if input_closed {
                         eof_cancellation.cancel_for_eof();
                     }
                     let task_eof_cancellation = eof_cancellation.clone();
+                    let (response_tx, response_rx) = mpsc::channel(CONTROL_SERVER_EVENT_CAPACITY);
+                    let response_sink = ControlCommandResponseSink::new(
+                        control_identity,
+                        response_tx,
+                        Arc::clone(&lifecycle.closing),
+                    );
+                    current_response_notifications = Some(response_rx);
+                    current_response_frame = Some(ActiveControlResponseFrame::owner());
                     current_command = Some(ActiveControlCommand {
                         timestamp,
                         command_number: command_frame.number,
                         guard_flag: command_frame.guard_flag,
+                        origin: command_frame.origin,
                         eof_cancellation,
                         task: Some(tokio::spawn(async move {
-                            with_control_queue_eof_cancellation(
-                                task_eof_cancellation,
-                                handler.execute_control_commands_identity(
-                                    requester_pid,
-                                    control_id,
-                                    commands,
+                            let _normal_request_guard = normal_request_guard;
+                            with_control_command_response_sink(
+                                response_sink,
+                                with_control_queue_eof_cancellation(
+                                    task_eof_cancellation,
+                                    handler.execute_control_commands_identity(
+                                        requester_pid,
+                                        control_id,
+                                        commands,
+                                    ),
                                 ),
                             )
                             .await
@@ -452,6 +619,7 @@ async fn forward_control_inner(
                     }
                 }
                 Err(error) => {
+                    drop(normal_request_guard);
                     output_queue.enqueue_stdout(format!("parse error: {error}").into_bytes());
                     if drain_ready_pane_events(
                         &mut pane_event_rx,
@@ -485,13 +653,24 @@ async fn forward_control_inner(
                         &mut paused_panes,
                     )
                     .await?;
+                    if command_frame.origin.completes_initial_batch() {
+                        initial_command_completion_pending = true;
+                        break;
+                    }
                 }
             }
         }
-        if input_closed
+        if initial_command_completion_pending && current_command.is_none() {
+            continue;
+        }
+        if shutdown_draining && current_command.is_none() {
+            continue;
+        }
+        if !shutdown_draining
+            && input_closed
             && current_command.is_none()
             && queued_lines.is_empty()
-            && !control_control_waits_for_attached_session(mode, session_name.as_ref())
+            && !control_control_waits_for_attached_session(mode, &attachment)
         {
             output_queue.enqueue_line(format_exit_line(None).into_bytes(), false);
             flush_output_queue(&mut output_queue, &mut write_half, flags, &mut paused_panes)
@@ -502,16 +681,19 @@ async fn forward_control_inner(
         tokio::select! {
             biased;
 
-            result = shutdown.changed() => {
+            result = shutdown.changed(), if !shutdown_draining => {
                 let _ = result;
-                output_queue.enqueue_line(
-                    format_exit_line(Some("server shutting down")).into_bytes(),
-                    false,
-                );
-                flush_output_queue(&mut output_queue, &mut write_half, flags, &mut paused_panes).await?;
-                return Ok(());
+                shutdown_draining = true;
+                input_closed = true;
+                input_buffer.clear();
+                queued_lines.clear();
+                queued_input_bytes = 0;
+                eof_transition = None;
+                if let Some(command) = current_command.as_ref() {
+                    command.eof_cancellation.cancel_for_eof();
+                }
             }
-            result = read_half.read(&mut read_buffer), if !input_closed => {
+            result = read_half.read(&mut read_buffer), if !input_closed && !shutdown_draining => {
                 let bytes_read = result?;
                 if bytes_read == 0 {
                     input_closed = true;
@@ -524,6 +706,11 @@ async fn forward_control_inner(
                     if let Some(command) = current_command.as_ref() {
                         command.eof_cancellation.cancel_for_eof();
                     }
+                    #[cfg(windows)]
+                    eof_completion.observe_transport_eof(
+                        attachment.is_attached(),
+                        current_command.is_some() || !queued_lines.is_empty(),
+                    );
                     arm_control_eof_transition(&mut eof_transition);
                 } else {
                     append_control_input(
@@ -548,8 +735,50 @@ async fn forward_control_inner(
                         if let Some(command) = current_command.as_ref() {
                             command.eof_cancellation.cancel_for_eof();
                         }
+                        eof_completion.observe_stdin_eof_marker(
+                            attachment.is_attached(),
+                            current_command.is_some() || !queued_lines.is_empty(),
+                        );
                         arm_control_eof_transition(&mut eof_transition);
                     }
+                }
+            }
+            Some(event) = async {
+                match current_response_notifications.as_mut() {
+                    Some(notifications) => notifications.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if current_command.is_some() => {
+                let mut event_context = ServerEventContext {
+                    handler: &handler,
+                    control_identity,
+                    requester_pid,
+                    session_name: attachment.session_name_mut(),
+                    subscriptions: &mut subscriptions,
+                    pane_event_tx: pane_event_tx.clone(),
+                    pane_event_rx: &mut pane_event_rx,
+                    output_queue: &mut output_queue,
+                    write_half: &mut write_half,
+                    paused_panes: &mut paused_panes,
+                    flags: &mut flags,
+                    deferred: &mut deferred_server_events,
+                };
+                let command = current_command
+                    .as_mut()
+                    .expect("response events belong to an active command");
+                let response_frame = current_response_frame
+                    .as_mut()
+                    .expect("active commands own response frame state");
+                if handle_control_command_response_event(
+                    event,
+                    &mut command_numbering,
+                    command,
+                    response_frame,
+                    &mut event_context,
+                )
+                .await?
+                {
+                    return Ok(());
                 }
             }
             result = async {
@@ -564,67 +793,103 @@ async fn forward_control_inner(
                 let Some(task_result) = result else {
                     continue;
                 };
+                let result = task_result
+                    .map_err(|error| io::Error::other(format!("control command task failed: {error}")))?;
+                let mut response_notifications = current_response_notifications
+                    .take()
+                    .expect("active control command owns a response channel");
+                // The typed response sender is dropped before the task joins.
+                // Drain its finite FIFO without waiting so the last child
+                // boundary is applied before command completion.
+                while let Ok(event) = response_notifications.try_recv() {
+                    let mut event_context = ServerEventContext {
+                        handler: &handler,
+                        control_identity,
+                        requester_pid,
+                        session_name: attachment.session_name_mut(),
+                        subscriptions: &mut subscriptions,
+                        pane_event_tx: pane_event_tx.clone(),
+                        pane_event_rx: &mut pane_event_rx,
+                        output_queue: &mut output_queue,
+                        write_half: &mut write_half,
+                        paused_panes: &mut paused_panes,
+                        flags: &mut flags,
+                        deferred: &mut deferred_server_events,
+                    };
+                    let command = current_command
+                        .as_mut()
+                        .expect("drained responses belong to an active command");
+                    let response_frame = current_response_frame
+                        .as_mut()
+                        .expect("active commands own response frame state");
+                    if handle_control_command_response_event(
+                        event,
+                        &mut command_numbering,
+                        command,
+                        response_frame,
+                        &mut event_context,
+                    )
+                    .await?
+                    {
+                        return Ok(());
+                    }
+                }
                 let Some(command) = current_command.take() else {
                     continue;
                 };
-                let result = task_result
-                    .map_err(|error| io::Error::other(format!("control command task failed: {error}")))?;
-                if !result.stdout.is_empty() {
-                    output_queue.enqueue_stdout(result.stdout);
-                }
-                if drain_ready_pane_events(
-                    &mut pane_event_rx,
-                    &mut output_queue,
-                    &mut paused_panes,
-                    flags,
-                )? {
-                    flush_output_queue(
-                        &mut output_queue,
-                        &mut write_half,
-                        flags,
-                        &mut paused_panes,
-                    )
-                    .await?;
-                    return Ok(());
-                }
+                eof_completion.command_finished();
+                let response_frame = current_response_frame
+                    .take()
+                    .expect("completed commands own response frame state");
                 let server_shutdown_started = result.server_shutdown_started;
-                match result.error {
-                    Some(error) => {
-                        output_queue.enqueue_stdout(error.to_string().into_bytes());
-                        output_queue.enqueue_line(
-                            format_guard_line(
-                                ControlGuardKind::Error,
-                                command.timestamp,
-                                command.command_number,
-                                command.guard_flag,
-                            )
-                            .into_bytes(),
-                            false,
-                        );
+                if response_frame.open {
+                    if !result.stdout.is_empty() {
+                        output_queue.enqueue_stdout(result.stdout);
                     }
-                    None => {
-                        output_queue.enqueue_line(
-                            format_guard_line(
-                                ControlGuardKind::End,
-                                command.timestamp,
-                                command.command_number,
-                                command.guard_flag,
-                            )
-                            .into_bytes(),
-                            false,
-                        );
+                    if drain_ready_pane_events(
+                        &mut pane_event_rx,
+                        &mut output_queue,
+                        &mut paused_panes,
+                        flags,
+                    )? {
+                        flush_output_queue(
+                            &mut output_queue,
+                            &mut write_half,
+                            flags,
+                            &mut paused_panes,
+                        )
+                        .await?;
+                        return Ok(());
                     }
+                    enqueue_control_frame_terminal(&mut output_queue, &command, result.error);
                 }
                 flush_output_queue(&mut output_queue, &mut write_half, flags, &mut paused_panes).await?;
-                if server_shutdown_started || handler.request_shutdown_if_pending() {
-                    lifecycle.shutdown_handle.request_shutdown();
+                if command.origin.completes_initial_batch() {
+                    initial_command_completion_pending = true;
                 }
-                if input_closed {
+                let shutdown_requested =
+                    server_shutdown_started || handler.request_shutdown_if_pending();
+                if shutdown_requested {
+                    // The listener publishes its shutdown watch on a later
+                    // scheduler turn. Stop this exact queue synchronously so a
+                    // buffered frame cannot start after kill-server.
+                    shutdown_draining = true;
+                    input_closed = true;
+                    input_buffer.clear();
+                    queued_lines.clear();
+                    queued_input_bytes = 0;
+                    eof_transition = None;
+                    lifecycle.shutdown_handle.request_shutdown();
+                } else if input_closed {
                     arm_control_eof_transition(&mut eof_transition);
                 }
             }
             _ = wait_for_control_eof_transition(&mut eof_transition),
-                if input_closed && current_command.is_some() && !mode.is_control_control() =>
+                if !shutdown_draining
+                    && input_closed
+                    && current_command.is_some()
+                    && !mode.is_control_control()
+                    && eof_completion.allows_detached_drain_transition() =>
             {
                 // The transport can close as soon as the active guard has
                 // been terminated, but every complete frame accepted before
@@ -648,6 +913,7 @@ async fn forward_control_inner(
                     || lifecycle.closing.load(Ordering::SeqCst);
                 let closed = close_active_control_command_on_eof(
                     &mut current_command,
+                    &mut current_response_frame,
                     &mut output_queue,
                     &mut write_half,
                     flags,
@@ -691,7 +957,7 @@ async fn forward_control_inner(
                     handler: &handler,
                     control_identity,
                     requester_pid,
-                    session_name: &mut session_name,
+                    session_name: attachment.session_name_mut(),
                     subscriptions: &mut subscriptions,
                     pane_event_tx: pane_event_tx.clone(),
                     pane_event_rx: &mut pane_event_rx,
@@ -701,8 +967,7 @@ async fn forward_control_inner(
                     flags: &mut flags,
                     deferred: &mut deferred_server_events,
                 };
-                if handle_server_event(event, &mut event_context, current_command.is_some())
-                .await?
+                if handle_server_event(event, &mut event_context, current_command.is_some()).await?
                 {
                     return Ok(());
                 }
@@ -722,9 +987,9 @@ async fn forward_control_inner(
 #[cfg(any(unix, windows))]
 fn control_control_waits_for_attached_session(
     mode: ControlMode,
-    session_name: Option<&SessionName>,
+    attachment: &ControlSessionAttachment,
 ) -> bool {
-    mode.is_control_control() && session_name.is_some()
+    mode.is_control_control() && attachment.is_attached()
 }
 
 #[cfg(any(unix, windows))]
@@ -738,52 +1003,101 @@ async fn acquire_control_eof_queue_lease(
     }
     *eof_queue_lease = Some(handler.begin_control_queue_drain(control_identity).await);
     #[cfg(all(test, unix))]
-    pause_after_control_eof_queue_lease(control_identity).await;
+    pause_after_control_eof_queue_lease(handler, control_identity).await;
 }
 
 #[cfg(all(test, unix))]
 struct ControlEofQueueLeasePause {
+    handler: Arc<RequestHandler>,
     identity: ControlClientIdentity,
     reached: Notify,
     release: Notify,
 }
 
 #[cfg(all(test, unix))]
-static CONTROL_EOF_QUEUE_LEASE_PAUSE: OnceLock<StdMutex<Option<Arc<ControlEofQueueLeasePause>>>> =
+impl ControlEofQueueLeasePause {
+    fn matches(&self, handler: &RequestHandler, identity: ControlClientIdentity) -> bool {
+        std::ptr::eq(self.handler.as_ref(), handler) && self.identity == identity
+    }
+}
+
+#[cfg(all(test, unix))]
+struct ControlEofQueueLeasePauseGuard {
+    pause: Arc<ControlEofQueueLeasePause>,
+}
+
+#[cfg(all(test, unix))]
+impl std::ops::Deref for ControlEofQueueLeasePauseGuard {
+    type Target = ControlEofQueueLeasePause;
+
+    fn deref(&self) -> &Self::Target {
+        &self.pause
+    }
+}
+
+#[cfg(all(test, unix))]
+impl Drop for ControlEofQueueLeasePauseGuard {
+    fn drop(&mut self) {
+        let Some(pauses) = CONTROL_EOF_QUEUE_LEASE_PAUSES.get() else {
+            return;
+        };
+        let mut installed = pauses.lock().expect("control EOF queue lease pause");
+        if let Some(index) = installed
+            .iter()
+            .position(|pause| Arc::ptr_eq(pause, &self.pause))
+        {
+            installed.swap_remove(index);
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+static CONTROL_EOF_QUEUE_LEASE_PAUSES: OnceLock<StdMutex<Vec<Arc<ControlEofQueueLeasePause>>>> =
     OnceLock::new();
 
 #[cfg(all(test, unix))]
 fn install_control_eof_queue_lease_pause(
+    handler: &Arc<RequestHandler>,
     identity: ControlClientIdentity,
-) -> Arc<ControlEofQueueLeasePause> {
+) -> ControlEofQueueLeasePauseGuard {
     let pause = Arc::new(ControlEofQueueLeasePause {
+        handler: Arc::clone(handler),
         identity,
         reached: Notify::new(),
         release: Notify::new(),
     });
-    let mut installed = CONTROL_EOF_QUEUE_LEASE_PAUSE
-        .get_or_init(|| StdMutex::new(None))
+    let mut installed = CONTROL_EOF_QUEUE_LEASE_PAUSES
+        .get_or_init(|| StdMutex::new(Vec::new()))
         .lock()
         .expect("control EOF queue lease pause");
+    let duplicate = installed
+        .iter()
+        .any(|installed| installed.matches(handler, identity));
+    if !duplicate {
+        installed.push(Arc::clone(&pause));
+    }
+    drop(installed);
     assert!(
-        installed.replace(Arc::clone(&pause)).is_none(),
-        "only one control EOF queue lease pause may be installed"
+        !duplicate,
+        "only one control EOF queue lease pause may be installed per handler and identity"
     );
-    pause
+    ControlEofQueueLeasePauseGuard { pause }
 }
 
 #[cfg(all(test, unix))]
-async fn pause_after_control_eof_queue_lease(identity: ControlClientIdentity) {
+async fn pause_after_control_eof_queue_lease(
+    handler: &RequestHandler,
+    identity: ControlClientIdentity,
+) {
     let pause = {
-        let mut installed = CONTROL_EOF_QUEUE_LEASE_PAUSE
-            .get_or_init(|| StdMutex::new(None))
+        let mut installed = CONTROL_EOF_QUEUE_LEASE_PAUSES
+            .get_or_init(|| StdMutex::new(Vec::new()))
             .lock()
             .expect("control EOF queue lease pause");
         installed
-            .as_ref()
-            .is_some_and(|pause| pause.identity == identity)
-            .then(|| installed.take())
-            .flatten()
+            .iter()
+            .position(|pause| pause.matches(handler, identity))
+            .map(|index| installed.swap_remove(index))
     };
     if let Some(pause) = pause {
         pause.reached.notify_one();
@@ -800,6 +1114,7 @@ struct ClosedControlCommand {
 #[cfg(any(unix, windows))]
 async fn close_active_control_command_on_eof(
     current_command: &mut Option<ActiveControlCommand>,
+    current_response_frame: &mut Option<ActiveControlResponseFrame>,
     output_queue: &mut ControlOutputQueue,
     write_half: &mut WriteHalf<LocalStream>,
     flags: ControlClientFlags,
@@ -807,21 +1122,27 @@ async fn close_active_control_command_on_eof(
     exit_reason: Option<&str>,
 ) -> ClosedControlCommand {
     let Some(mut command) = current_command.take() else {
+        *current_response_frame = None;
         return ClosedControlCommand {
             task: None,
             transport_result: Ok(()),
         };
     };
-    output_queue.enqueue_line(
-        format_guard_line(
-            ControlGuardKind::End,
-            command.timestamp,
-            command.command_number,
-            command.guard_flag,
-        )
-        .into_bytes(),
-        false,
-    );
+    let response_frame = current_response_frame
+        .take()
+        .expect("active commands own response frame state");
+    if response_frame.open {
+        output_queue.enqueue_line(
+            format_guard_line(
+                ControlGuardKind::End,
+                command.timestamp,
+                command.command_number,
+                command.guard_flag,
+            )
+            .into_bytes(),
+            false,
+        );
+    }
     output_queue.enqueue_line(format_exit_line(exit_reason).into_bytes(), false);
     command.eof_cancellation.cancel_for_eof();
     let task = command.task.take();
@@ -890,11 +1211,18 @@ async fn drain_control_queue_after_eof(
             // complete frames.
             Err(_) => continue,
         };
+        let Some(normal_request_guard) = context
+            .handler
+            .try_begin_normal_request(control_commands_require_drain(&commands))
+        else {
+            break;
+        };
         let handler_for_command = Arc::clone(context.handler);
         let control_identity = context.control_identity;
         let eof_cancellation = ControlQueueEofCancellation::new(control_identity);
         eof_cancellation.cancel_for_eof();
         let task = tokio::spawn(async move {
+            let _normal_request_guard = normal_request_guard;
             with_control_queue_eof_cancellation(
                 eof_cancellation,
                 handler_for_command.execute_control_commands_identity(
@@ -924,12 +1252,6 @@ async fn drain_control_command_after_eof(
             biased;
 
             result = &mut task => break result,
-            result = context.shutdown.changed() => {
-                let _ = result;
-                task.abort();
-                let _ = task.await;
-                return Ok(true);
-            }
             event = context.server_events.recv(), if context.events_open => {
                 match event {
                     Some(ControlServerEvent::Exit(_)) => exit_received = true,
@@ -962,10 +1284,10 @@ async fn drain_control_command_after_eof(
     if shutdown_requested {
         context.shutdown_handle.request_shutdown();
     }
-    // A terminal action in the command can mark the client closing and remove
-    // its exact registration when the event channel is full. In that case no
-    // Exit reaches this receiver, so revalidate after the task joins rather
-    // than relying on the closing snapshot taken before the active frame.
+    // A terminal action in the command can mark the client closing while the
+    // event channel is full. In that case no Exit reaches this receiver, so
+    // revalidate after the task joins rather than relying on the closing
+    // snapshot taken before the active frame.
     let registration_closed = !context
         .handler
         .control_queue_identity_is_open(context.control_identity)
@@ -1033,31 +1355,9 @@ async fn handle_server_event(
                 context.deferred.defer_notification(line);
                 return Ok(false);
             }
-            if drain_ready_pane_events(
-                context.pane_event_rx,
-                context.output_queue,
-                context.paused_panes,
-                *context.flags,
-            )? {
-                flush_output_queue(
-                    context.output_queue,
-                    context.write_half,
-                    *context.flags,
-                    context.paused_panes,
-                )
-                .await?;
+            if write_control_notification(line, context).await? {
                 return Ok(true);
             }
-            context
-                .output_queue
-                .enqueue_line(ensure_control_newline(line.into_bytes()), false);
-            flush_output_queue(
-                context.output_queue,
-                context.write_half,
-                *context.flags,
-                context.paused_panes,
-            )
-            .await?;
         }
         ControlServerEvent::Exit(reason) => {
             if command_active || !context.deferred.notifications.is_empty() {
@@ -1084,6 +1384,154 @@ async fn handle_server_event(
         .await
         .unwrap_or(*context.flags);
     Ok(false)
+}
+
+#[cfg(any(unix, windows))]
+async fn write_control_notification(
+    line: String,
+    context: &mut ServerEventContext<'_>,
+) -> io::Result<bool> {
+    if drain_ready_pane_events(
+        context.pane_event_rx,
+        context.output_queue,
+        context.paused_panes,
+        *context.flags,
+    )? {
+        flush_output_queue(
+            context.output_queue,
+            context.write_half,
+            *context.flags,
+            context.paused_panes,
+        )
+        .await?;
+        return Ok(true);
+    }
+    context
+        .output_queue
+        .enqueue_line(ensure_control_newline(line.into_bytes()), false);
+    flush_output_queue(
+        context.output_queue,
+        context.write_half,
+        *context.flags,
+        context.paused_panes,
+    )
+    .await?;
+    Ok(false)
+}
+
+#[cfg(any(unix, windows))]
+async fn handle_control_command_response_event(
+    event: ControlCommandResponseEvent,
+    numbering: &mut ControlCommandNumbering,
+    command: &mut ActiveControlCommand,
+    response_frame: &mut ActiveControlResponseFrame,
+    context: &mut ServerEventContext<'_>,
+) -> io::Result<bool> {
+    match event {
+        ControlCommandResponseEvent::Notification(line) => {
+            if !response_frame.open {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "control response notification has no open owner guard",
+                ));
+            }
+            write_control_notification(line, context).await
+        }
+        ControlCommandResponseEvent::FrameStarted { origin } => {
+            if response_frame.open {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "synchronous {origin:?} child started before its owner guard completed"
+                    ),
+                ));
+            }
+            command.timestamp = unix_epoch_seconds();
+            command.command_number = numbering.next_synchronous_child_number();
+            response_frame.open = true;
+            response_frame.origin = Some(origin);
+            context.output_queue.enqueue_line(
+                format_guard_line(
+                    ControlGuardKind::Begin,
+                    command.timestamp,
+                    command.command_number,
+                    command.guard_flag,
+                )
+                .into_bytes(),
+                false,
+            );
+            flush_output_queue(
+                context.output_queue,
+                context.write_half,
+                *context.flags,
+                context.paused_panes,
+            )
+            .await?;
+            Ok(false)
+        }
+        ControlCommandResponseEvent::FrameCompleted { stdout, error } => {
+            if !response_frame.open {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "control response completed without an open owner guard",
+                ));
+            }
+            if !stdout.is_empty() {
+                context.output_queue.enqueue_stdout(stdout);
+            }
+            if drain_ready_pane_events(
+                context.pane_event_rx,
+                context.output_queue,
+                context.paused_panes,
+                *context.flags,
+            )? {
+                flush_output_queue(
+                    context.output_queue,
+                    context.write_half,
+                    *context.flags,
+                    context.paused_panes,
+                )
+                .await?;
+                return Ok(true);
+            }
+            enqueue_control_frame_terminal(context.output_queue, command, error);
+            response_frame.open = false;
+            let _completed_origin = response_frame.origin.take();
+            flush_output_queue(
+                context.output_queue,
+                context.write_half,
+                *context.flags,
+                context.paused_panes,
+            )
+            .await?;
+            Ok(false)
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn enqueue_control_frame_terminal(
+    output_queue: &mut ControlOutputQueue,
+    command: &ActiveControlCommand,
+    error: Option<RmuxError>,
+) {
+    let terminal = match error {
+        Some(error) => {
+            output_queue.enqueue_stdout(error.to_string().into_bytes());
+            ControlGuardKind::Error
+        }
+        None => ControlGuardKind::End,
+    };
+    output_queue.enqueue_line(
+        format_guard_line(
+            terminal,
+            command.timestamp,
+            command.command_number,
+            command.guard_flag,
+        )
+        .into_bytes(),
+        false,
+    );
 }
 
 #[cfg(any(unix, windows))]
@@ -1193,10 +1641,28 @@ impl DeferredServerEvents {
 
 #[derive(Debug)]
 #[cfg(any(unix, windows))]
+struct ActiveControlResponseFrame {
+    open: bool,
+    origin: Option<ControlQueueCommandOrigin>,
+}
+
+#[cfg(any(unix, windows))]
+impl ActiveControlResponseFrame {
+    const fn owner() -> Self {
+        Self {
+            open: true,
+            origin: None,
+        }
+    }
+}
+
+#[derive(Debug)]
+#[cfg(any(unix, windows))]
 struct ActiveControlCommand {
     timestamp: i64,
     command_number: u64,
     guard_flag: u8,
+    origin: ControlCommandOrigin,
     eof_cancellation: ControlQueueEofCancellation,
     task: Option<JoinHandle<ControlCommandResult>>,
 }

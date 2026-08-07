@@ -33,6 +33,9 @@ REMOTE_MUTATION_STATES = {"submitted", "pending-moderation", "public-live"}
 NO_MUTATION_STATES = {"blocked", "denied-by-policy", "prepared"}
 OBSERVED_TARGET_STATES = REMOTE_MUTATION_STATES | {"no-op-exact"}
 RETRYABLE_STATES = {"prepared", "failed-transient"}
+LINUX_RECOVERY_PRODUCER = ".github/workflows/release-linux-repository-build.yml"
+LINUX_RECOVERY_SIGNER = ".github/workflows/release-linux-repository-publish.yml"
+RECEIPT_RECOVERY_PRODUCER = ".github/workflows/release-receipt.yml"
 
 
 def result_state(value: Any) -> str:
@@ -65,9 +68,19 @@ def validate_producer(value: Any, channel: str) -> dict[str, Any]:
         "channel result producer",
     )
     positive(value["run_id"], "result run ID")
-    positive(value["workflow_id"], "result workflow ID")
     workflows = _result_contract().get("producer_workflows", {}).get(channel)
-    if not isinstance(workflows, list) or value["workflow_path"] not in workflows:
+    if not isinstance(workflows, dict):
+        raise ValueError("result producer workflow allowlist is missing")
+    expected_workflow_id = workflows.get(value["workflow_path"])
+    derived = _result_contract().get("derived_producer_workflows", {}).get(channel)
+    if not isinstance(derived, list) or not all(
+        isinstance(item, str) for item in derived
+    ):
+        raise ValueError("derived result producer workflow allowlist is missing")
+    workflow_id = positive(value["workflow_id"], "result workflow ID")
+    if value["workflow_path"] not in derived and (
+        type(expected_workflow_id) is not int or workflow_id != expected_workflow_id
+    ):
         raise ValueError("result producer workflow is not allowlisted for its channel")
     expected_image = "windows-latest" if channel == "chocolatey" else "ubuntu-22.04"
     if (
@@ -81,6 +94,25 @@ def validate_producer(value: Any, channel: str) -> dict[str, Any]:
     return value
 
 
+def validate_result_artifact_source(
+    value: Any,
+    *,
+    channel: str,
+    release_source_sha: str,
+    producer: dict[str, Any],
+    recovery: Any = None,
+) -> str:
+    source_sha = match(value, SHA40, "result artifact source SHA")
+    recovery_matches = (
+        isinstance(recovery, dict)
+        and recovery.get("control_sha") == source_sha
+        and recovery.get("control_ref") == "refs/heads/main"
+    )
+    if source_sha != release_source_sha and not recovery_matches:
+        raise ValueError("result artifact source differs from its release")
+    return source_sha
+
+
 def validate_mutation_state(
     state: str, mutation_started: Any, remote_request_id: Any
 ) -> None:
@@ -89,7 +121,9 @@ def validate_mutation_state(
         raise ValueError("mutation_started must be boolean")
     if remote_request_id is not None:
         match(remote_request_id, SAFE_EXTERNAL_ID, "remote request ID")
-    if state in NO_MUTATION_STATES and (mutation_started or remote_request_id is not None):
+    if state in NO_MUTATION_STATES and (
+        mutation_started or remote_request_id is not None
+    ):
         raise ValueError(f"{state} cannot claim a remote mutation")
     if state in REMOTE_MUTATION_STATES and (
         not mutation_started or remote_request_id is None
@@ -115,7 +149,9 @@ def validate_retryable_previous(value: dict[str, Any]) -> None:
         raise ValueError("previous result is not safely retryable without mutation")
 
 
-def validate_remote_identity(target_evidence: dict[str, Any], remote_request_id: Any) -> None:
+def validate_remote_identity(
+    target_evidence: dict[str, Any], remote_request_id: Any
+) -> None:
     if target_evidence.get("external_id") != remote_request_id:
         raise ValueError("target evidence and remote mutation identity differ")
 

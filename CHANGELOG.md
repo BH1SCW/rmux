@@ -1,5 +1,142 @@
 # Changelog
 
+## 0.10.0
+
+### SDK
+
+- Add capability-gated `Pane::recover_output()` and `Pane::surface_stream()`.
+  Raw recovery emits authoritative in-band rebases after lag, resize, parser
+  expiry, history clearing, terminal reset, and process-generation changes.
+  Each rebase always retains the validated viewport, includes the newest whole
+  scrollback rows that fit its transport budget, and reports scrollback and
+  metadata completeness explicitly.
+  Surface updates are self-contained and share one lazy daemon-side projection
+  per pane.
+- Move `render_stream()` onto the shared surface projection while retaining
+  legacy lag notices and cancellation-safe in-flight cursor polling.
+
+### Web sharing
+
+- Capture WebShare pane state and its live cursor at one atomic output boundary,
+  then materialize recovery data outside the output-state lock.
+- Apply one fragmentation-safe policy across snapshot and live bytes. Visual
+  OSC commands remain available; OSC 52, unknown OSC commands, APC, DCS, PM,
+  and SOS strings are removed. Kitty graphics and SIXEL are therefore not part
+  of the WebShare pane data plane.
+
+### Protocol
+
+- Begin the 0.10 release line by moving detached RPC from wire version 5 to wire
+  version 8 for pane streams, complete surface metadata, and display-message
+  client controls. Wire versions 6 and 7 were unreleased candidates and are
+  rejected. An already-running pre-0.10 daemon must be restarted before a
+  0.10.0 client can connect.
+- Make the public `Request` and `Response` envelopes non-exhaustive. Downstream
+  matches now require a fallback arm, so future capability-gated additions
+  cannot silently become source-breaking patch updates.
+
+### Compatibility
+
+- Render `display-popup` content as terminal output instead of status-format
+  text. A popup process keeps the colours and attributes it emits, including
+  basic, indexed, and 24-bit colour, and `-s` now colours only the cells the
+  process left unstyled.
+
+### Reliability and performance
+
+- Linearize pane generation, output sequence, invalidation revision, transcript
+  capture, and observer registration. Mutations without output bytes now wake
+  recoverable consumers, and child exit remains lifecycle rather than logical
+  pane removal.
+- Coalesce no-op resize storms before the atomic critical section, keep
+  notification outside locks, reserve subscription quota before capture, and
+  keep the existing output publish path free of surface rendering.
+- Validate raw recovery against a pinned independent xterm.js oracle, including
+  scrollback, wrapped rows, alternate-screen state, custom tab stops, saved
+  cursor/rendition state, and fragmented parser input.
+
+### Remaining boundaries
+
+- Pane streams synchronize bounded live state; they are not a durable event
+  store.
+- WebShare intentionally omits terminal graphics protocols carried by APC or
+  DCS until a bounded, independently testable browser contract exists.
+
+## 0.9.1
+
+### Security
+
+- Revalidate `server-access` authority during attach and control registration
+  and throughout detached prompts, menus, mode trees, display-panes actions,
+  and delayed callbacks. Keep Unix transport permissions synchronized with ACL
+  changes and socket rebinding.
+- Scope OSC 52 query replies to their originating attach generation so a late
+  or timed-out reply cannot satisfy a later clipboard request.
+- Reject Windows batch scripts in structured argv mode, where `cmd.exe` cannot
+  preserve arbitrary argument boundaries.
+
+### SDK
+
+- Pin composite pane operations to stable pane ids across reindexing and moves,
+  and retain in-flight render work across cancelled `next()` calls until the
+  final update is delivered.
+
+### Compatibility
+
+- Route `get-clipboard` queries through eligible attached clients and preserve
+  multiline Windows bracketed-paste framing, including short LF, Tab, and
+  Backspace bursts and batches separated by console key noise.
+- Render pane scrollbars and copy-mode line-number gutters, including their
+  pane geometry, mouse hit-testing, styles, and mode-tree integration.
+- Apply repeated target precedence before lookup, accept repeated idempotent
+  top-level flags, resolve sourced targets against live state, and implement
+  `list-windows -a` across sessions.
+- Correct float comparison precision, focus-follows-mouse, linked-window pane
+  selection and mutation, lifecycle hook dispatch, and final-window removal.
+- Keep keyboard copy-mode selections anchored at the keyboard cursor when
+  mouse mode is enabled; only commands originating from a mouse event consume
+  mouse coordinates.
+- Drop cached mouse coordinates when a background `run-shell` or `if-shell`
+  queue starts instead of reviving the event that launched it.
+- Keep `if-shell -F` synchronous when `-b` is also present, preserving its
+  inline output and command context like tmux 3.7b.
+- Keep detached RPC wire version 5 unchanged across the 0.9 release line.
+
+### Reliability
+
+- Make special-file buffer I/O cancellable, handle empty-writer FIFOs on macOS,
+  and restore private or custom Unix sockets safely at startup and after
+  `SIGUSR1`.
+- Join accepted daemon tasks and tracked status-job process trees during
+  shutdown, including the task-registration race.
+- Fence and reset Windows terminal input around exclusive terminal actions.
+- Pin guarded delayed and interactive actions to the exact client, session,
+  window-link occurrence, pane, or pane-output generation they captured.
+  This covers queued `rename-window` and `kill-pane`, `new-window` placement,
+  mode trees, `display-panes`, menus, and popups. Other queued mutations keep
+  their existing targeting semantics.
+- Preserve command-error hooks and targeted `run-shell` output across queue
+  capture, retain deferred lifecycle targets through normal and special
+  command paths, and keep nested command futures stack-safe.
+- Keep attached lock actions scoped to the intended client and session while
+  allowing the same attach registration to follow an explicit session switch.
+
+### Packaging
+
+- Discover the private helper under `lib/rmux/libexec` for prefix-based Unix
+  layouts (contributed by @BarbUk).
+
+### Remaining boundaries
+
+- Under retention pressure, very large attached input can be split into
+  multiple self-contained bracketed-paste envelopes.
+- Terminal behavior on older ConPTY builds and some SSH hosts remains
+  host-dependent. Descendants that deliberately escape their tracked Unix
+  process group remain outside shutdown containment.
+- The non-advertised 1.0 command surface remains deferred, including floating
+  panes, `new-pane`, the remaining split and `refresh-client` flags, tree-mode
+  preview styling, and the complete Kitty Keyboard Protocol.
+
 ## 0.9.0
 
 ### Security
@@ -48,8 +185,8 @@
 - Make Unix socket startup and cleanup reliable for relative socket paths,
   daemon churn, and exit-empty behavior.
 - Bump the detached RPC frame envelope from wire version 3 to 5. Clients and
-  SDKs must match the 0.9.0 daemon, and an already-running older server must be
-  restarted during upgrade.
+  SDKs throughout the 0.9 release line use wire version 5, and an
+  already-running pre-0.9 server must be restarted during upgrade.
 
 ### Packaging
 

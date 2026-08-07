@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use rmux_core::key_code_lookup_bits;
-use rmux_proto::{ErrorResponse, OptionName, PaneTarget, Response, RmuxError, Target};
+use rmux_proto::{OptionName, PaneTarget, RmuxError, Target};
 use tracing::warn;
 
 use super::super::copy_mode_support::key_binding::direct_copy_mode_command;
@@ -10,15 +10,24 @@ use super::{attached_status_message_for_error, display_time, AttachedKeyDispatch
 use crate::key_table::{
     default_key_table_name, lookup_attached_key_table_binding, lookup_key_table_binding,
     matches_prefix_key, session_option_key, session_option_u64, should_drop_unbound_prefix_key,
-    step03_prefix_binding, Step03PrefixBinding, COPY_MODE_TABLE, COPY_MODE_VI_TABLE, PREFIX_TABLE,
+    COPY_MODE_TABLE, COPY_MODE_VI_TABLE, PREFIX_TABLE,
 };
-use crate::pane_terminals::session_not_found;
-use crate::renderer;
 
 #[path = "attached_key_dispatch/commands.rs"]
 mod commands;
 
+#[cfg(test)]
+#[path = "attached_key_dispatch/test_support.rs"]
+mod test_support;
+
 use commands::{execute_attached_binding_commands, AttachedBindingCommandContext};
+
+#[derive(Clone, Copy)]
+struct AttachedKeyTableCommitContext<'a> {
+    identity: super::super::attach_support::ActiveAttachIdentity,
+    session_name: &'a rmux_proto::SessionName,
+    expected_generation: u64,
+}
 
 impl RequestHandler {
     #[async_recursion::async_recursion]
@@ -65,7 +74,19 @@ impl RequestHandler {
             attached_live_input,
         } = dispatch;
 
-        if self.exit_clock_mode(target).await? {
+        let exited_clock_mode = match (live_identity, live_session_id) {
+            (Some(identity), Some(session_id)) => {
+                self.exit_clock_mode_for_attached_identity(target, identity, session_id)
+                    .await?
+            }
+            (Some(_), None) => {
+                return Err(RmuxError::Server(
+                    "attached client session identity missing".to_owned(),
+                ));
+            }
+            (None, _) => self.exit_clock_mode(target).await?,
+        };
+        if exited_clock_mode {
             return Ok(true);
         }
 
@@ -87,10 +108,13 @@ impl RequestHandler {
                 })
                 .ok_or_else(|| RmuxError::Server("attached client disappeared".to_owned()))?;
             (
+                active.identity(attach_pid),
                 active.session_name.clone(),
                 active.session_id,
+                active.client_name.clone(),
                 active.key_table_name.clone(),
                 active.key_table_set_at,
+                active.key_table_generation,
                 active.repeat_deadline,
                 active.repeat_active,
                 active.last_key,
@@ -99,10 +123,13 @@ impl RequestHandler {
 
         let lookup_key = key_code_lookup_bits(key);
         let (
+            key_table_identity,
             session_name,
             session_id,
+            client_name,
             current_table_name,
             key_table_set_at,
+            key_table_generation,
             repeat_deadline,
             repeat_active,
             last_key,
@@ -117,7 +144,6 @@ impl RequestHandler {
             binding,
             should_enter_prefix,
             should_clear_before_dispatch,
-            from_prefix_table,
         ) = {
             let state = self.state.lock().await;
             if live_session_id.is_some()
@@ -171,10 +197,8 @@ impl RequestHandler {
                     None,
                     true,
                     should_clear,
-                    false,
                 )
             } else {
-                let from_prefix_table = table_name == PREFIX_TABLE;
                 let lookup_binding = if attached_live_input {
                     lookup_attached_key_table_binding
                 } else {
@@ -200,48 +224,56 @@ impl RequestHandler {
                     binding,
                     false,
                     should_clear,
-                    from_prefix_table,
                 )
             }
         };
 
+        #[cfg(test)]
+        self.pause_attached_key_dispatch_after_lookup(attach_pid)
+            .await;
+
+        let key_table_commit = AttachedKeyTableCommitContext {
+            identity: key_table_identity,
+            session_name: &session_name,
+            expected_generation: key_table_generation,
+        };
         let _ = (prefix_key, prefix2_key);
 
         if should_enter_prefix {
-            self.set_attached_key_table_for_dispatch(
-                attach_pid,
-                live_identity,
-                live_session_id,
-                &session_name,
-                Some(PREFIX_TABLE.to_owned()),
-                Some(now),
-            )
-            .await?;
-            let mut active_attach = self.active_attach.lock().await;
-            let active = active_attach
-                .by_pid
-                .get_mut(&attach_pid)
-                .filter(|active| {
-                    live_identity.is_none_or(|identity| {
-                        identity.matches_active_session(active, &session_name, session_id)
-                            && live_session_id == Some(session_id)
+            let Some(commit) = self
+                .set_attached_key_table_for_dispatch(
+                    key_table_commit,
+                    Some(PREFIX_TABLE.to_owned()),
+                    Some(now),
+                )
+                .await?
+            else {
+                return Ok(true);
+            };
+            let timer_identity = {
+                let mut active_attach = self.active_attach.lock().await;
+                let active = active_attach
+                    .by_pid
+                    .get_mut(&attach_pid)
+                    .filter(|active| {
+                        key_table_identity.matches_active_session(active, &session_name, session_id)
                     })
-                })
-                .ok_or_else(|| RmuxError::Server("attached client disappeared".to_owned()))?;
-            active.repeat_active = false;
-            active.repeat_deadline = None;
-            active.last_key = None;
-            drop(active_attach);
-            if prefix_timeout_ms != 0 {
-                if let Some(identity) = live_identity {
-                    self.schedule_attached_prefix_timeout_for_identity(
-                        identity,
-                        now,
-                        prefix_timeout_ms,
-                    );
-                } else {
-                    self.schedule_attached_prefix_timeout(attach_pid, now, prefix_timeout_ms);
+                    .ok_or_else(|| RmuxError::Server("attached client disappeared".to_owned()))?;
+                if active.key_table_generation != commit.key_table_generation {
+                    return Ok(true);
                 }
+                active.repeat_active = false;
+                active.repeat_deadline = None;
+                active.last_key = None;
+                (active.identity(attach_pid), active.key_table_generation)
+            };
+            if prefix_timeout_ms != 0 {
+                self.schedule_attached_prefix_timeout_for_identity(
+                    timer_identity.0,
+                    now,
+                    timer_identity.1,
+                    prefix_timeout_ms,
+                );
             }
             return Ok(true);
         }
@@ -251,22 +283,21 @@ impl RequestHandler {
                 .as_deref()
                 .is_some_and(|table_name| should_drop_unbound_prefix_key(table_name, lookup_key))
             {
-                self.set_attached_key_table_for_dispatch(
-                    attach_pid,
-                    live_identity,
-                    live_session_id,
-                    &session_name,
-                    None,
-                    None,
-                )
-                .await?;
+                let commit = self
+                    .set_attached_key_table_for_dispatch(key_table_commit, None, None)
+                    .await?;
+                let Some(commit) = commit else {
+                    return Ok(true);
+                };
                 let mut active_attach = self.active_attach.lock().await;
-                if let Some(active) = active_attach.by_pid.get_mut(&attach_pid).filter(|active| {
-                    live_identity.is_none_or(|identity| {
-                        identity.matches_active_session(active, &session_name, session_id)
-                            && live_session_id == Some(session_id)
+                if let Some(active) = active_attach
+                    .by_pid
+                    .get_mut(&attach_pid)
+                    .filter(|active| {
+                        key_table_identity.matches_active_session(active, &session_name, session_id)
                     })
-                }) {
+                    .filter(|active| active.key_table_generation == commit.key_table_generation)
+                {
                     active.repeat_active = false;
                     active.repeat_deadline = None;
                     active.last_key = None;
@@ -278,22 +309,21 @@ impl RequestHandler {
                     .as_deref()
                     .is_some_and(|table_name| table_name != default_table.as_str())
             {
-                self.set_attached_key_table_for_dispatch(
-                    attach_pid,
-                    live_identity,
-                    live_session_id,
-                    &session_name,
-                    None,
-                    None,
-                )
-                .await?;
+                let commit = self
+                    .set_attached_key_table_for_dispatch(key_table_commit, None, None)
+                    .await?;
+                let Some(commit) = commit else {
+                    return Ok(true);
+                };
                 let mut active_attach = self.active_attach.lock().await;
-                if let Some(active) = active_attach.by_pid.get_mut(&attach_pid).filter(|active| {
-                    live_identity.is_none_or(|identity| {
-                        identity.matches_active_session(active, &session_name, session_id)
-                            && live_session_id == Some(session_id)
+                if let Some(active) = active_attach
+                    .by_pid
+                    .get_mut(&attach_pid)
+                    .filter(|active| {
+                        key_table_identity.matches_active_session(active, &session_name, session_id)
                     })
-                }) {
+                    .filter(|active| active.key_table_generation == commit.key_table_generation)
+                {
                     active.repeat_active = false;
                     active.repeat_deadline = None;
                     active.last_key = None;
@@ -323,84 +353,60 @@ impl RequestHandler {
             .is_some_and(|table_name| table_name != default_table)
             && !binding.repeat();
 
-        if should_return_to_default || should_clear_before_dispatch {
-            self.set_attached_key_table_for_dispatch(
-                attach_pid,
-                live_identity,
-                live_session_id,
-                &session_name,
-                None,
-                None,
-            )
-            .await?;
-        }
+        // Binding lookup happened before awaits. Treat its table generation as a
+        // CAS token so an older dispatch cannot install repeat state on a newer
+        // table selection.
+        let expected_repeat_generation = if should_return_to_default || should_clear_before_dispatch
         {
+            self.set_attached_key_table_for_dispatch(key_table_commit, None, None)
+                .await?
+                .map(|commit| commit.key_table_generation)
+        } else {
+            Some(key_table_generation)
+        };
+        let timer_identity = if let Some(expected_repeat_generation) = expected_repeat_generation {
             let mut active_attach = self.active_attach.lock().await;
             let active = active_attach
                 .by_pid
                 .get_mut(&attach_pid)
                 .filter(|active| {
-                    live_identity.is_none_or(|identity| {
-                        identity.matches_active_session(active, &session_name, session_id)
-                            && live_session_id == Some(session_id)
-                    })
+                    key_table_identity.matches_active_session(active, &session_name, session_id)
                 })
                 .ok_or_else(|| RmuxError::Server("attached client disappeared".to_owned()))?;
-            if binding.repeat() {
-                active.repeat_active = true;
-                active.repeat_deadline = repeat_deadline;
-                active.last_key = Some(binding.key());
+            if active.key_table_generation != expected_repeat_generation {
+                None
             } else {
-                active.repeat_active = false;
-                active.repeat_deadline = None;
-                active.last_key = Some(binding.key());
-            }
-        }
-        if let Some(repeat_deadline) = repeat_deadline {
-            if let Some(identity) = live_identity {
-                self.schedule_attached_repeat_timeout_for_identity(identity, repeat_deadline);
-            } else {
-                self.schedule_attached_repeat_timeout(attach_pid, repeat_deadline);
-            }
-        }
-
-        if from_prefix_table {
-            if let Some(action) = step03_prefix_binding(lookup_key) {
-                if let Err(error) = self.dispatch_step03_prefix_action(action, target).await {
-                    if attached_live_input {
-                        self.report_attached_command_error(&session_name, attach_pid, &error)
-                            .await;
-                        return Ok(true);
-                    }
-                    return Err(error);
+                if binding.repeat() {
+                    active.repeat_active = true;
+                    active.repeat_deadline = repeat_deadline;
+                    active.last_key = Some(binding.key());
+                } else {
+                    active.repeat_active = false;
+                    active.repeat_deadline = None;
+                    active.last_key = Some(binding.key());
                 }
-                return Ok(true);
+                Some((active.identity(attach_pid), active.key_table_generation))
             }
+        } else {
+            None
+        };
+        if let (Some(timer_identity), Some(repeat_deadline)) = (timer_identity, repeat_deadline) {
+            self.schedule_attached_repeat_timeout_for_identity(
+                timer_identity.0,
+                repeat_deadline,
+                timer_identity.1,
+            );
         }
 
         if let Some(command) = direct_copy_mode_command(binding.commands()) {
-            match live_identity {
-                Some(identity) => {
-                    Box::pin(self.execute_copy_mode_command_for_identity(
-                        identity,
-                        target.clone(),
-                        &command.command,
-                        &command.args,
-                        command.repeat_count,
-                    ))
-                    .await?;
-                }
-                None => {
-                    Box::pin(self.execute_copy_mode_command(
-                        requester_pid,
-                        target.clone(),
-                        &command.command,
-                        &command.args,
-                        command.repeat_count,
-                    ))
-                    .await?;
-                }
-            }
+            Box::pin(self.execute_direct_copy_mode_binding(
+                requester_pid,
+                live_identity,
+                target.clone(),
+                &command,
+                mouse_event,
+            ))
+            .await?;
             return Ok(true);
         }
 
@@ -413,6 +419,7 @@ impl RequestHandler {
                 requester_pid,
                 session_name: session_name.clone(),
                 session_id,
+                client_name,
                 attached_live_input,
                 dispatch_target,
                 mouse_target,
@@ -426,35 +433,22 @@ impl RequestHandler {
 
     async fn set_attached_key_table_for_dispatch(
         &self,
-        attach_pid: u32,
-        live_identity: Option<super::super::attach_support::ActiveAttachIdentity>,
-        live_session_id: Option<rmux_proto::SessionId>,
-        session_name: &rmux_proto::SessionName,
+        context: AttachedKeyTableCommitContext<'_>,
         key_table_name: Option<String>,
         key_table_set_at: Option<Instant>,
-    ) -> Result<(), RmuxError> {
-        match live_identity {
-            Some(identity) => {
-                let live_session_id = live_session_id.ok_or_else(|| {
-                    RmuxError::Server("attached client session identity missing".to_owned())
-                })?;
-                self.set_attached_key_table_for_client_session_identity(
-                    identity,
-                    session_name,
-                    live_session_id,
-                    key_table_name,
-                    key_table_set_at,
-                )
-                .await
-            }
-            None => {
-                self.set_attached_key_table(attach_pid, key_table_name, key_table_set_at)
-                    .await
-            }
-        }
+    ) -> Result<Option<super::super::attach_support::AttachedKeyTableCommit>, RmuxError> {
+        self.set_attached_key_table_for_client_session_identity_if_generation(
+            context.identity,
+            context.session_name,
+            context.identity.session_id(),
+            context.expected_generation,
+            key_table_name,
+            key_table_set_at,
+        )
+        .await
     }
 
-    async fn report_attached_command_error(
+    pub(in crate::handler) async fn report_attached_command_error(
         &self,
         session_name: &rmux_proto::SessionName,
         attach_pid: u32,
@@ -467,114 +461,23 @@ impl RequestHandler {
         );
 
         let message = attached_status_message_for_error(error);
-        let (overlay_frame, clear_frame, duration) = {
+        let duration = {
             let mut state = self.state.lock().await;
             state.add_message(message.clone());
             let Some(session) = state.sessions.session(session_name) else {
                 return;
             };
-            let mut overlay_frame = renderer::render_display_panes_clear(session, &state.options);
-            overlay_frame.extend_from_slice(
-                renderer::render_status_message(session, &state.options, &message).as_slice(),
-            );
-            let clear_frame = renderer::render_display_panes_clear(session, &state.options);
-            let duration = display_time(&state.options, session_name);
-            (overlay_frame, clear_frame, duration)
+            let _ = session;
+            display_time(&state.options, session_name)
         };
 
         let _ = self
-            .send_attached_overlay(session_name, overlay_frame, clear_frame, duration)
+            .send_attached_overlay(
+                session_name,
+                message,
+                (!duration.is_zero()).then_some(duration),
+                crate::handler::attach_support::TransientMessageInputPolicy::DismissAndForward,
+            )
             .await;
-    }
-
-    async fn dispatch_step03_prefix_action(
-        &self,
-        action: Step03PrefixBinding,
-        target: &PaneTarget,
-    ) -> Result<(), RmuxError> {
-        match action {
-            Step03PrefixBinding::SelectPaneNext | Step03PrefixBinding::SelectPanePrevious => {
-                let target = {
-                    let state = self.state.lock().await;
-                    let session = state
-                        .sessions
-                        .session(target.session_name())
-                        .ok_or_else(|| session_not_found(target.session_name()))?;
-                    let window = session.window_at(target.window_index()).ok_or_else(|| {
-                        RmuxError::invalid_target(
-                            target.to_string(),
-                            "window index does not exist in session",
-                        )
-                    })?;
-                    let panes = window.panes();
-                    let active = window.active_pane_index();
-                    let Some(position) = panes.iter().position(|pane| pane.index() == active)
-                    else {
-                        return Err(RmuxError::invalid_target(
-                            target.to_string(),
-                            "active pane index does not exist in window",
-                        ));
-                    };
-                    let selected_position = match action {
-                        Step03PrefixBinding::SelectPaneNext => (position + 1) % panes.len(),
-                        Step03PrefixBinding::SelectPanePrevious => {
-                            (position + panes.len() - 1) % panes.len()
-                        }
-                        _ => unreachable!("action filtered by outer match"),
-                    };
-                    PaneTarget::with_window(
-                        target.session_name().clone(),
-                        target.window_index(),
-                        panes[selected_position].index(),
-                    )
-                };
-                let response = self
-                    .handle_select_pane(rmux_proto::SelectPaneRequest {
-                        target,
-                        title: None,
-                        style: None,
-                        input_disabled: None,
-                        preserve_zoom: false,
-                    })
-                    .await;
-                match response {
-                    Response::SelectPane(_) => Ok(()),
-                    Response::Error(ErrorResponse { error }) => Err(error),
-                    _ => Err(RmuxError::Server(
-                        "select-pane prefix binding returned unexpected response".to_owned(),
-                    )),
-                }
-            }
-            Step03PrefixBinding::NextWindow => {
-                let response = self
-                    .handle_next_window(rmux_proto::NextWindowRequest {
-                        target: target.session_name().clone(),
-                        alerts_only: false,
-                    })
-                    .await;
-                match response {
-                    Response::NextWindow(_) => Ok(()),
-                    Response::Error(ErrorResponse { error }) => Err(error),
-                    _ => Err(RmuxError::Server(
-                        "next-window prefix binding returned unexpected response".to_owned(),
-                    )),
-                }
-            }
-            Step03PrefixBinding::PreviousWindow => {
-                let response = self
-                    .handle_previous_window(rmux_proto::PreviousWindowRequest {
-                        target: target.session_name().clone(),
-                        alerts_only: false,
-                    })
-                    .await;
-                match response {
-                    Response::PreviousWindow(_) => Ok(()),
-                    Response::Error(ErrorResponse { error }) => Err(error),
-                    _ => Err(RmuxError::Server(
-                        "previous-window prefix binding returned unexpected response".to_owned(),
-                    )),
-                }
-            }
-        }
     }
 }

@@ -23,6 +23,7 @@ use super::{
     PaneAlertCallback, PaneAlertEvent, PaneExitCallback, PaneExitEvent, PaneOutputSender,
     READ_BUFFER_SIZE,
 };
+use crate::clipboard_protocol::decode_pane_clipboard_write_payload;
 #[cfg(unix)]
 use crate::pane_reader_runtime::PaneReaderRuntime;
 use crate::pane_transcript::{PaneGroundTimer, SharedPaneTranscript};
@@ -316,13 +317,22 @@ pub(crate) fn spawn_pane_exit_watcher(
     if let Err(error) = std::thread::Builder::new()
         .name(thread_name.clone())
         .spawn(move || {
-            let _ = child.wait();
-            if let Err(error) = child.terminate_forcefully() {
+            if let Err(error) = child.wait_for_process_tree_exit() {
                 warn!(
                     session = %session_name,
                     pane_id = pane_id.as_u32(),
-                    "failed to terminate pane descendants before closing ConPTY: {error}"
+                    "failed to wait for pane process tree before closing ConPTY: {error}"
                 );
+                if let Err(teardown_error) = child.terminate_forcefully() {
+                    warn!(
+                        session = %session_name,
+                        pane_id = pane_id.as_u32(),
+                        "failed to terminate pane process tree after liveness query failure: \
+                         {teardown_error}"
+                    );
+                    child.close_pseudoconsole();
+                }
+            } else {
                 child.close_pseudoconsole();
             }
             if eof_state.wait_until_published(WINDOWS_PANE_EOF_PUBLISHED_GRACE) {
@@ -546,7 +556,7 @@ fn publish_pane_bytes(context: PanePublishContext<'_>, bytes: Vec<u8>) -> Vec<u8
         return Vec::new();
     }
     let Some((_sequence, append_result)) =
-        pane_output.publish_for_generation(generation, bytes, |bytes| {
+        pane_output.publish_for_generation_with_invalidation(generation, bytes, |bytes| {
             let mut transcript = transcript
                 .lock()
                 .expect("pane transcript mutex must not be poisoned");
@@ -560,6 +570,10 @@ fn publish_pane_bytes(context: PanePublishContext<'_>, bytes: Vec<u8>) -> Vec<u8
                 .iter()
                 .filter_map(osc52_clipboard_write_payload)
                 .collect::<Vec<_>>();
+            let clipboard_queries = passthroughs
+                .iter()
+                .filter_map(TerminalPassthrough::clipboard_query_metadata)
+                .collect::<Vec<_>>();
             if let Some(callback) = pane_alert_callback {
                 callback(PaneAlertEvent {
                     session_name: session_name.clone(),
@@ -567,20 +581,32 @@ fn publish_pane_bytes(context: PanePublishContext<'_>, bytes: Vec<u8>) -> Vec<u8
                     bell_count: append_result.bell_count,
                     title_changed: append_result.title_changed,
                     title_change: append_result.title_change.clone(),
+                    path_changed: append_result.path_changed,
                     clipboard_set,
                     clipboard_writes,
+                    clipboard_queries,
                     mouse_mode_changed,
+                    alternate_mode_changed: append_result.alternate_mode_changed,
                     queue_activity_alert: emit_no_bell_alert || append_result.bell_count > 0,
                     generation,
                 });
             }
-            (append_result, passthroughs)
+            let invalidation = append_result
+                .recovery_rebase_required
+                .then_some(super::PaneInvalidationReason::TranscriptMutation);
+            (append_result, passthroughs, invalidation)
         })
     else {
         return Vec::new();
     };
     if let Some(timer) = append_result.ground_timer {
-        schedule_pane_ground_timer(session_name, pane_id, Arc::clone(transcript), timer);
+        schedule_pane_ground_timer(
+            session_name,
+            pane_id,
+            Arc::clone(transcript),
+            pane_output.clone(),
+            timer,
+        );
     }
     let replies = append_result.replies;
     let dropped_passthrough_count = append_result.dropped_passthrough_count;
@@ -593,6 +619,71 @@ fn publish_pane_bytes(context: PanePublishContext<'_>, bytes: Vec<u8>) -> Vec<u8
         );
     }
     replies
+}
+
+/// Publishes bytes through the production pane-output path for one real pane
+/// and returns the alert events production built from them.
+///
+/// Tests that need the handler side of an alert drive it with these events
+/// rather than a hand-written one, so what the parser reported and what the
+/// handler acts on cannot drift apart.
+#[cfg(test)]
+pub(crate) fn publish_pane_bytes_capturing_alerts(
+    session_name: &rmux_proto::SessionName,
+    pane_id: PaneId,
+    transcript: &SharedPaneTranscript,
+    pane_output: &PaneOutputSender,
+    bytes: Vec<u8>,
+) -> Vec<super::PaneAlertEvent> {
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&events);
+    {
+        let callback: super::PaneAlertCallback = Arc::new(move |event| {
+            sink.lock()
+                .expect("pane alert capture mutex must not be poisoned")
+                .push(event);
+        });
+        let _ = publish_pane_bytes(
+            PanePublishContext {
+                session_name,
+                pane_id,
+                transcript,
+                pane_output,
+                generation: None,
+                pane_alert_callback: Some(&callback),
+                emit_no_bell_alert: false,
+            },
+            bytes,
+        );
+    }
+    let captured = std::mem::take(
+        &mut *events
+            .lock()
+            .expect("pane alert capture mutex must not be poisoned"),
+    );
+    captured
+}
+
+#[cfg(test)]
+pub(crate) fn publish_pane_bytes_for_test(
+    transcript: &SharedPaneTranscript,
+    pane_output: &PaneOutputSender,
+    bytes: Vec<u8>,
+) {
+    let session_name =
+        rmux_proto::SessionName::new("pane-output-test").expect("test session name must be valid");
+    let _ = publish_pane_bytes(
+        PanePublishContext {
+            session_name: &session_name,
+            pane_id: PaneId::new(1),
+            transcript,
+            pane_output,
+            generation: None,
+            pane_alert_callback: None,
+            emit_no_bell_alert: false,
+        },
+        bytes,
+    );
 }
 
 fn passthrough_is_clipboard_set(passthrough: &TerminalPassthrough) -> bool {
@@ -644,7 +735,7 @@ fn osc52_clipboard_write_payload(passthrough: &TerminalPassthrough) -> Option<Ve
     if payload.is_empty() || payload == b"?" {
         return None;
     }
-    let decoded = decode_base64_standard(payload)?;
+    let decoded = decode_pane_clipboard_write_payload(payload)?;
     // A decoded length of 0 is possible when the base64 symbols round to zero
     // output bytes (e.g. a lone `=` sequence). tmux drops these too.
     if decoded.is_empty() {
@@ -657,55 +748,14 @@ fn osc52_clipboard_write_payload(passthrough: &TerminalPassthrough) -> Option<Ve
 /// exposed to the outer-forward gate in `passthrough.rs`. Kept in this module
 /// so both paths share the exact same decoder.
 pub(super) fn osc52_payload_decodes(payload: &[u8]) -> bool {
-    decode_base64_standard(payload)
+    decode_pane_clipboard_write_payload(payload)
         .map(|decoded| !decoded.is_empty())
         .unwrap_or(false)
 }
 
-/// Standard-alphabet base64 decode, tolerating the missing padding some OSC 52
-/// producers emit. Returns None on any invalid symbol so a malformed write is
-/// dropped rather than turned into a garbage buffer.
-fn decode_base64_standard(input: &[u8]) -> Option<Vec<u8>> {
-    fn symbol_value(byte: u8) -> Option<u32> {
-        match byte {
-            b'A'..=b'Z' => Some(u32::from(byte - b'A')),
-            b'a'..=b'z' => Some(u32::from(byte - b'a') + 26),
-            b'0'..=b'9' => Some(u32::from(byte - b'0') + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-
-    let mut end = input.len();
-    let mut padding = 0;
-    while end > 0 && input[end - 1] == b'=' {
-        end -= 1;
-        padding += 1;
-    }
-    if padding > 2 {
-        return None;
-    }
-    let symbols = &input[..end];
-    if symbols.len() % 4 == 1 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(symbols.len() / 4 * 3 + 2);
-    let mut accumulator = 0u32;
-    let mut bits = 0u32;
-    for &byte in symbols {
-        accumulator = (accumulator << 6) | symbol_value(byte)?;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((accumulator >> bits) & 0xff) as u8);
-        }
-    }
-    Some(out)
-}
-
 struct PaneGroundTimerJob {
     transcript: SharedPaneTranscript,
+    pane_output: PaneOutputSender,
     timer: PaneGroundTimer,
 }
 
@@ -713,9 +763,14 @@ fn schedule_pane_ground_timer(
     session_name: &rmux_proto::SessionName,
     pane_id: PaneId,
     transcript: SharedPaneTranscript,
+    pane_output: PaneOutputSender,
     timer: PaneGroundTimer,
 ) {
-    let job = PaneGroundTimerJob { transcript, timer };
+    let job = PaneGroundTimerJob {
+        transcript,
+        pane_output,
+        timer,
+    };
     if let Err(error) = pane_ground_timer_tx().send(job) {
         warn!(
             session = %session_name,
@@ -799,17 +854,14 @@ fn expire_due_pane_ground_timers(jobs: &mut Vec<PaneGroundTimerJob>) {
 }
 
 fn expire_pane_ground_timer_job(job: PaneGroundTimerJob) {
-    let mut transcript = match job.transcript.lock() {
-        Ok(transcript) => transcript,
-        Err(poisoned) => {
-            warn!(
-                "pane transcript mutex was poisoned while expiring parser ground timer; \
-                 recovering timer worker"
-            );
-            poisoned.into_inner()
-        }
-    };
-    let _ = transcript.expire_ground_timer(job.timer);
+    job.pane_output.mutate_transcript(
+        &job.transcript,
+        super::PaneInvalidationReason::ParserStateExpired,
+        |transcript| {
+            let expired = transcript.expire_ground_timer(job.timer);
+            ((), expired)
+        },
+    );
 }
 
 #[cfg(unix)]
@@ -935,10 +987,13 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        decode_base64_standard, osc52_clipboard_write_payload, osc52_payload_is_clipboard_set,
-        publish_pane_bytes, PanePublishContext,
+        osc52_clipboard_write_payload, osc52_payload_is_clipboard_set, publish_pane_bytes,
+        PanePublishContext,
     };
-    use rmux_core::{PaneId, TerminalPassthrough};
+    use rmux_core::{
+        input::InputEndType, PaneId, TerminalClipboardQuery, TerminalPassthrough,
+        TerminalPassthroughKind,
+    };
     use rmux_proto::{SessionName, TerminalSize};
 
     use crate::pane_io::{pane_output_channel, PaneAlertCallback};
@@ -963,19 +1018,31 @@ mod tests {
     #[test]
     fn decode_base64_standard_handles_padding_and_missing_padding() {
         assert_eq!(
-            decode_base64_standard(b"aGVsbG8=").as_deref(),
+            crate::clipboard_protocol::decode_pane_clipboard_write_payload(b"aGVsbG8=").as_deref(),
             Some(&b"hello"[..])
         );
         // OSC 52 producers sometimes omit the trailing padding.
         assert_eq!(
-            decode_base64_standard(b"aGVsbG8").as_deref(),
+            crate::clipboard_protocol::decode_pane_clipboard_write_payload(b"aGVsbG8").as_deref(),
             Some(&b"hello"[..])
         );
-        assert_eq!(decode_base64_standard(b"aGk=").as_deref(), Some(&b"hi"[..]));
-        assert_eq!(decode_base64_standard(b"").as_deref(), Some(&b""[..]));
+        assert_eq!(
+            crate::clipboard_protocol::decode_pane_clipboard_write_payload(b"aGk=").as_deref(),
+            Some(&b"hi"[..])
+        );
+        assert_eq!(
+            crate::clipboard_protocol::decode_pane_clipboard_write_payload(b""),
+            None
+        );
         // Invalid symbols / lengths are rejected rather than decoded to garbage.
-        assert_eq!(decode_base64_standard(b"%%"), None);
-        assert_eq!(decode_base64_standard(b"abcde"), None);
+        assert_eq!(
+            crate::clipboard_protocol::decode_pane_clipboard_write_payload(b"%%"),
+            None
+        );
+        assert_eq!(
+            crate::clipboard_protocol::decode_pane_clipboard_write_payload(b"abcde"),
+            None
+        );
     }
 
     #[test]
@@ -1114,6 +1181,110 @@ mod tests {
         );
 
         assert!(callback_observed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn production_publication_invalidates_recovery_at_the_post_rep_boundary() {
+        let transcript = PaneTranscript::shared(2_000, TerminalSize { cols: 8, rows: 2 });
+        let output = pane_output_channel();
+        let mut recovery = output.subscribe();
+        let mut legacy = output.subscribe();
+        let session_name = SessionName::new("rep-recovery").expect("valid session name");
+        let context = || PanePublishContext {
+            session_name: &session_name,
+            pane_id: PaneId::new(1),
+            transcript: &transcript,
+            pane_output: &output,
+            generation: None,
+            pane_alert_callback: None,
+            emit_no_bell_alert: false,
+        };
+
+        let _ = publish_pane_bytes(context(), b"X".to_vec());
+        assert!(matches!(
+            recovery.try_recv_observed(),
+            Some(crate::pane_io::PaneObservationItem::Output(
+                rmux_core::events::OutputCursorItem::Event(event)
+            )) if event.bytes() == b"X"
+        ));
+        let _ = legacy.try_recv().expect("legacy subscriber receives X");
+
+        let _ = publish_pane_bytes(context(), b"\x1b[2b".to_vec());
+
+        let Some(crate::pane_io::PaneObservationItem::Invalidated(invalidation)) =
+            recovery.try_recv_observed()
+        else {
+            panic!("recoverable subscriber must skip REP and rebase");
+        };
+        assert_eq!(
+            invalidation.reason,
+            crate::pane_io::PaneInvalidationReason::TranscriptMutation
+        );
+        assert_eq!(invalidation.boundary.next_output_sequence, 2);
+        assert!(
+            recovery.try_recv_observed().is_none(),
+            "the non-replayable REP event must not follow its invalidation"
+        );
+
+        let rmux_core::events::OutputCursorItem::Event(event) =
+            legacy.try_recv().expect("legacy attach still receives REP")
+        else {
+            panic!("legacy REP must remain an output event");
+        };
+        assert_eq!(event.bytes(), b"\x1b[2b");
+    }
+
+    #[test]
+    fn clipboard_query_is_typed_by_production_pane_publication() {
+        let transcript = PaneTranscript::shared(2_000, TerminalSize { cols: 80, rows: 24 });
+        let callback_observed = Arc::new(AtomicBool::new(false));
+        let callback_observed_clone = Arc::clone(&callback_observed);
+        let callback: PaneAlertCallback = Arc::new(move |event| {
+            assert!(
+                !event.clipboard_set,
+                "a query must not be classified as a write"
+            );
+            assert!(event.clipboard_writes.is_empty());
+            assert_eq!(
+                event.clipboard_queries,
+                vec![TerminalClipboardQuery::new("zzpc", InputEndType::St)]
+            );
+            callback_observed_clone.store(true, Ordering::Release);
+        });
+        let output = pane_output_channel();
+        let mut output_rx = output.subscribe();
+        let session_name =
+            SessionName::new("clipboard-query-stamping").expect("valid session name");
+
+        let _ = publish_pane_bytes(
+            PanePublishContext {
+                session_name: &session_name,
+                pane_id: PaneId::new(1),
+                transcript: &transcript,
+                pane_output: &output,
+                generation: None,
+                pane_alert_callback: Some(&callback),
+                emit_no_bell_alert: false,
+            },
+            b"\x1b]52;zzpc;?\x1b\\".to_vec(),
+        );
+
+        assert!(callback_observed.load(Ordering::Acquire));
+        let frame = output_rx
+            .try_recv()
+            .expect("published pane frame remains observable");
+        let rmux_core::events::OutputCursorItem::Event(frame) = frame else {
+            panic!("published pane frame must be an event");
+        };
+        assert_eq!(frame.passthroughs().len(), 1);
+        assert_eq!(
+            frame.passthroughs()[0].kind(),
+            TerminalPassthroughKind::Clipboard
+        );
+        assert!(
+            frame.passthroughs()[0].render_sequence().is_empty(),
+            "the generic passthrough renderer must never leak a query outward"
+        );
     }
 }
 
@@ -1254,7 +1425,13 @@ finally:
     #[tokio::test]
     async fn async_output_reader_uses_server_runtime_when_spawned_from_temporary_runtime(
     ) -> Result<(), Box<dyn Error>> {
+        // Gate marker production on PTY input without starting an interactive
+        // prompt: echoed input can otherwise interleave with shell startup.
         let spawned = ChildCommand::new("sh")
+            .args([
+                "-c",
+                "read _; printf '%s\\n' RMUX_SERVER_RUNTIME_OK; read _",
+            ])
             .size(PtyTerminalSize::new(80, 24))
             .spawn()?;
         let output_reader = spawned.master().try_clone()?;
@@ -1288,7 +1465,7 @@ finally:
             .map_err(|_| "temporary runtime thread panicked")?
             .map_err(io::Error::other)?;
 
-        writer.write_all(b"printf RMUX_SERVER_RUNTIME_OK\\n")?;
+        writer.write_all(b"start\n")?;
         let captured = wait_for_transcript(
             &transcript_for_assertion,
             "RMUX_SERVER_RUNTIME_OK",
@@ -1429,7 +1606,11 @@ mod windows_tests {
             panic!("poison pane transcript mutex for timer worker test");
         });
 
-        let mut jobs = vec![PaneGroundTimerJob { transcript, timer }];
+        let mut jobs = vec![PaneGroundTimerJob {
+            transcript,
+            pane_output: pane_output_channel(),
+            timer,
+        }];
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             expire_due_pane_ground_timers(&mut jobs);
         }));

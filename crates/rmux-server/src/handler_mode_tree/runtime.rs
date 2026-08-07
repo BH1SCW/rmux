@@ -1,7 +1,5 @@
-use rmux_core::{
-    LifecycleEvent, TargetFindContext, TargetFindFlags, TargetFindType, UnresolvedTarget, Window,
-};
-use rmux_proto::{PaneTarget, RmuxError, SessionName, Target};
+use rmux_core::LifecycleEvent;
+use rmux_proto::{PaneTarget, RmuxError, SessionName};
 use std::collections::BTreeSet;
 
 use super::super::scripting_support::{QueueCommandAction, QueueExecutionContext};
@@ -23,26 +21,51 @@ impl RequestHandler {
         command: ParsedModeTreeCommand,
         _context: &QueueExecutionContext,
     ) -> Result<QueueCommandAction, RmuxError> {
-        let attach_pid = match self
-            .mode_tree_attach_pid(requester_pid, command.kind.command_name())
+        let origin = self.capture_requester_origin(requester_pid).await;
+        let attach_identity = match self
+            .mode_tree_attach_identity(requester_pid, command.kind.command_name())
             .await
         {
-            Ok(attach_pid) => Some(attach_pid),
+            Ok(identity) => Some(identity),
             Err(error) if is_missing_attached_client(&error, command.kind.command_name()) => None,
             Err(error) => return Err(error),
         };
 
-        let (session_name, host_pane) = match attach_pid {
-            Some(attach_pid) => (
-                self.attached_session_name(attach_pid).await?,
-                self.attached_input_target(attach_pid).await.ok(),
-            ),
+        let (session_name, session_id, host_pane) = match attach_identity {
+            Some(identity) => match self.attached_input_target_identity(identity).await {
+                Ok((target, session_id)) => {
+                    (target.session_name().clone(), session_id, Some(target))
+                }
+                Err(_) => {
+                    let (session_name, session_id) = self
+                        .attached_session_identity_for_identity(identity)
+                        .await?;
+                    (session_name, session_id, None)
+                }
+            },
             None => {
                 let target = self
                     .detached_mode_tree_target(command.target.as_deref())
                     .await?;
-                (target.session_name().clone(), Some(target))
+                let identity = self.capture_mode_tree_host_identity(&target).await?;
+                (
+                    target.session_name().clone(),
+                    identity.session_id(),
+                    Some(target),
+                )
             }
+        };
+        let (host_identity, host_transcript) = match host_pane.as_ref() {
+            Some(target) => {
+                let (identity, transcript) = self.capture_mode_tree_host(target).await?;
+                if identity.session_id() != session_id {
+                    return Err(RmuxError::Server(
+                        "mode-tree host session changed before activation".to_owned(),
+                    ));
+                }
+                (Some(identity), Some(transcript))
+            }
+            None => (None, None),
         };
         let order_seq = default_order_seq(command.kind);
         let sort_order = match command.sort_order {
@@ -56,16 +79,14 @@ impl RequestHandler {
             None => order_seq.first().copied(),
         };
 
-        let zoom_restore = if command.zoom && attach_pid.is_some() {
-            self.mode_tree_zoom_target(&session_name).await?
-        } else {
-            None
-        };
-
         let mut mode = ModeTreeClientState {
+            origin,
             kind: command.kind,
             session_name: session_name.clone(),
+            session_id,
             host_pane,
+            host_identity,
+            host_transcript,
             preview_mode: command.preview_mode,
             row_format: command.row_format,
             filter_format: command.filter_format,
@@ -86,14 +107,18 @@ impl RequestHandler {
             tree_depth: command.tree_depth,
             show_all_group_members: command.show_all_group_members,
             auto_accept: command.auto_accept,
-            zoom_restore,
+            zoom_restore: None,
             last_list_rows: 0,
         };
 
         self.seed_mode_tree_defaults(&mut mode).await?;
         if matches!(mode.kind, ModeTreeKind::Buffer) && self.mode_tree_buffer_empty().await {
-            if let Some(attach_pid) = attach_pid {
-                self.dismiss_mode_tree_with_refresh(attach_pid).await?;
+            if let Some(identity) = attach_identity {
+                self.dismiss_mode_tree_for_client_identity(
+                    identity.attach_pid(),
+                    identity.attach_id(),
+                )
+                .await?;
             }
             return Ok(QueueCommandAction::Normal {
                 output: None,
@@ -103,8 +128,12 @@ impl RequestHandler {
             });
         }
         if matches!(mode.kind, ModeTreeKind::Client) && self.mode_tree_client_empty().await {
-            if let Some(attach_pid) = attach_pid {
-                self.dismiss_mode_tree_with_refresh(attach_pid).await?;
+            if let Some(identity) = attach_identity {
+                self.dismiss_mode_tree_for_client_identity(
+                    identity.attach_pid(),
+                    identity.attach_id(),
+                )
+                .await?;
             }
             return Ok(QueueCommandAction::Normal {
                 output: None,
@@ -114,20 +143,39 @@ impl RequestHandler {
             });
         }
 
-        if attach_pid.is_some() {
-            self.activate_mode_tree_for_session(&session_name, &mode)
-                .await?;
+        if let Some(identity) = attach_identity {
+            #[cfg(windows)]
             if let Some(target) = mode.host_pane.as_ref() {
-                if self.enter_mode_tree_for_target(target, mode.kind).await? {
-                    self.emit(LifecycleEvent::PaneModeChanged {
-                        target: target.clone(),
-                    })
+                self.wait_for_windows_deferred_session_pane_pids(target.session_name())
                     .await;
-                }
+            }
+            #[cfg(test)]
+            super::mode_tree_test_support::pause_mode_tree_identity(
+                super::mode_tree_test_support::ModeTreeIdentityPausePoint::Activation(
+                    identity.attach_pid(),
+                ),
+            )
+            .await;
+            let (refresh_sessions, pane_mode_changed) = self
+                .activate_mode_tree_for_session(identity, &mut mode, command.zoom)
+                .await?;
+            self.refresh_linked_window_sessions(refresh_sessions).await;
+            if pane_mode_changed {
+                let target = mode
+                    .host_pane
+                    .as_ref()
+                    .expect("changed pane mode requires a host pane");
+                self.emit(LifecycleEvent::PaneModeChanged {
+                    target: target.clone(),
+                })
+                .await;
             }
             self.refresh_attached_session(&session_name).await;
         } else if let Some(target) = mode.host_pane.as_ref() {
-            if self.enter_mode_tree_for_target(target, mode.kind).await? {
+            if self
+                .enter_mode_tree_for_target(target, mode.host_identity.as_ref(), mode.kind)
+                .await?
+            {
                 self.emit(LifecycleEvent::PaneModeChanged {
                     target: target.clone(),
                 })
@@ -141,71 +189,6 @@ impl RequestHandler {
             source_file_error: None,
             exit_status: None,
         })
-    }
-
-    async fn mode_tree_attach_pid(
-        &self,
-        requester_pid: u32,
-        command_name: &str,
-    ) -> Result<u32, RmuxError> {
-        let active_attach = self.active_attach.lock().await;
-        if active_attach.by_pid.contains_key(&requester_pid) {
-            return Ok(requester_pid);
-        }
-        active_attach
-            .by_pid
-            .iter()
-            .min_by_key(|(_, active)| active.id)
-            .map(|(&pid, _)| pid)
-            .ok_or_else(|| attached_client_required(command_name))
-    }
-
-    async fn detached_mode_tree_target(
-        &self,
-        target: Option<&str>,
-    ) -> Result<PaneTarget, RmuxError> {
-        let state = self.state.lock().await;
-        let unresolved = target
-            .map(|target| UnresolvedTarget::new(target.to_owned()))
-            .unwrap_or_else(UnresolvedTarget::none);
-        let resolved = state.sessions.resolve_unresolved_target(
-            &unresolved,
-            TargetFindType::Pane,
-            TargetFindFlags::NONE,
-            &TargetFindContext::new(None),
-        )?;
-        match resolved {
-            Target::Pane(target) => Ok(target),
-            Target::Session(_) | Target::Window(_) => Err(RmuxError::Server(
-                "mode tree target did not resolve to a pane".to_owned(),
-            )),
-        }
-    }
-
-    async fn activate_mode_tree_for_session(
-        &self,
-        session_name: &SessionName,
-        mode: &ModeTreeClientState,
-    ) -> Result<(), RmuxError> {
-        let mut active_attach = self.active_attach.lock().await;
-        let mut activated = false;
-        for active in active_attach.by_pid.values_mut() {
-            if active.session_name != *session_name || active.suspended {
-                continue;
-            }
-            active.mode_tree_state_id = active.mode_tree_state_id.saturating_add(1);
-            active.persistent_overlay_epoch.store(
-                active.mode_tree_state_id,
-                std::sync::atomic::Ordering::SeqCst,
-            );
-            active.mode_tree = Some(mode.clone());
-            activated = true;
-        }
-        if activated {
-            Ok(())
-        } else {
-            Err(attached_client_required(mode.kind.command_name()))
-        }
     }
 
     pub(in crate::handler) async fn mode_tree_active(&self, attach_pid: u32) -> bool {
@@ -235,8 +218,9 @@ impl RequestHandler {
         &self,
         attach_pid: u32,
     ) -> Result<(), RmuxError> {
-        self.refresh_mode_tree_overlay_with_expected_identity(attach_pid, None, None, None)
+        self.refresh_mode_tree_overlay_with_expected_identity(attach_pid, None, None, None, None)
             .await
+            .map(|_| ())
     }
 
     pub(super) async fn refresh_mode_tree_overlay_for_action_identity(
@@ -248,8 +232,10 @@ impl RequestHandler {
             Some(identity),
             None,
             None,
+            None,
         )
         .await
+        .map(|_| ())
     }
 
     pub(in crate::handler) async fn refresh_mode_tree_overlay_for_client_identity(
@@ -277,16 +263,19 @@ impl RequestHandler {
             Some(identity),
             Some(session_name),
             None,
+            None,
         )
         .await
+        .map(|_| ())
     }
 
-    pub(in crate::handler) async fn refresh_mode_tree_overlay_for_session_identity(
+    pub(in crate::handler) async fn refresh_mode_tree_overlay_for_session_identity_guarded(
         &self,
         identity: super::super::attach_support::ActiveAttachIdentity,
         session_name: &SessionName,
         session_id: rmux_proto::SessionId,
-    ) -> Result<(), RmuxError> {
+        restore_guard: Option<super::super::attach_support::TransientMessageRestoreGuard>,
+    ) -> Result<bool, RmuxError> {
         let mode_tree_identity = {
             let active_attach = self.active_attach.lock().await;
             let active = active_attach
@@ -296,6 +285,7 @@ impl RequestHandler {
                     identity.matches_active_session(active, session_name, session_id)
                         && !active.suspended
                         && !active.closing.load(std::sync::atomic::Ordering::SeqCst)
+                        && restore_guard.is_none_or(|guard| guard.matches(active))
                 })
                 .ok_or_else(|| attached_client_required("refresh-client"))?;
             ModeTreeActionIdentity::new(identity.attach_pid(), active.id, active.mode_tree_state_id)
@@ -305,6 +295,7 @@ impl RequestHandler {
             Some(mode_tree_identity),
             Some(session_name),
             Some(session_id),
+            restore_guard,
         )
         .await
     }
@@ -315,7 +306,8 @@ impl RequestHandler {
         expected_identity: Option<ModeTreeActionIdentity>,
         expected_session_name: Option<&SessionName>,
         expected_session_id: Option<rmux_proto::SessionId>,
-    ) -> Result<(), RmuxError> {
+        restore_guard: Option<super::super::attach_support::TransientMessageRestoreGuard>,
+    ) -> Result<bool, RmuxError> {
         let (mut mode, mode_tree_state_id) = {
             let active_attach = self.active_attach.lock().await;
             let active = active_attach
@@ -330,10 +322,11 @@ impl RequestHandler {
                         &active.session_name == expected_session_name && !active.suspended
                     }) && expected_session_id.is_none_or(|expected| active.session_id == expected)
                         && (expected_session_id.is_none() || active.prompt.is_none())
+                        && restore_guard.is_none_or(|guard| guard.matches(active))
                 })
                 .ok_or_else(|| RmuxError::Server("attached client disappeared".to_owned()))?;
             let Some(mode) = active.mode_tree.clone() else {
-                return Ok(());
+                return Ok(false);
             };
             (mode, active.mode_tree_state_id)
         };
@@ -342,6 +335,11 @@ impl RequestHandler {
         let build = self.build_mode_tree(&mut mode, attach_pid).await?;
         let overlay = {
             let state = self.state.lock().await;
+            if !super::mode_tree_runtime_identity::mode_tree_host_is_current(&state, &mode) {
+                return Err(RmuxError::Server(
+                    "mode-tree host identity changed before rendering".to_owned(),
+                ));
+            }
             if expected_session_id.is_some_and(|expected| {
                 state
                     .sessions
@@ -353,7 +351,7 @@ impl RequestHandler {
             render_mode_tree_overlay(&state, &mode, &build)
         };
 
-        {
+        let any_delivered = {
             let mut active_attach = self.active_attach.lock().await;
             if expected_identity.is_some_and(|expected| {
                 active_attach.by_pid.get(&attach_pid).is_none_or(|active| {
@@ -366,17 +364,22 @@ impl RequestHandler {
                         || (expected_session_id.is_some() && active.prompt.is_some())
                         || (expected_session_name.is_some() && active.suspended)
                         || active.closing.load(std::sync::atomic::Ordering::SeqCst)
+                        || restore_guard.is_some_and(|guard| !guard.matches(active))
                 })
             }) {
                 return Err(attached_client_required("choose-buffer"));
             }
             let mut expected_identity_delivered = None;
+            let mut any_delivered = false;
             active_attach.by_pid.retain(|pid, active| {
                 if active.session_name != session_name
+                    || active.session_id != mode.session_id
+                    || (restore_guard.is_some() && *pid != attach_pid)
                     || expected_session_id.is_some_and(|expected| active.session_id != expected)
                     || (expected_session_id.is_some() && active.prompt.is_some())
                     || active.mode_tree.is_none()
                     || active.mode_tree_state_id != mode_tree_state_id
+                    || restore_guard.is_some_and(|guard| !guard.matches(active))
                 {
                     return true;
                 }
@@ -384,17 +387,23 @@ impl RequestHandler {
                 if active.suspended {
                     return true;
                 }
+                let mut rendered_overlay = overlay.clone();
+                crate::handler::attach_support::append_transient_message_frame(
+                    active,
+                    &mut rendered_overlay,
+                );
                 active.overlay_generation = active.overlay_generation.saturating_add(1);
                 active.mode_tree_frame = Some(overlay.clone());
                 let delivered = active
                     .control_tx
                     .send(AttachControl::Overlay(OverlayFrame::persistent_with_state(
-                        overlay.clone(),
+                        rendered_overlay,
                         active.render_generation,
                         active.overlay_generation,
                         active.mode_tree_state_id,
                     )))
                     .is_ok();
+                any_delivered |= delivered;
                 if *pid == attach_pid && expected_session_name.is_some() {
                     expected_identity_delivered = Some(delivered);
                 }
@@ -403,45 +412,15 @@ impl RequestHandler {
             if expected_session_name.is_some() && expected_identity_delivered != Some(true) {
                 return Err(attached_client_required("refresh-client"));
             }
-        }
+            any_delivered
+        };
         if expected_session_id.is_none() {
             self.refresh_control_session(&session_name).await;
         }
-        Ok(())
+        Ok(any_delivered)
     }
 
-    async fn mode_tree_zoom_target(
-        &self,
-        session_name: &SessionName,
-    ) -> Result<Option<PaneTarget>, RmuxError> {
-        let maybe_target = {
-            let mut state = self.state.lock().await;
-            let session = state
-                .sessions
-                .session_mut(session_name)
-                .ok_or_else(|| session_not_found(session_name))?;
-            let window_index = session.active_window_index();
-            let pane_index = session.active_pane_index();
-            if session
-                .window_at(window_index)
-                .is_some_and(Window::is_zoomed)
-            {
-                None
-            } else {
-                session.toggle_zoom_in_window(window_index, pane_index)?;
-                Some(PaneTarget::with_window(
-                    session_name.clone(),
-                    window_index,
-                    pane_index,
-                ))
-            }
-        };
-        if maybe_target.is_some() {
-            self.refresh_attached_session(session_name).await;
-        }
-        Ok(maybe_target)
-    }
-
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) async fn store_mode_tree_state(
         &self,
         attach_pid: u32,
@@ -451,10 +430,14 @@ impl RequestHandler {
         active_attach
             .by_pid
             .get(&attach_pid)
+            .filter(|active| active.session_id == mode.session_id)
             .ok_or_else(|| RmuxError::Server("attached client disappeared".to_owned()))?;
         let mut stored = false;
         for active in active_attach.by_pid.values_mut() {
-            if active.session_name != mode.session_name || active.mode_tree.is_none() {
+            if active.session_name != mode.session_name
+                || active.session_id != mode.session_id
+                || active.mode_tree.is_none()
+            {
                 continue;
             }
             active.mode_tree_state_id = active.mode_tree_state_id.saturating_add(1);
@@ -473,20 +456,13 @@ impl RequestHandler {
 
     pub(super) async fn show_mode_tree_help(&self, attach_pid: u32) -> Result<(), RmuxError> {
         let session_name = self.attached_session_name(attach_pid).await?;
-        let (overlay_frame, clear_frame, duration) = {
-            let state = self.state.lock().await;
-            let session = state
-                .sessions
-                .session(&session_name)
-                .ok_or_else(|| session_not_found(&session_name))?;
-            (
-                crate::renderer::render_status_message(session, &state.options, MODE_TREE_HELP),
-                crate::renderer::render_status_message(session, &state.options, ""),
-                std::time::Duration::from_millis(1200),
-            )
-        };
         let _ = self
-            .send_attached_overlay(&session_name, overlay_frame, clear_frame, duration)
+            .send_attached_overlay(
+                &session_name,
+                MODE_TREE_HELP.to_owned(),
+                Some(std::time::Duration::from_millis(1200)),
+                crate::handler::attach_support::TransientMessageInputPolicy::DismissAndForward,
+            )
             .await;
         Ok(())
     }
@@ -510,28 +486,63 @@ impl RequestHandler {
     async fn enter_mode_tree_for_target(
         &self,
         target: &PaneTarget,
+        identity: Option<&super::mode_tree_model::ModeTreePaneIdentity>,
         kind: ModeTreeKind,
     ) -> Result<bool, RmuxError> {
-        let state = self.state.lock().await;
+        #[cfg(windows)]
+        self.wait_for_windows_deferred_session_pane_pids(target.session_name())
+            .await;
+        let mut state = self.state.lock().await;
+        if identity.is_none_or(|identity| !identity.matches(&state)) {
+            return Err(RmuxError::Server(
+                "mode-tree host pane was replaced before activation".to_owned(),
+            ));
+        }
         let transcript = state.transcript_handle(target)?;
-        let changed = transcript
-            .lock()
-            .expect("pane transcript mutex must not be poisoned")
-            .enter_mode_tree(kind.pane_mode_name());
+        let changed = {
+            transcript
+                .lock()
+                .expect("pane transcript mutex must not be poisoned")
+                .enter_mode_tree(kind.pane_mode_name())
+        };
+        if changed {
+            state.resize_terminals(target.session_name())?;
+        }
         Ok(changed)
     }
 
+    #[cfg(test)]
+    pub(super) async fn clear_mode_tree_for_identity(
+        &self,
+        identity: &super::mode_tree_model::ModeTreePaneIdentity,
+    ) -> Result<bool, RmuxError> {
+        let mut state = self.state.lock().await;
+        if !identity.matches(&state) {
+            return Err(RmuxError::Server(
+                "mode-tree host pane was replaced before dismissal".to_owned(),
+            ));
+        }
+        let target = identity.target();
+        let transcript = state.transcript_handle(target)?;
+        let changed = {
+            transcript
+                .lock()
+                .expect("pane transcript mutex must not be poisoned")
+                .clear_mode_tree()
+        };
+        if changed {
+            state.resize_terminals(target.session_name())?;
+        }
+        Ok(changed)
+    }
+
+    #[cfg(test)]
     pub(super) async fn clear_mode_tree_for_target(
         &self,
         target: &PaneTarget,
     ) -> Result<bool, RmuxError> {
-        let state = self.state.lock().await;
-        let transcript = state.transcript_handle(target)?;
-        let changed = transcript
-            .lock()
-            .expect("pane transcript mutex must not be poisoned")
-            .clear_mode_tree();
-        Ok(changed)
+        let identity = self.capture_mode_tree_host_identity(target).await?;
+        self.clear_mode_tree_for_identity(&identity).await
     }
 
     #[cfg(test)]
@@ -539,22 +550,15 @@ impl RequestHandler {
         &self,
         mode: &ModeTreeClientState,
     ) -> Result<u16, RmuxError> {
-        Ok(self.mode_tree_status_geometry(mode).await?.content_rows())
+        Ok(self.mode_tree_content_geometry(mode).await?.rows())
     }
 
-    pub(super) async fn mode_tree_status_geometry(
+    pub(super) async fn mode_tree_content_geometry(
         &self,
         mode: &ModeTreeClientState,
-    ) -> Result<crate::renderer::StatusGeometry, RmuxError> {
+    ) -> Result<rmux_core::PaneGeometry, RmuxError> {
         let state = self.state.lock().await;
-        let session = state
-            .sessions
-            .session(&mode.session_name)
-            .ok_or_else(|| session_not_found(&mode.session_name))?;
-        Ok(crate::renderer::StatusGeometry::for_session(
-            session,
-            &state.options,
-        ))
+        super::mode_tree_geometry::content_geometry(&state, mode)
     }
 }
 

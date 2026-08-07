@@ -566,24 +566,52 @@ async fn resize_event_keeps_its_exact_identity_across_post_apply_rename() {
     );
     let mut events = handler.subscribe_lifecycle_events();
     let pause = handler.install_window_lifecycle_emit_pause();
-    let resize = handler.handle(window_size_option_request(
-        OptionScopeSelector::Window(WindowTarget::with_window(session.clone(), 0)),
-        "largest",
-    ));
+    let resize_handler = handler.clone();
+    let resize_session = session.clone();
+    let resize = tokio::spawn(async move {
+        resize_handler
+            .handle(window_size_option_request(
+                OptionScopeSelector::Window(WindowTarget::with_window(resize_session, 0)),
+                "largest",
+            ))
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(1), pause.reached.notified())
+        .await
+        .expect("resize reaches post-commit lifecycle pause");
     let renamed = rmux_proto::SessionName::new("resize-event-stable-renamed")
         .expect("valid renamed session name");
-    let rename_after_apply = async {
-        pause.reached.notified().await;
-        let response = handler
+    let rename_handler = handler.clone();
+    let rename_source = session.clone();
+    let rename_target = renamed.clone();
+    let rename_after_apply = tokio::spawn(async move {
+        rename_handler
             .handle(Request::RenameSession(RenameSessionRequest {
-                target: session.clone(),
-                new_name: renamed.clone(),
+                target: rename_source,
+                new_name: rename_target,
             }))
-            .await;
-        pause.release.notify_one();
-        response
-    };
-    let (resize_response, rename_response) = tokio::join!(resize, rename_after_apply);
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        loop {
+            if handler
+                .state
+                .lock()
+                .await
+                .sessions
+                .session(&renamed)
+                .is_some()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("rename commits while the earlier resize publication is paused");
+    pause.release.notify_one();
+    let resize_response = resize.await.expect("resize task joins");
+    let rename_response = rename_after_apply.await.expect("rename task joins");
     assert!(
         matches!(resize_response, Response::SetOptionByName(_)),
         "{resize_response:?}"
@@ -651,14 +679,18 @@ async fn hooks_disabled_resize_preserves_the_one_shot_hook() {
     );
     let mut events = handler.subscribe_lifecycle_events();
 
-    let response = crate::hook_runtime::with_hook_execution(Vec::new(), async {
-        handler
-            .handle(window_size_option_request(
-                OptionScopeSelector::Window(target.clone()),
-                "largest",
-            ))
-            .await
-    })
+    let response = crate::hook_runtime::with_hook_execution(
+        crate::hook_runtime::HookExecutionContext::lifecycle(HookName::WindowResized),
+        Vec::new(),
+        async {
+            handler
+                .handle(window_size_option_request(
+                    OptionScopeSelector::Window(target.clone()),
+                    "largest",
+                ))
+                .await
+        },
+    )
     .await;
     assert!(
         matches!(response, Response::SetOptionByName(_)),
@@ -697,4 +729,74 @@ async fn hooks_disabled_resize_preserves_the_one_shot_hook() {
         consumed_event.hooks.is_empty(),
         "one-shot hook must be consumed by the first enabled resize"
     );
+}
+
+#[tokio::test]
+async fn named_resize_capture_guard_preserves_scope_and_lookup_errors() {
+    let handler = RequestHandler::new();
+    let missing =
+        rmux_proto::SessionName::new("resize-capture-missing").expect("valid missing session name");
+    let response = handler
+        .handle(Request::SetOptionByName(Box::new(SetOptionByNameRequest {
+            scope: OptionScopeSelector::Session(missing.clone()),
+            name: "@custom".to_owned(),
+            value: Some("value".to_owned()),
+            mode: SetOptionMode::Replace,
+            only_if_unset: false,
+            unset: false,
+            unset_pane_overrides: false,
+            format: false,
+            format_target: None,
+        })))
+        .await;
+    let Response::Error(error) = response else {
+        panic!("missing session must fail before option mutation, got {response:?}");
+    };
+    assert_eq!(
+        error.error.to_string(),
+        format!("session not found: {missing}")
+    );
+
+    let response = handler
+        .handle(Request::SetOptionByName(Box::new(SetOptionByNameRequest {
+            scope: OptionScopeSelector::WindowGlobal,
+            name: "not-an-option".to_owned(),
+            value: Some("value".to_owned()),
+            mode: SetOptionMode::Replace,
+            only_if_unset: false,
+            unset: false,
+            unset_pane_overrides: false,
+            format: false,
+            format_target: None,
+        })))
+        .await;
+    let Response::Error(error) = response else {
+        panic!("invalid option name must fail, got {response:?}");
+    };
+    assert_eq!(
+        error.error.to_string(),
+        "server error: invalid option: not-an-option"
+    );
+
+    let session = create_sized_session(&handler, "resize-capture-errors", LARGE_SIZE).await;
+    let response = handler
+        .handle(Request::SetOptionByName(Box::new(SetOptionByNameRequest {
+            scope: OptionScopeSelector::Window(WindowTarget::with_window(session, 99)),
+            name: "window-size".to_owned(),
+            value: Some("latest".to_owned()),
+            mode: SetOptionMode::Replace,
+            only_if_unset: false,
+            unset: false,
+            unset_pane_overrides: false,
+            format: false,
+            format_target: None,
+        })))
+        .await;
+    let Response::Error(error) = response else {
+        panic!("missing window must fail before resize capture, got {response:?}");
+    };
+    assert!(error
+        .error
+        .to_string()
+        .contains("window index does not exist in session"));
 }

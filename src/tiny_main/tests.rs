@@ -115,6 +115,17 @@ fn tiny_start_server_inventory_covers_every_cold_alias_entry_path() {
 }
 
 #[test]
+fn reusable_tiny_connection_is_scoped_to_one_matching_socket() {
+    let socket_path = Path::new("/tmp/rmux-tiny-live.sock");
+    let other_socket_path = Path::new("/tmp/rmux-tiny-other.sock");
+    let mut connection = TinyCommandConnection::reusable(socket_path, 7_u8);
+
+    assert_eq!(connection.take_reusable(other_socket_path), None);
+    assert_eq!(connection.take_reusable(socket_path), Some(7));
+    assert_eq!(connection.take_reusable(socket_path), None);
+}
+
+#[test]
 fn long_version_stays_on_full_helper_path_for_tmux_compatibility() {
     assert_tiny_fallback(&["rmux", "--version"]);
 }
@@ -1224,6 +1235,26 @@ fn unsupported_top_level_flags_keep_benchmark_shapes_on_helper_path() {
         .as_slice(),
         ["rmux", "-2", "send-keys", "-t", "bench:0.0", "Enter"].as_slice(),
         ["rmux", "-u", "source-file", "/tmp/rmux-source.conf"].as_slice(),
+    ] {
+        assert_tiny_fallback(args);
+    }
+}
+
+#[test]
+fn repeated_idempotent_top_level_flags_keep_tiny_on_helper_path() {
+    for args in [
+        ["rmux", "-2", "-2", "list-sessions"].as_slice(),
+        ["rmux", "-22", "--", "list-sessions"].as_slice(),
+        ["rmux", "-D", "-D"].as_slice(),
+        ["rmux", "-DD", "--"].as_slice(),
+        ["rmux", "-l", "-l", "list-sessions"].as_slice(),
+        ["rmux", "-ll", "--", "list-sessions"].as_slice(),
+        ["rmux", "-N", "-N", "list-sessions"].as_slice(),
+        ["rmux", "-NN", "--", "list-sessions"].as_slice(),
+        ["rmux", "-u", "-u", "list-sessions"].as_slice(),
+        ["rmux", "-uu", "--", "list-sessions"].as_slice(),
+        ["rmux", "-u2lN", "-Nlu2", "--", "list-sessions"].as_slice(),
+        ["rmux", "-DD", "-uu", "-22", "-ll", "--"].as_slice(),
     ] {
         assert_tiny_fallback(args);
     }

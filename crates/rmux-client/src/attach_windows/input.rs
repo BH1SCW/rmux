@@ -28,6 +28,12 @@ const ATTACH_INPUT_CHUNK_LIMIT: usize = 4096;
 const BRACKETED_PASTE_START: &[u8] = b"\x1b[200~";
 const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
 const CONSOLE_INPUT_RECORD_BATCH: usize = 32;
+// ConPTY removes the outer bracketed-paste delimiters before record-mode
+// clients can observe them, so a Ctrl+Enter-shaped LF that arrives with an
+// empty console queue is byte-for-byte a fully buffered physical Ctrl+Enter.
+// Classification therefore uses only evidence already present in the console
+// buffer: a second body record, an open envelope, or the one continuation that
+// a non-drained read guarantees is queued. No wall-clock state is kept.
 const HIGH_SURROGATE_START: u16 = 0xd800;
 const HIGH_SURROGATE_END: u16 = 0xdbff;
 const LOW_SURROGATE_START: u16 = 0xdc00;
@@ -102,6 +108,10 @@ pub(super) struct ConsoleInputReader {
     /// hostile `\x1b[201~` spanning two batches cannot slip through per-batch
     /// stripping. Only ever populated while `paste_open` is true.
     paste_carryover: Vec<u8>,
+    /// Physical Control modifier state observed across console reads. ConPTY
+    /// brackets a synthesized paste LF with Control down/up in the same group;
+    /// a held physical chord remains down across repeated Enter records.
+    ctrl_modifier_down: bool,
     /// Whether a real outer tmux may deliver SGR mouse frames as Win32 key
     /// records. This exception is intentionally unavailable outside tmux.
     tmux_parent_sgr_mouse: bool,
@@ -124,12 +134,21 @@ impl ConsoleInputReader {
             last_mouse_button_state: 0,
             paste_open: false,
             paste_carryover: Vec::new(),
+            ctrl_modifier_down: false,
             tmux_parent_sgr_mouse: parent_allows_sgr_mouse_key_batches(detect_parent()),
         })
     }
 
     pub(super) fn read_key_inputs(&mut self) -> io::Result<Vec<AttachInput>> {
         self.read_key_inputs_with(&ATTACH_CONSOLE_IO, &Win32ConsoleInput)
+    }
+
+    pub(super) fn reset_after_exclusive_action(&mut self) {
+        self.pending_high_surrogate = None;
+        self.last_mouse_button_state = 0;
+        self.paste_open = false;
+        self.paste_carryover.clear();
+        self.ctrl_modifier_down = false;
     }
 
     fn read_key_inputs_with<Api>(
@@ -140,10 +159,11 @@ impl ConsoleInputReader {
     where
         Api: ConsoleInputApi,
     {
+        let mut events = Vec::with_capacity(CONSOLE_INPUT_RECORD_BATCH * 2);
         let mut records = [INPUT_RECORD::default(); CONSOLE_INPUT_RECORD_BATCH];
         let ConsoleInputRead::Records {
             records_read,
-            drained,
+            mut drained,
         } = read_console_input_batch_with(coordinator, api, self.handle, &mut records)?
         else {
             // Teardown may flush an input which was readable immediately
@@ -152,35 +172,61 @@ impl ConsoleInputReader {
             return Ok(Vec::new());
         };
 
-        let mut events = Vec::with_capacity(records_read);
-        for record in &records[..records_read] {
-            match u32::from(record.EventType) {
-                KEY_EVENT => {
-                    let event = unsafe {
-                        // SAFETY: EventType says this union currently contains a KEY_EVENT_RECORD.
-                        record.Event.KeyEvent
-                    };
-                    events.push(BatchEvent::Key(ConsoleKeyEvent::from_win32(event)));
+        append_batch_events(&records[..records_read], &mut events);
+        self.ctrl_modifier_down = ctrl_modifier_down_after(&events, self.ctrl_modifier_down);
+
+        let mut force_ambiguous_lookahead_paste = false;
+        if let Some(body_before_lookahead) = paste_lookahead(&events, drained, self.paste_open) {
+            let lookahead_events_start = events.len();
+            // A non-drained prefix guarantees a queued record, so this second
+            // read is nonblocking and can safely remain under the same outer
+            // input-read lease.
+            match read_console_input_batch_with(coordinator, api, self.handle, &mut records)? {
+                ConsoleInputRead::NoEvents => drained = true,
+                ConsoleInputRead::Records {
+                    records_read,
+                    drained: lookahead_drained,
+                } => {
+                    append_batch_events(&records[..records_read], &mut events);
+                    self.ctrl_modifier_down = ctrl_modifier_down_after(
+                        &events[lookahead_events_start..],
+                        self.ctrl_modifier_down,
+                    );
+                    drained = lookahead_drained;
                 }
-                MOUSE_EVENT => {
-                    let event = unsafe {
-                        // SAFETY: EventType says this union currently holds a MOUSE_EVENT_RECORD.
-                        record.Event.MouseEvent
-                    };
-                    events.push(BatchEvent::Mouse(event));
-                }
-                _ => {}
             }
+            let body_after_lookahead = ambiguous_paste_body_count(&events);
+            let gained_body =
+                body_after_lookahead.is_some_and(|after| after > body_before_lookahead);
+            force_ambiguous_lookahead_paste =
+                body_after_lookahead.is_some_and(|_| !drained || gained_body);
         }
 
+        Ok(self.encode_console_events(
+            &events,
+            drained,
+            PasteEncodingHint {
+                force_ambiguous_lookahead_paste,
+                suppress_fresh_paste: self.ctrl_modifier_down
+                    && is_held_physical_ctrl_lf_batch(&events),
+            },
+        ))
+    }
+
+    fn encode_console_events(
+        &mut self,
+        events: &[BatchEvent],
+        drained: bool,
+        hint: PasteEncodingHint,
+    ) -> Vec<AttachInput> {
         if self.tmux_parent_sgr_mouse {
             if let Some(inputs) = encode_drained_tmux_sgr_mouse_batch(
-                &events,
+                events,
                 drained,
                 self.paste_open,
                 &mut self.pending_high_surrogate,
             ) {
-                return Ok(inputs);
+                return inputs;
             }
         }
 
@@ -192,14 +238,15 @@ impl ConsoleInputReader {
         // "a") and a pasted newline arrives as VK_RETURN just like a typed Enter,
         // so there is no per-record "injected" flag. If the buffer still holds
         // events after this batch the paste continues into the next one.
-        Ok(encode_input_batch(
-            &events,
+        encode_input_batch_with_hint(
+            events,
             drained,
+            hint,
             &mut self.paste_open,
             &mut self.paste_carryover,
             &mut self.pending_high_surrogate,
             &mut self.last_mouse_button_state,
-        ))
+        )
     }
 }
 
@@ -234,7 +281,7 @@ fn encode_drained_tmux_sgr_mouse_batch(
         let BatchEvent::Key(key) = event else {
             return None;
         };
-        if key.key_down && !is_paste_text(key) && !is_pure_modifier_key_down(key) {
+        if key.key_down && !is_paste_body_text(key) && !is_pure_modifier_key_down(key) {
             return None;
         }
         candidate.extend_from_slice(&encode_key_event(*key, &mut candidate_surrogate));
@@ -318,22 +365,154 @@ enum BatchEvent {
     Mouse(MOUSE_EVENT_RECORD),
 }
 
-/// A pasted printable character — or a pasted newline, which reaches the console
-/// as `VK_RETURN` — is an unmodified key-down. Control and Alt chords are never
-/// part of a paste and force the normal per-key path, except for AltGr on
-/// European layouts (LEFT_CTRL|RIGHT_ALT) which is a legitimate paste
-/// character — the encoding paths themselves treat AltGr as text, so paste
-/// classification does too. Records with `unicode_char == 0` (pure modifier
-/// key-downs synthesized by classic conhost around shifted characters) do not
-/// count as text and are ignored here so they neither open nor close a paste.
-fn is_paste_text(event: &ConsoleKeyEvent) -> bool {
+fn append_batch_events(records: &[INPUT_RECORD], events: &mut Vec<BatchEvent>) {
+    for record in records {
+        match u32::from(record.EventType) {
+            KEY_EVENT => {
+                let event = unsafe {
+                    // SAFETY: EventType says this union currently contains a KEY_EVENT_RECORD.
+                    record.Event.KeyEvent
+                };
+                events.push(BatchEvent::Key(ConsoleKeyEvent::from_win32(event)));
+            }
+            MOUSE_EVENT => {
+                let event = unsafe {
+                    // SAFETY: EventType says this union currently holds a MOUSE_EVENT_RECORD.
+                    record.Event.MouseEvent
+                };
+                events.push(BatchEvent::Mouse(event));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A pasted printable character — or a pasted carriage return, which reaches
+/// the console as `VK_RETURN` — is normally an unmodified key-down. Console
+/// transports synthesize a clipboard line feed as either Ctrl+J or, for Windows
+/// OpenSSH/ConPTY, Ctrl+Enter. Those exact Unicode LF shapes are the only
+/// Ctrl-modified exceptions. Other Control and Alt chords force the normal
+/// per-key path, except for AltGr on European layouts
+/// (`LEFT_CTRL|RIGHT_ALT`), which is legitimate paste text. Records with
+/// `unicode_char == 0` (pure modifier key-downs synthesized around shifted
+/// characters) do not count as text and are ignored here.
+fn is_paste_body_text(event: &ConsoleKeyEvent) -> bool {
     if !event.key_down || event.unicode_char == 0 {
         return false;
     }
     let alt_gr = alt_gr_pressed(event.control_key_state);
     let ctrl = ctrl_pressed(event.control_key_state) && !alt_gr;
     let meta = meta_pressed(event.control_key_state) && !alt_gr;
-    !ctrl && !meta
+    if meta {
+        return false;
+    }
+    if !ctrl {
+        return true;
+    }
+    is_synthesized_paste_lf(event)
+}
+
+fn is_synthesized_paste_lf(event: &ConsoleKeyEvent) -> bool {
+    let alt_gr = alt_gr_pressed(event.control_key_state);
+    let known_virtual_key =
+        event.virtual_key_code == u16::from(b'J') || event.virtual_key_code == VK_RETURN;
+    event.key_down
+        && ctrl_pressed(event.control_key_state)
+        && !alt_gr
+        && !meta_pressed(event.control_key_state)
+        && event.unicode_char == b'\n' as u16
+        && known_virtual_key
+        && !shift_pressed(event.control_key_state)
+}
+
+/// Returns the text count of an ambiguous, non-drained body-only prefix. Two
+/// body records already prove a fresh paste without lookahead; fewer may need
+/// the next console batch to distinguish an interactive key from a split
+/// clipboard burst. A synthesized LF, Tab, or Backspace is body text here: two
+/// records are still a burst, while each key remains live when it is the only
+/// drained record. A drained prefix is never a lookahead candidate: nothing is
+/// queued to resolve it, and ConPTY emits the same records for a clipboard LF
+/// as for a physical Ctrl+Enter, so holding it back would only trade one
+/// mis-classification for a delayed live key. Once an envelope is open, the
+/// continuation path owns the state and must not be deferred.
+fn paste_lookahead(events: &[BatchEvent], drained: bool, paste_open: bool) -> Option<usize> {
+    if drained || paste_open {
+        return None;
+    }
+
+    let text_downs = ambiguous_paste_body_count(events)?;
+    (text_downs < 2).then_some(text_downs)
+}
+
+fn ctrl_modifier_down_after(events: &[BatchEvent], mut ctrl_down: bool) -> bool {
+    for event in events {
+        let BatchEvent::Key(key) = event else {
+            continue;
+        };
+        if matches!(key.virtual_key_code, VK_CONTROL | VK_LCONTROL | VK_RCONTROL) {
+            ctrl_down = key.key_down;
+        } else if !ctrl_pressed(key.control_key_state) {
+            // A focus transition can lose the dedicated Control key-up record.
+            // Every subsequent key record still carries the current modifier
+            // snapshot, so reconcile the latch as soon as that snapshot says
+            // Control is no longer held.
+            ctrl_down = false;
+        }
+    }
+    ctrl_down
+}
+
+fn contains_only_synthesized_lf_text(events: &[BatchEvent]) -> bool {
+    let mut saw_lf = false;
+    for event in events {
+        let BatchEvent::Key(key) = event else {
+            return false;
+        };
+        if !key.key_down || is_pure_modifier_key_down(key) {
+            continue;
+        }
+        if !is_synthesized_paste_lf(key) {
+            return false;
+        }
+        saw_lf = true;
+    }
+    saw_lf
+}
+
+fn is_held_physical_ctrl_lf_batch(events: &[BatchEvent]) -> bool {
+    contains_only_synthesized_lf_text(events)
+        && !events.iter().any(|event| {
+            matches!(
+                event,
+                BatchEvent::Key(key)
+                    if !key.key_down
+                        && matches!(
+                            key.virtual_key_code,
+                            VK_CONTROL | VK_LCONTROL | VK_RCONTROL
+                        )
+            )
+        })
+}
+
+/// Validates a prefix containing only single-repeat paste body records plus
+/// key-up/modifier noise. Used before and after a bounded lookahead so a split
+/// synthesized LF cannot submit the preceding text before the rest of the
+/// clipboard payload arrives.
+fn ambiguous_paste_body_count(events: &[BatchEvent]) -> Option<usize> {
+    let mut text_downs = 0usize;
+    for event in events {
+        let BatchEvent::Key(key) = event else {
+            return None;
+        };
+        if !key.key_down || is_pure_modifier_key_down(key) {
+            continue;
+        }
+        if key.repeat_count != 1 || !is_paste_body_text(key) {
+            return None;
+        }
+        text_downs += 1;
+    }
+    (text_downs >= 1).then_some(text_downs)
 }
 
 /// A pure-modifier key-down (`unicode_char == 0`) — the shift/ctrl/alt records
@@ -432,9 +611,36 @@ fn remove_all_subslices(buf: &mut Vec<u8>, needle: &[u8]) {
 /// keep or strip them per the pane's `?2004` mode, and otherwise encodes the
 /// batch key-by-key exactly as before. Pure over its explicit state so it can be
 /// unit-tested with the burst pattern conhost actually delivers.
+#[cfg(test)]
 fn encode_input_batch(
     events: &[BatchEvent],
     drained: bool,
+    paste_open: &mut bool,
+    paste_carryover: &mut Vec<u8>,
+    pending_high_surrogate: &mut Option<u16>,
+    last_mouse_button_state: &mut u32,
+) -> Vec<AttachInput> {
+    encode_input_batch_with_hint(
+        events,
+        drained,
+        PasteEncodingHint::default(),
+        paste_open,
+        paste_carryover,
+        pending_high_surrogate,
+        last_mouse_button_state,
+    )
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct PasteEncodingHint {
+    force_ambiguous_lookahead_paste: bool,
+    suppress_fresh_paste: bool,
+}
+
+fn encode_input_batch_with_hint(
+    events: &[BatchEvent],
+    drained: bool,
+    hint: PasteEncodingHint,
     paste_open: &mut bool,
     paste_carryover: &mut Vec<u8>,
     pending_high_surrogate: &mut Option<u16>,
@@ -454,7 +660,7 @@ fn encode_input_batch(
                 // fabricate a burst.
                 continue;
             }
-            if is_paste_text(key) {
+            if is_paste_body_text(key) {
                 text_downs += 1;
             } else {
                 has_other_key = true;
@@ -462,15 +668,34 @@ fn encode_input_batch(
         }
     }
 
-    // A fresh burst needs at least two pasted characters — a lone character is
-    // indistinguishable from a keystroke — while a run already open continues on
-    // any further pasted text until the input buffer drains.
+    // A fresh burst needs at least two body records — any one of them is
+    // indistinguishable from an interactive key. Once two records establish a
+    // burst, synthesized LF, Tab, and Backspace must stay inside the envelope;
+    // otherwise a short clipboard payload could submit or trigger a live key.
+    // A run already open continues on further pasted text until the input
+    // buffer drains.
     // Native MOUSE_EVENT records can be coalesced into the same console read as
     // a clipboard burst. They are not evidence that the key records are live:
     // when the keys form a paste, prefer the paste and suppress those mouse
     // records rather than turning clipboard bytes into interactive input.
+    // A non-drained batch can contain only key-up or synthetic modifier noise
+    // between two chunks of the same clipboard burst. It carries no live input
+    // and is not proof that an already-open envelope ended, so leave the state
+    // untouched until a body record, a real key, a mouse event, or drain makes
+    // the boundary observable.
+    let continuation_noise_only = events.iter().all(|event| match event {
+        BatchEvent::Key(key) => !key.key_down || is_pure_modifier_key_down(key),
+        BatchEvent::Mouse(_) => false,
+    });
+    if *paste_open && !drained && continuation_noise_only {
+        return Vec::new();
+    }
+
     let paste_text_only = !has_other_key;
-    let is_paste = paste_text_only && (text_downs >= 2 || (*paste_open && text_downs >= 1));
+    let continuing_paste = *paste_open && text_downs >= 1;
+    let fresh_paste = !hint.suppress_fresh_paste
+        && (text_downs >= 2 || (hint.force_ambiguous_lookahead_paste && text_downs >= 1));
+    let is_paste = paste_text_only && (continuing_paste || fresh_paste);
 
     let mut inputs = Vec::new();
     if is_paste {
@@ -488,7 +713,7 @@ fn encode_input_batch(
         let mut text = std::mem::take(paste_carryover);
         for event in events {
             if let BatchEvent::Key(key) = event {
-                text.extend_from_slice(&encode_key_event(*key, pending_high_surrogate));
+                text.extend_from_slice(&encode_paste_body_key_event(*key, pending_high_surrogate));
             }
         }
         // Mouse records coalesced with clipboard text are suppressed so they
@@ -769,6 +994,24 @@ fn trace_windows_console_key(key: AttachedWindowsConsoleKey, bytes: &[u8]) {
         ?bytes,
         "read Windows attach console key"
     );
+}
+
+fn encode_paste_body_key_event(
+    event: ConsoleKeyEvent,
+    pending_high_surrogate: &mut Option<u16>,
+) -> Vec<u8> {
+    if is_synthesized_paste_lf(&event) {
+        // Live Ctrl+Enter remains a modified console key, but inside a burst
+        // independently identified as paste this record represents the literal
+        // U+000A clipboard byte. Encoding it through VK_RETURN would turn it
+        // into CSI 13;5u and corrupt the paste body. A UTF-16 pair being
+        // decoded across this record is unrelated state: like the Ctrl+J
+        // control-byte path this branch generalizes, it returns its byte
+        // without disturbing a pending high surrogate, so the low half still
+        // finds its partner after the newline.
+        return vec![b'\n'; usize::from(event.repeat_count.max(1))];
+    }
+    encode_key_event(event, pending_high_surrogate)
 }
 
 fn encode_key_event(event: ConsoleKeyEvent, pending_high_surrogate: &mut Option<u16>) -> Vec<u8> {
@@ -1112,6 +1355,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::io;
     use std::sync::Mutex;
+    use std::time::Duration;
 
     use super::super::console_coordination::ConsoleIoCoordinator;
     use super::super::console_input_read::ConsoleInputApi;
@@ -1127,12 +1371,12 @@ mod tests {
     use windows_sys::Win32::System::Console::{
         FROM_LEFT_1ST_BUTTON_PRESSED, FROM_LEFT_2ND_BUTTON_PRESSED, INPUT_RECORD, INPUT_RECORD_0,
         KEY_EVENT, KEY_EVENT_RECORD, KEY_EVENT_RECORD_0, LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED,
-        MOUSE_EVENT_RECORD, MOUSE_HWHEELED, MOUSE_MOVED, MOUSE_WHEELED, RIGHTMOST_BUTTON_PRESSED,
-        RIGHT_ALT_PRESSED, SHIFT_PRESSED,
+        MOUSE_EVENT, MOUSE_EVENT_RECORD, MOUSE_HWHEELED, MOUSE_MOVED, MOUSE_WHEELED,
+        RIGHTMOST_BUTTON_PRESSED, RIGHT_ALT_PRESSED, SHIFT_PRESSED,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F5, VK_HOME, VK_LEFT, VK_RETURN,
-        VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+        VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F5, VK_HOME, VK_LEFT,
+        VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
     };
 
     #[test]
@@ -1218,6 +1462,8 @@ mod tests {
 
     struct FakeConsoleState {
         records: VecDeque<INPUT_RECORD>,
+        deferred_records: VecDeque<INPUT_RECORD>,
+        read_caps: VecDeque<usize>,
         calls: Vec<FakeConsoleCall>,
     }
 
@@ -1230,6 +1476,51 @@ mod tests {
             Self {
                 state: Mutex::new(FakeConsoleState {
                     records: records.into_iter().collect(),
+                    deferred_records: VecDeque::new(),
+                    read_caps: VecDeque::new(),
+                    calls: Vec::new(),
+                }),
+            }
+        }
+
+        fn with_deferred(
+            records: impl IntoIterator<Item = INPUT_RECORD>,
+            deferred_records: impl IntoIterator<Item = INPUT_RECORD>,
+        ) -> Self {
+            Self {
+                state: Mutex::new(FakeConsoleState {
+                    records: records.into_iter().collect(),
+                    deferred_records: deferred_records.into_iter().collect(),
+                    read_caps: VecDeque::new(),
+                    calls: Vec::new(),
+                }),
+            }
+        }
+
+        fn with_read_caps(
+            records: impl IntoIterator<Item = INPUT_RECORD>,
+            read_caps: impl IntoIterator<Item = usize>,
+        ) -> Self {
+            Self {
+                state: Mutex::new(FakeConsoleState {
+                    records: records.into_iter().collect(),
+                    deferred_records: VecDeque::new(),
+                    read_caps: read_caps.into_iter().collect(),
+                    calls: Vec::new(),
+                }),
+            }
+        }
+
+        fn with_deferred_and_read_caps(
+            records: impl IntoIterator<Item = INPUT_RECORD>,
+            deferred_records: impl IntoIterator<Item = INPUT_RECORD>,
+            read_caps: impl IntoIterator<Item = usize>,
+        ) -> Self {
+            Self {
+                state: Mutex::new(FakeConsoleState {
+                    records: records.into_iter().collect(),
+                    deferred_records: deferred_records.into_iter().collect(),
+                    read_caps: read_caps.into_iter().collect(),
                     calls: Vec::new(),
                 }),
             }
@@ -1239,6 +1530,12 @@ mod tests {
             let mut state = self.state.lock().expect("fake console remains usable");
             state.calls.push(FakeConsoleCall::Flush);
             state.records.clear();
+        }
+
+        fn release_deferred(&self) {
+            let mut state = self.state.lock().expect("fake console remains usable");
+            let deferred = std::mem::take(&mut state.deferred_records);
+            state.records.extend(deferred);
         }
 
         fn calls(&self) -> Vec<FakeConsoleCall> {
@@ -1261,7 +1558,8 @@ mod tests {
         fn read_records(&self, _handle: HANDLE, records: &mut [INPUT_RECORD]) -> io::Result<usize> {
             let mut state = self.state.lock().expect("fake console remains usable");
             state.calls.push(FakeConsoleCall::Read);
-            let records_read = records.len().min(state.records.len());
+            let read_cap = state.read_caps.pop_front().unwrap_or(records.len());
+            let records_read = records.len().min(read_cap).min(state.records.len());
             for record in records.iter_mut().take(records_read) {
                 *record = state
                     .records
@@ -1273,20 +1571,42 @@ mod tests {
     }
 
     fn console_key_input_record(byte: u8) -> INPUT_RECORD {
+        console_key_input_record_from_event(key_event(u16::from(byte), u16::from(byte), 0))
+    }
+
+    fn console_paste_input_record(byte: u8) -> INPUT_RECORD {
+        let event = match byte {
+            b'\r' => key_event(VK_RETURN, b'\r' as u16, 0),
+            // Windows OpenSSH/ConPTY synthesizes a raw LF as Ctrl+Enter, not
+            // Ctrl+J: VK_RETURN, scan 0x1c, U+000A, LEFT_CTRL_PRESSED.
+            b'\n' => conpty_lf_event(LEFT_CTRL_PRESSED),
+            _ => key_event(u16::from(byte), u16::from(byte), 0),
+        };
+        console_key_input_record_from_event(event)
+    }
+
+    fn console_key_input_record_from_event(event: ConsoleKeyEvent) -> INPUT_RECORD {
         INPUT_RECORD {
             EventType: KEY_EVENT as u16,
             Event: INPUT_RECORD_0 {
                 KeyEvent: KEY_EVENT_RECORD {
-                    bKeyDown: 1,
-                    wRepeatCount: 1,
-                    wVirtualKeyCode: u16::from(byte),
-                    wVirtualScanCode: 0,
+                    bKeyDown: i32::from(event.key_down),
+                    wRepeatCount: event.repeat_count,
+                    wVirtualKeyCode: event.virtual_key_code,
+                    wVirtualScanCode: event.virtual_scan_code,
                     uChar: KEY_EVENT_RECORD_0 {
-                        UnicodeChar: u16::from(byte),
+                        UnicodeChar: event.unicode_char,
                     },
-                    dwControlKeyState: 0,
+                    dwControlKeyState: event.control_key_state,
                 },
             },
+        }
+    }
+
+    fn console_mouse_input_record(event: MOUSE_EVENT_RECORD) -> INPUT_RECORD {
+        INPUT_RECORD {
+            EventType: MOUSE_EVENT as u16,
+            Event: INPUT_RECORD_0 { MouseEvent: event },
         }
     }
 
@@ -1297,8 +1617,64 @@ mod tests {
             last_mouse_button_state: 0,
             paste_open: false,
             paste_carryover: Vec::new(),
+            ctrl_modifier_down: false,
             tmux_parent_sgr_mouse: false,
         }
+    }
+
+    /// The complete physical Ctrl+Enter chord ConPTY delivers for a human key
+    /// press: Control down, the exact `VK_RETURN`/`0x1c`/`U+000A` record, its
+    /// key-up, then Control up.
+    fn physical_ctrl_enter_group() -> Vec<INPUT_RECORD> {
+        let mut ctrl_down = key_event(VK_CONTROL, 0, LEFT_CTRL_PRESSED);
+        ctrl_down.virtual_scan_code = 0x1d;
+        let mut ctrl_up = ctrl_down;
+        ctrl_up.key_down = false;
+        ctrl_up.control_key_state = 0;
+        let down = conpty_lf_event(LEFT_CTRL_PRESSED);
+        let mut up = down;
+        up.key_down = false;
+        [ctrl_down, down, up, ctrl_up]
+            .into_iter()
+            .map(console_key_input_record_from_event)
+            .collect()
+    }
+
+    /// Asserts that `inputs` is exactly one live Ctrl+Enter keystroke carrying
+    /// its Windows console-key sidecar, with no bracketed-paste framing.
+    fn assert_live_ctrl_enter(inputs: &[AttachInput], context: &str) {
+        assert_eq!(batch_bytes(inputs), b"\x1b[13;5u", "{context}");
+        assert_eq!(inputs.len(), 1, "{context}");
+        assert!(
+            !batch_bytes(inputs).starts_with(BRACKETED_PASTE_START),
+            "{context}"
+        );
+        let key = inputs[0]
+            .windows_console_key()
+            .unwrap_or_else(|| panic!("{context}: the physical key keeps its console sidecar"));
+        assert_eq!(key.virtual_key_code(), VK_RETURN, "{context}");
+        assert_eq!(key.virtual_scan_code(), 0x1c, "{context}");
+        assert_eq!(key.unicode_char(), b'\n' as u16, "{context}");
+        assert_eq!(key.control_key_state(), LEFT_CTRL_PRESSED, "{context}");
+        assert_eq!(key.repeat_count(), 1, "{context}");
+    }
+
+    #[test]
+    fn exclusive_action_reset_discards_decoder_state_from_dropped_input() {
+        let mut reader = fake_console_reader();
+        reader.pending_high_surrogate = Some(0xd83d);
+        reader.last_mouse_button_state = FROM_LEFT_1ST_BUTTON_PRESSED;
+        reader.paste_open = true;
+        reader.paste_carryover = b"\x1b[20".to_vec();
+        reader.ctrl_modifier_down = true;
+
+        reader.reset_after_exclusive_action();
+
+        assert_eq!(reader.pending_high_surrogate, None);
+        assert_eq!(reader.last_mouse_button_state, 0);
+        assert!(!reader.paste_open);
+        assert!(reader.paste_carryover.is_empty());
+        assert!(!reader.ctrl_modifier_down);
     }
 
     #[test]
@@ -1375,6 +1751,788 @@ mod tests {
                 FakeConsoleCall::EventCount,
             ]
         );
+    }
+
+    #[test]
+    fn undrained_first_paste_character_is_joined_to_the_next_batch() {
+        let first = key_event(b'a' as u16, b'a' as u16, 0);
+        let mut key_up = first;
+        key_up.key_down = false;
+        let mut records = vec![console_key_input_record_from_event(first)];
+        records.extend(
+            std::iter::repeat_with(|| console_key_input_record_from_event(key_up)).take(31),
+        );
+        records.push(console_key_input_record(b'b'));
+
+        let api = FakeConsoleInput::new(records);
+        let coordinator = ConsoleIoCoordinator::new();
+        let mut reader = fake_console_reader();
+
+        let inputs = reader
+            .read_key_inputs_with(&coordinator, &api)
+            .expect("the bounded lookahead resolves the split paste");
+        assert_eq!(batch_bytes(&inputs), bracketed_text(b"ab"));
+        assert!(!reader.paste_open);
+    }
+
+    #[test]
+    fn isolated_key_followed_only_by_keyups_remains_live() {
+        let first = key_event(b'a' as u16, b'a' as u16, 0);
+        let mut key_up = first;
+        key_up.key_down = false;
+        let mut records = vec![console_key_input_record_from_event(first)];
+        records.extend(
+            std::iter::repeat_with(|| console_key_input_record_from_event(key_up)).take(32),
+        );
+
+        let api = FakeConsoleInput::new(records);
+        let coordinator = ConsoleIoCoordinator::new();
+        let mut reader = fake_console_reader();
+        let inputs = reader
+            .read_key_inputs_with(&coordinator, &api)
+            .expect("the drained lookahead contains no second text record");
+
+        assert_eq!(batch_bytes(&inputs), b"a");
+        assert!(!reader.paste_open);
+    }
+
+    #[test]
+    fn short_lf_bursts_are_bracketed_when_the_console_is_drained() {
+        let ctrl_lf = key_event(b'J' as u16, b'\n' as u16, LEFT_CTRL_PRESSED);
+        for (events, expected) in [
+            (
+                [key_event(b'a' as u16, b'a' as u16, 0), ctrl_lf],
+                b"a\n".as_slice(),
+            ),
+            (
+                [ctrl_lf, key_event(b'b' as u16, b'b' as u16, 0)],
+                b"\nb".as_slice(),
+            ),
+            ([ctrl_lf, ctrl_lf], b"\n\n".as_slice()),
+        ] {
+            let api = FakeConsoleInput::new(events.map(console_key_input_record_from_event));
+            let coordinator = ConsoleIoCoordinator::new();
+            let mut reader = fake_console_reader();
+            let inputs = reader
+                .read_key_inputs_with(&coordinator, &api)
+                .expect("a two-record LF burst is paste evidence");
+
+            assert_eq!(batch_bytes(&inputs), bracketed_text(expected));
+            assert!(!reader.paste_open);
+        }
+    }
+
+    #[test]
+    fn short_lf_burst_ignores_keyup_noise() {
+        let ctrl_lf = key_event(b'J' as u16, b'\n' as u16, LEFT_CTRL_PRESSED);
+        let text = key_event(b'b' as u16, b'b' as u16, 0);
+        let mut key_up = text;
+        key_up.key_down = false;
+        let mut records = vec![
+            console_key_input_record_from_event(ctrl_lf),
+            console_key_input_record_from_event(text),
+        ];
+        records.extend(
+            std::iter::repeat_with(|| console_key_input_record_from_event(key_up)).take(30),
+        );
+
+        let api = FakeConsoleInput::new(records);
+        let coordinator = ConsoleIoCoordinator::new();
+        let mut reader = fake_console_reader();
+        let inputs = reader
+            .read_key_inputs_with(&coordinator, &api)
+            .expect("keyup noise does not erase the two-record burst");
+
+        assert_eq!(batch_bytes(&inputs), bracketed_text(b"\nb"));
+        assert!(!reader.paste_open);
+    }
+
+    #[test]
+    fn synthesized_lf_singleton_lookahead_distinguishes_paste_from_keyup() {
+        for (suffix, expected, bracketed) in [
+            (b"bc".as_slice(), b"\nbc".as_slice(), true),
+            (&[][..], b"\n".as_slice(), false),
+        ] {
+            let lf = key_event(b'J' as u16, b'\n' as u16, LEFT_CTRL_PRESSED);
+            let mut lf_up = lf;
+            lf_up.key_down = false;
+            let mut records = vec![console_key_input_record_from_event(lf)];
+            records.extend(
+                std::iter::repeat_with(|| console_key_input_record_from_event(lf_up)).take(31),
+            );
+            if suffix.is_empty() {
+                records.push(console_key_input_record_from_event(lf_up));
+            } else {
+                records.extend(suffix.iter().copied().map(console_key_input_record));
+            }
+
+            let api = FakeConsoleInput::new(records);
+            let coordinator = ConsoleIoCoordinator::new();
+            let mut reader = fake_console_reader();
+            let inputs = reader
+                .read_key_inputs_with(&coordinator, &api)
+                .expect("LF singleton lookahead remains bounded");
+
+            if bracketed {
+                assert_eq!(batch_bytes(&inputs), bracketed_text(expected));
+            } else {
+                assert_eq!(batch_bytes(&inputs), expected);
+            }
+            assert!(!reader.paste_open);
+        }
+    }
+
+    #[test]
+    fn drained_conpty_lf_never_waits_for_a_late_continuation() {
+        let api = FakeConsoleInput::with_deferred(
+            [console_key_input_record_from_event(conpty_lf_event(
+                LEFT_CTRL_PRESSED,
+            ))],
+            [console_key_input_record(b'b')],
+        );
+        let coordinator = ConsoleIoCoordinator::new();
+        let mut reader = fake_console_reader();
+
+        let initial = reader
+            .read_key_inputs_with(&coordinator, &api)
+            .expect("a drained singleton is classified from the buffer alone");
+        assert_live_ctrl_enter(&initial, "drained singleton LF");
+
+        api.release_deferred();
+        let late = reader
+            .read_key_inputs_with(&coordinator, &api)
+            .expect("a later batch cannot retroactively consume the released key");
+        assert_eq!(batch_bytes(&late), b"b");
+        assert!(!reader.paste_open);
+    }
+
+    #[test]
+    fn drained_conpty_lf_without_a_continuation_stays_live() {
+        let api = FakeConsoleInput::new([console_key_input_record_from_event(conpty_lf_event(
+            LEFT_CTRL_PRESSED,
+        ))]);
+        let coordinator = ConsoleIoCoordinator::new();
+        let mut reader = fake_console_reader();
+
+        let inputs = reader
+            .read_key_inputs_with(&coordinator, &api)
+            .expect("an unmatched synthesized LF is live input");
+
+        assert_live_ctrl_enter(&inputs, "unmatched synthesized LF");
+        assert!(!reader.paste_open);
+    }
+
+    #[test]
+    fn complete_conpty_lf_group_stays_live_when_the_queue_is_drained() {
+        let api = FakeConsoleInput::with_deferred(
+            physical_ctrl_enter_group(),
+            [console_key_input_record(b'b')],
+        );
+        let coordinator = ConsoleIoCoordinator::new();
+        let mut reader = fake_console_reader();
+
+        let initial = reader
+            .read_key_inputs_with(&coordinator, &api)
+            .expect("the captured ConPTY chord is classified immediately");
+        assert_live_ctrl_enter(&initial, "complete drained chord");
+
+        api.release_deferred();
+        let late = reader
+            .read_key_inputs_with(&coordinator, &api)
+            .expect("the later text is classified on its own evidence");
+        assert_eq!(batch_bytes(&late), b"b");
+        assert!(!reader.paste_open);
+    }
+
+    #[test]
+    fn conpty_lf_groups_split_across_drained_batches_stay_live() {
+        let mut ctrl_down = key_event(VK_CONTROL, 0, LEFT_CTRL_PRESSED);
+        ctrl_down.virtual_scan_code = 0x1d;
+        let mut first = physical_ctrl_enter_group();
+        first.push(console_key_input_record_from_event(ctrl_down));
+        let second = physical_ctrl_enter_group()
+            .into_iter()
+            .skip(1)
+            .collect::<Vec<_>>();
+        let api = FakeConsoleInput::with_deferred(first, second);
+        let coordinator = ConsoleIoCoordinator::new();
+        let mut reader = fake_console_reader();
+
+        let initial = reader
+            .read_key_inputs_with(&coordinator, &api)
+            .expect("the first drained chord is live input");
+        assert_live_ctrl_enter(&initial, "first drained chord");
+
+        api.release_deferred();
+        let second_inputs = reader
+            .read_key_inputs_with(&coordinator, &api)
+            .expect("the second drained chord is also live input");
+        assert_live_ctrl_enter(&second_inputs, "second drained chord");
+        assert!(!reader.paste_open);
+    }
+
+    #[test]
+    fn a_closed_paste_never_converts_a_following_physical_ctrl_enter() {
+        // 349/350/351 ms were the boundaries of the removed recent-paste
+        // window and 0 ms is the case it always captured. A closed envelope is
+        // not evidence about the next chord at any delay.
+        for delay_ms in [0, 349, 350, 351, 700] {
+            let coordinator = ConsoleIoCoordinator::new();
+            let mut reader = fake_console_reader();
+            let prefix = FakeConsoleInput::new([
+                console_key_input_record(b'a'),
+                console_key_input_record(b'b'),
+            ]);
+            let prefix_inputs = reader
+                .read_key_inputs_with(&coordinator, &prefix)
+                .expect("the drained prefix is one complete paste");
+            assert_eq!(batch_bytes(&prefix_inputs), bracketed_text(b"ab"));
+            assert!(!reader.paste_open, "the drained paste closed its envelope");
+
+            if delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+
+            let trailing = FakeConsoleInput::new(physical_ctrl_enter_group());
+            let inputs = reader
+                .read_key_inputs_with(&coordinator, &trailing)
+                .expect("a physical Ctrl+Enter after a closed paste is live input");
+
+            assert_live_ctrl_enter(&inputs, &format!("{delay_ms} ms after a closed paste"));
+            assert!(!reader.paste_open);
+        }
+    }
+
+    #[test]
+    fn a_queued_lf_continuation_forms_one_envelope_without_a_live_prefix() {
+        let records = std::iter::once(console_key_input_record_from_event(conpty_lf_event(
+            LEFT_CTRL_PRESSED,
+        )))
+        .chain(b"KLMNO".iter().copied().map(console_key_input_record));
+        let api = FakeConsoleInput::with_read_caps(records, [1]);
+        let coordinator = ConsoleIoCoordinator::new();
+        let mut reader = fake_console_reader();
+
+        let inputs = reader
+            .read_key_inputs_with(&coordinator, &api)
+            .expect("the queued continuation resolves the non-drained prefix");
+
+        assert_eq!(batch_bytes(&inputs), bracketed_text(b"\nKLMNO"));
+        assert_eq!(inputs.len(), 1, "one keystroke carries the whole envelope");
+        assert!(
+            inputs
+                .iter()
+                .all(|input| input.windows_console_key().is_none()),
+            "a paste body carries no console-key sidecar"
+        );
+        assert!(!reader.paste_open);
+    }
+
+    #[test]
+    fn stale_control_latch_cannot_break_an_open_paste_continuation() {
+        let coordinator = ConsoleIoCoordinator::new();
+        let mut reader = fake_console_reader();
+        reader.paste_open = true;
+        reader.ctrl_modifier_down = true;
+        let mut records = b"abcdefghijklmnop"
+            .iter()
+            .copied()
+            .map(console_key_input_record)
+            .collect::<Vec<_>>();
+        records.push(console_key_input_record_from_event(conpty_lf_event(
+            LEFT_CTRL_PRESSED,
+        )));
+        let continuation = FakeConsoleInput::new(records);
+
+        let inputs = reader
+            .read_key_inputs_with(&coordinator, &continuation)
+            .expect("an open paste remains authoritative over stale modifier state");
+
+        let mut expected = b"abcdefghijklmnop\n".to_vec();
+        expected.extend_from_slice(BRACKETED_PASTE_END);
+        assert_eq!(batch_bytes(&inputs), expected);
+        assert!(!reader.ctrl_modifier_down);
+        assert!(!reader.paste_open);
+    }
+
+    #[test]
+    fn neutral_key_snapshot_reconciles_a_lost_control_keyup() {
+        let coordinator = ConsoleIoCoordinator::new();
+        let mut reader = fake_console_reader();
+        reader.ctrl_modifier_down = true;
+        let paste = FakeConsoleInput::new([
+            console_key_input_record(b'a'),
+            console_key_input_record(b'b'),
+        ]);
+
+        let inputs = reader
+            .read_key_inputs_with(&coordinator, &paste)
+            .expect("neutral key snapshots clear a stale Control latch");
+
+        assert_eq!(batch_bytes(&inputs), bracketed_text(b"ab"));
+        assert!(!reader.ctrl_modifier_down);
+    }
+
+    #[test]
+    fn stale_control_latch_cannot_suppress_a_looked_ahead_paste() {
+        let coordinator = ConsoleIoCoordinator::new();
+        let mut reader = fake_console_reader();
+        reader.ctrl_modifier_down = true;
+        let records = std::iter::once(console_key_input_record_from_event(conpty_lf_event(
+            LEFT_CTRL_PRESSED,
+        )))
+        .chain(b"KLMNO".iter().copied().map(console_key_input_record));
+        let paste = FakeConsoleInput::with_read_caps(records, [1]);
+
+        let inputs = reader
+            .read_key_inputs_with(&coordinator, &paste)
+            .expect("the lookahead reconciles stale Control state before classification");
+
+        assert_eq!(batch_bytes(&inputs), bracketed_text(b"\nKLMNO"));
+        assert!(!reader.ctrl_modifier_down);
+        assert!(!reader.paste_open);
+    }
+
+    #[test]
+    fn a_noise_only_lookahead_releases_the_lf_live_and_leaks_no_envelope() {
+        let mut ctrl_down = key_event(VK_CONTROL, 0, LEFT_CTRL_PRESSED);
+        ctrl_down.virtual_scan_code = 0x1d;
+        let mut ctrl_up = ctrl_down;
+        ctrl_up.key_down = false;
+        ctrl_up.control_key_state = 0;
+        let lf_down = conpty_lf_event(LEFT_CTRL_PRESSED);
+        let mut lf_up = lf_down;
+        lf_up.key_down = false;
+        let paste = FakeConsoleInput::with_deferred_and_read_caps(
+            [ctrl_down, lf_down, lf_up, ctrl_up]
+                .into_iter()
+                .map(console_key_input_record_from_event),
+            b"KLMNO".iter().copied().map(console_key_input_record),
+            [2, 2],
+        );
+        let coordinator = ConsoleIoCoordinator::new();
+        let mut reader = fake_console_reader();
+        reader.ctrl_modifier_down = true;
+
+        let initial = reader
+            .read_key_inputs_with(&coordinator, &paste)
+            .expect("the one queued continuation is consumed under the same lease");
+        assert_live_ctrl_enter(&initial, "chord completed by a noise-only lookahead");
+        assert!(!reader.ctrl_modifier_down);
+        assert!(!reader.paste_open, "no envelope may stay open behind it");
+
+        paste.release_deferred();
+        let later = reader
+            .read_key_inputs_with(&coordinator, &paste)
+            .expect("the later write is classified on its own evidence");
+        assert_eq!(batch_bytes(&later), bracketed_text(b"KLMNO"));
+        assert_eq!(later.len(), 1, "the later write is one complete envelope");
+        assert!(!reader.paste_open);
+    }
+
+    #[test]
+    fn drained_physical_ctrl_enter_keyup_keeps_the_key_live() {
+        let mut ctrl_down = key_event(VK_CONTROL, 0, LEFT_CTRL_PRESSED);
+        ctrl_down.virtual_scan_code = 0x1d;
+        let down = conpty_lf_event(LEFT_CTRL_PRESSED);
+        let mut up = down;
+        up.key_down = false;
+        let api = FakeConsoleInput::with_deferred(
+            [ctrl_down, down]
+                .into_iter()
+                .map(console_key_input_record_from_event),
+            [console_key_input_record_from_event(up)],
+        );
+        let coordinator = ConsoleIoCoordinator::new();
+        let mut reader = fake_console_reader();
+
+        let initial = reader
+            .read_key_inputs_with(&coordinator, &api)
+            .expect("a still-held physical Ctrl+Enter is live input");
+        assert_live_ctrl_enter(&initial, "still-held physical chord");
+
+        api.release_deferred();
+        let keyup = reader
+            .read_key_inputs_with(&coordinator, &api)
+            .expect("the matching key-up carries no input of its own");
+        assert!(keyup.is_empty());
+        assert!(!reader.paste_open);
+    }
+
+    #[test]
+    fn drained_physical_ctrl_enter_completed_in_one_batch_stays_live() {
+        let api = FakeConsoleInput::new(physical_ctrl_enter_group());
+        let coordinator = ConsoleIoCoordinator::new();
+        let mut reader = fake_console_reader();
+
+        let inputs = reader
+            .read_key_inputs_with(&coordinator, &api)
+            .expect("a fully buffered chord with no paste history is live input");
+
+        assert_live_ctrl_enter(&inputs, "fully buffered chord");
+        assert!(!reader.paste_open);
+    }
+
+    #[test]
+    fn held_physical_ctrl_enter_auto_repeat_stays_live() {
+        let mut ctrl_down = key_event(VK_CONTROL, 0, LEFT_CTRL_PRESSED);
+        ctrl_down.virtual_scan_code = 0x1d;
+        let coordinator = ConsoleIoCoordinator::new();
+        let mut reader = fake_console_reader();
+
+        let modifier = FakeConsoleInput::new([console_key_input_record_from_event(ctrl_down)]);
+        let modifier_inputs = reader
+            .read_key_inputs_with(&coordinator, &modifier)
+            .expect("the held modifier state is observed");
+        assert!(modifier_inputs.is_empty());
+        assert!(reader.ctrl_modifier_down);
+
+        let repeated = FakeConsoleInput::with_deferred(
+            [console_key_input_record_from_event(conpty_lf_event(
+                LEFT_CTRL_PRESSED,
+            ))],
+            [console_key_input_record_from_event(conpty_lf_event(
+                LEFT_CTRL_PRESSED,
+            ))],
+        );
+        let first_inputs = reader
+            .read_key_inputs_with(&coordinator, &repeated)
+            .expect("physical Enter auto-repeat remains live while Control is held");
+        assert_eq!(
+            batch_bytes(&first_inputs),
+            b"\x1b[13;5u",
+            "each repeat is released as it is read"
+        );
+        repeated.release_deferred();
+        let second_inputs = reader
+            .read_key_inputs_with(&coordinator, &repeated)
+            .expect("the next physical Enter repeat remains live");
+        let inputs = first_inputs
+            .into_iter()
+            .chain(second_inputs)
+            .collect::<Vec<_>>();
+
+        assert_eq!(batch_bytes(&inputs), b"\x1b[13;5u\x1b[13;5u");
+        assert!(!batch_bytes(&inputs).starts_with(BRACKETED_PASTE_START));
+        assert!(reader.ctrl_modifier_down);
+        assert!(!reader.paste_open);
+    }
+
+    #[test]
+    fn repeated_conpty_paste_lf_groups_remain_bracketed() {
+        let mut records = Vec::new();
+        for _ in 0..2 {
+            let mut ctrl_down = key_event(VK_CONTROL, 0, LEFT_CTRL_PRESSED);
+            ctrl_down.virtual_scan_code = 0x1d;
+            let mut ctrl_up = ctrl_down;
+            ctrl_up.key_down = false;
+            ctrl_up.control_key_state = 0;
+            let down = conpty_lf_event(LEFT_CTRL_PRESSED);
+            let mut up = down;
+            up.key_down = false;
+            records.extend(
+                [ctrl_down, down, up, ctrl_up]
+                    .into_iter()
+                    .map(console_key_input_record_from_event),
+            );
+        }
+        let api = FakeConsoleInput::new(records);
+        let coordinator = ConsoleIoCoordinator::new();
+        let mut reader = fake_console_reader();
+
+        let inputs = reader
+            .read_key_inputs_with(&coordinator, &api)
+            .expect("complete ConPTY modifier groups remain paste evidence");
+
+        assert_eq!(batch_bytes(&inputs), bracketed_text(b"\n\n"));
+        assert!(!reader.ctrl_modifier_down);
+        assert!(!reader.paste_open);
+    }
+
+    #[test]
+    fn single_text_lookahead_flushes_live_before_a_control_chord() {
+        let first = key_event(b'a' as u16, b'a' as u16, 0);
+        let mut key_up = first;
+        key_up.key_down = false;
+        let mut records = vec![console_key_input_record_from_event(first)];
+        records.extend(
+            std::iter::repeat_with(|| console_key_input_record_from_event(key_up)).take(31),
+        );
+        records.push(console_key_input_record_from_event(key_event(
+            b'C' as u16,
+            0x03,
+            LEFT_CTRL_PRESSED,
+        )));
+
+        let api = FakeConsoleInput::new(records);
+        let coordinator = ConsoleIoCoordinator::new();
+        let mut reader = fake_console_reader();
+
+        let inputs = reader
+            .read_key_inputs_with(&coordinator, &api)
+            .expect("the lookahead control chord keeps both records live");
+
+        assert_eq!(batch_bytes(&inputs), b"a\x03");
+        assert!(!batch_bytes(&inputs).starts_with(BRACKETED_PASTE_START));
+    }
+
+    #[test]
+    fn single_text_lookahead_preserves_a_following_mouse_event_in_order() {
+        let first = key_event(b'a' as u16, b'a' as u16, 0);
+        let mut key_up = first;
+        key_up.key_down = false;
+        let mut records = vec![console_key_input_record_from_event(first)];
+        records.extend(
+            std::iter::repeat_with(|| console_key_input_record_from_event(key_up)).take(31),
+        );
+        records.push(console_mouse_input_record(mouse_event(
+            FROM_LEFT_1ST_BUTTON_PRESSED,
+            0,
+            0,
+            3,
+            4,
+        )));
+
+        let api = FakeConsoleInput::new(records);
+        let coordinator = ConsoleIoCoordinator::new();
+        let mut reader = fake_console_reader();
+        let inputs = reader
+            .read_key_inputs_with(&coordinator, &api)
+            .expect("mouse lookahead keeps the ambiguous character live");
+
+        assert_eq!(batch_bytes(&inputs), b"a\x1b[<0;4;5M");
+        assert!(!reader.paste_open);
+    }
+
+    #[test]
+    fn split_paste_with_coalesced_mouse_matches_single_batch_policy() {
+        let first = key_event(b'a' as u16, b'a' as u16, 0);
+        let mut key_up = first;
+        key_up.key_down = false;
+        let mut records = vec![console_key_input_record_from_event(first)];
+        records.extend(
+            std::iter::repeat_with(|| console_key_input_record_from_event(key_up)).take(31),
+        );
+        records.push(console_key_input_record(b'b'));
+        records.push(console_mouse_input_record(mouse_event(
+            FROM_LEFT_1ST_BUTTON_PRESSED,
+            0,
+            0,
+            3,
+            4,
+        )));
+
+        let api = FakeConsoleInput::new(records);
+        let coordinator = ConsoleIoCoordinator::new();
+        let mut reader = fake_console_reader();
+        let inputs = reader
+            .read_key_inputs_with(&coordinator, &api)
+            .expect("mouse coalesced with a split paste is suppressed");
+
+        assert_eq!(batch_bytes(&inputs), bracketed_text(b"ab"));
+        assert_eq!(
+            reader.last_mouse_button_state, FROM_LEFT_1ST_BUTTON_PRESSED,
+            "suppressed mouse input still advances the state tracker"
+        );
+        assert!(!reader.paste_open);
+    }
+
+    #[test]
+    fn isolated_first_character_and_multiline_lookahead_form_one_paste() {
+        let marker_source = b"X\x1b[201~Y\nZ";
+        for (source, expected_body) in [
+            (b"FGHIJ\nKLMNO".as_slice(), b"FGHIJ\nKLMNO".as_slice()),
+            (b"ONE-1\r\nONE-2".as_slice(), b"ONE-1\r\nONE-2".as_slice()),
+            (marker_source.as_slice(), b"XY\nZ".as_slice()),
+        ] {
+            let first = key_event(u16::from(source[0]), u16::from(source[0]), 0);
+            let mut key_up = first;
+            key_up.key_down = false;
+            let mut records = vec![console_key_input_record_from_event(first)];
+            records.extend(
+                std::iter::repeat_with(|| console_key_input_record_from_event(key_up)).take(31),
+            );
+            records.extend(source[1..].iter().copied().map(console_paste_input_record));
+
+            let api = FakeConsoleInput::new(records);
+            let coordinator = ConsoleIoCoordinator::new();
+            let mut reader = fake_console_reader();
+            let inputs = reader
+                .read_key_inputs_with(&coordinator, &api)
+                .expect("lookahead reads the multiline paste continuation");
+
+            assert_eq!(batch_bytes(&inputs), bracketed_text(expected_body));
+            assert!(!reader.paste_open);
+        }
+    }
+
+    #[test]
+    fn multiline_paste_continuation_keeps_one_envelope_across_reads() {
+        let mut source = vec![b'a'; super::CONSOLE_INPUT_RECORD_BATCH];
+        source.extend_from_slice(b"\nb");
+        let api = FakeConsoleInput::new(source.iter().copied().map(console_paste_input_record));
+        let coordinator = ConsoleIoCoordinator::new();
+        let mut reader = fake_console_reader();
+
+        let first = reader
+            .read_key_inputs_with(&coordinator, &api)
+            .expect("the first paste batch opens the envelope");
+        assert!(reader.paste_open);
+        let second = reader
+            .read_key_inputs_with(&coordinator, &api)
+            .expect("the LF continuation closes the same envelope");
+
+        let combined = first
+            .iter()
+            .chain(&second)
+            .flat_map(|input| input.payload().to_vec())
+            .collect::<Vec<_>>();
+        assert_eq!(combined, bracketed_text(&source));
+        assert!(!reader.paste_open);
+    }
+
+    #[test]
+    fn open_paste_ignores_undrained_key_noise_before_an_lf_continuation() {
+        let text = key_event(b'a' as u16, b'a' as u16, 0);
+        let mut key_up = text;
+        key_up.key_down = false;
+        let modifier = key_event(VK_SHIFT, 0, SHIFT_PRESSED);
+
+        for noise in [key_up, modifier] {
+            let mut records = std::iter::repeat_with(|| console_key_input_record_from_event(text))
+                .take(super::CONSOLE_INPUT_RECORD_BATCH)
+                .collect::<Vec<_>>();
+            records.extend(
+                std::iter::repeat_with(|| console_key_input_record_from_event(noise))
+                    .take(super::CONSOLE_INPUT_RECORD_BATCH),
+            );
+            records.push(console_paste_input_record(b'\n'));
+
+            let api = FakeConsoleInput::new(records);
+            let coordinator = ConsoleIoCoordinator::new();
+            let mut reader = fake_console_reader();
+
+            let first = reader
+                .read_key_inputs_with(&coordinator, &api)
+                .expect("the first text batch opens one paste envelope");
+            assert!(reader.paste_open);
+
+            let noise_output = reader
+                .read_key_inputs_with(&coordinator, &api)
+                .expect("non-drained key noise preserves the envelope");
+            assert!(noise_output.is_empty());
+            assert!(reader.paste_open);
+
+            let last = reader
+                .read_key_inputs_with(&coordinator, &api)
+                .expect("the LF continuation closes the original envelope");
+            let combined = first
+                .iter()
+                .chain(&last)
+                .flat_map(|input| input.payload().to_vec())
+                .collect::<Vec<_>>();
+            let mut body = vec![b'a'; super::CONSOLE_INPUT_RECORD_BATCH];
+            body.push(b'\n');
+            assert_eq!(combined, bracketed_text(&body));
+            assert!(!reader.paste_open);
+        }
+    }
+
+    #[test]
+    fn drained_key_noise_closes_an_open_paste() {
+        let mut paste_open = true;
+        let mut carryover = Vec::new();
+        let text = key_event(b'a' as u16, b'a' as u16, 0);
+        let mut key_up = text;
+        key_up.key_down = false;
+
+        let inputs = encode_input_batch(
+            &[BatchEvent::Key(key_up)],
+            true,
+            &mut paste_open,
+            &mut carryover,
+            &mut None,
+            &mut 0,
+        );
+
+        assert_eq!(batch_bytes(&inputs), BRACKETED_PASTE_END);
+        assert!(!paste_open);
+    }
+
+    #[test]
+    fn exhausted_single_text_lookahead_keeps_one_envelope_until_drain() {
+        let first = key_event(VK_ESCAPE, b'\x1b' as u16, 0);
+        let mut key_up = first;
+        key_up.key_down = false;
+        let mut records = vec![console_key_input_record_from_event(first)];
+        records.extend(
+            std::iter::repeat_with(|| console_key_input_record_from_event(key_up)).take(63),
+        );
+        records.extend([
+            console_key_input_record(b'b'),
+            console_key_input_record(b'c'),
+        ]);
+
+        let api = FakeConsoleInput::new(records);
+        let coordinator = ConsoleIoCoordinator::new();
+        let mut reader = fake_console_reader();
+        let first = reader
+            .read_key_inputs_with(&coordinator, &api)
+            .expect("the exhausted lookahead opens a fail-closed paste");
+        assert_eq!(batch_bytes(&first), BRACKETED_PASTE_START);
+        assert!(reader.paste_open);
+
+        let second = reader
+            .read_key_inputs_with(&coordinator, &api)
+            .expect("future records close the same paste");
+        assert_eq!(batch_bytes(&second), b"\x1bbc\x1b[201~");
+        let combined = first
+            .iter()
+            .chain(&second)
+            .flat_map(|input| input.payload().to_vec())
+            .collect::<Vec<_>>();
+        assert_eq!(combined, bracketed_text(b"\x1bbc"));
+        assert!(!reader.paste_open);
+    }
+
+    #[test]
+    fn synthesized_lf_only_lookahead_cannot_submit_before_third_batch() {
+        let first = key_event(b'a' as u16, b'a' as u16, 0);
+        let mut first_up = first;
+        first_up.key_down = false;
+        let lf = key_event(b'J' as u16, b'\n' as u16, LEFT_CTRL_PRESSED);
+        let mut lf_up = lf;
+        lf_up.key_down = false;
+
+        let mut records = vec![console_key_input_record_from_event(first)];
+        records.extend(
+            std::iter::repeat_with(|| console_key_input_record_from_event(first_up)).take(31),
+        );
+        records.push(console_key_input_record_from_event(lf));
+        records
+            .extend(std::iter::repeat_with(|| console_key_input_record_from_event(lf_up)).take(31));
+        records.push(console_key_input_record(b'b'));
+
+        let api = FakeConsoleInput::new(records);
+        let coordinator = ConsoleIoCoordinator::new();
+        let mut reader = fake_console_reader();
+        let first = reader
+            .read_key_inputs_with(&coordinator, &api)
+            .expect("the LF-only lookahead stays inside an open paste");
+        assert_eq!(batch_bytes(&first), b"\x1b[200~a\n");
+        assert!(reader.paste_open);
+
+        let second = reader
+            .read_key_inputs_with(&coordinator, &api)
+            .expect("the third batch closes the same paste");
+        assert_eq!(batch_bytes(&second), b"b\x1b[201~");
+        let combined = first
+            .iter()
+            .chain(&second)
+            .flat_map(|input| input.payload().to_vec())
+            .collect::<Vec<_>>();
+        assert_eq!(combined, bracketed_text(b"a\nb"));
+        assert!(!reader.paste_open);
     }
 
     #[test]
@@ -1900,6 +3058,350 @@ mod tests {
     }
 
     #[test]
+    fn supported_synthesized_lf_shapes_stay_inside_a_paste_burst() {
+        let cases: &[(&[BatchEvent], &[u8])] = &[
+            (
+                &[
+                    BatchEvent::Key(key_event(b'a' as u16, b'a' as u16, 0)),
+                    BatchEvent::Key(key_event(b'J' as u16, b'\n' as u16, LEFT_CTRL_PRESSED)),
+                    BatchEvent::Key(key_event(b'b' as u16, b'b' as u16, 0)),
+                ],
+                b"a\nb",
+            ),
+            (
+                &[
+                    BatchEvent::Key(key_event(b'a' as u16, b'a' as u16, 0)),
+                    BatchEvent::Key(key_event(VK_RETURN, b'\r' as u16, 0)),
+                    BatchEvent::Key(key_event(b'J' as u16, b'\n' as u16, LEFT_CTRL_PRESSED)),
+                    BatchEvent::Key(key_event(b'b' as u16, b'b' as u16, 0)),
+                ],
+                b"a\r\nb",
+            ),
+            (
+                &[
+                    BatchEvent::Key(key_event(b'a' as u16, b'a' as u16, 0)),
+                    BatchEvent::Key(conpty_lf_event(LEFT_CTRL_PRESSED)),
+                    BatchEvent::Key(key_event(b'b' as u16, b'b' as u16, 0)),
+                ],
+                b"a\nb",
+            ),
+            (
+                &[
+                    BatchEvent::Key(key_event(b'a' as u16, b'a' as u16, 0)),
+                    BatchEvent::Key(key_event(VK_RETURN, b'\r' as u16, 0)),
+                    BatchEvent::Key(conpty_lf_event(LEFT_CTRL_PRESSED)),
+                    BatchEvent::Key(key_event(b'b' as u16, b'b' as u16, 0)),
+                ],
+                b"a\r\nb",
+            ),
+        ];
+
+        for (events, body) in cases {
+            let mut paste_open = false;
+            let inputs = encode_input_batch(
+                events,
+                true,
+                &mut paste_open,
+                &mut Vec::new(),
+                &mut None,
+                &mut 0,
+            );
+            assert_eq!(batch_bytes(&inputs), bracketed_text(body));
+            assert!(!paste_open);
+        }
+    }
+
+    #[test]
+    fn synthesized_lf_singletons_remain_live_outside_a_detected_paste() {
+        let cases = [
+            key_event(b'J' as u16, b'\n' as u16, LEFT_CTRL_PRESSED),
+            conpty_lf_event(LEFT_CTRL_PRESSED),
+            key_event(b'J' as u16, b'\n' as u16, LEFT_CTRL_PRESSED | SHIFT_PRESSED),
+            conpty_lf_event(LEFT_CTRL_PRESSED | SHIFT_PRESSED),
+            key_event(
+                b'J' as u16,
+                b'\n' as u16,
+                LEFT_CTRL_PRESSED | LEFT_ALT_PRESSED,
+            ),
+            conpty_lf_event(LEFT_CTRL_PRESSED | LEFT_ALT_PRESSED),
+        ];
+
+        for event in cases {
+            let mut paste_open = false;
+            let inputs = encode_input_batch(
+                &[BatchEvent::Key(event)],
+                true,
+                &mut paste_open,
+                &mut Vec::new(),
+                &mut None,
+                &mut 0,
+            );
+            assert!(!batch_bytes(&inputs).starts_with(BRACKETED_PASTE_START));
+            assert!(!paste_open);
+        }
+    }
+
+    #[test]
+    fn unrecognized_ctrl_lf_virtual_key_does_not_enter_paste() {
+        let events = [
+            BatchEvent::Key(key_event(b'a' as u16, b'a' as u16, 0)),
+            BatchEvent::Key(key_event(b'K' as u16, b'\n' as u16, LEFT_CTRL_PRESSED)),
+            BatchEvent::Key(key_event(b'b' as u16, b'b' as u16, 0)),
+        ];
+        let mut paste_open = false;
+        let inputs = encode_input_batch(
+            &events,
+            true,
+            &mut paste_open,
+            &mut Vec::new(),
+            &mut None,
+            &mut 0,
+        );
+
+        assert!(!batch_bytes(&inputs).starts_with(BRACKETED_PASTE_START));
+        assert!(!paste_open);
+    }
+
+    #[test]
+    fn supported_synthesized_lf_shapes_supply_fresh_paste_evidence_in_a_burst() {
+        for virtual_key in [u16::from(b'J'), VK_RETURN] {
+            let lf = || BatchEvent::Key(key_event(virtual_key, b'\n' as u16, LEFT_CTRL_PRESSED));
+            let cases = [
+                (
+                    [
+                        BatchEvent::Key(key_event(b'a' as u16, b'a' as u16, 0)),
+                        lf(),
+                    ],
+                    b"a\n".as_slice(),
+                ),
+                (
+                    [
+                        lf(),
+                        BatchEvent::Key(key_event(b'a' as u16, b'a' as u16, 0)),
+                    ],
+                    b"\na".as_slice(),
+                ),
+                ([lf(), lf()], b"\n\n".as_slice()),
+            ];
+
+            for (events, expected) in cases {
+                let mut paste_open = false;
+                let inputs = encode_input_batch(
+                    &events,
+                    true,
+                    &mut paste_open,
+                    &mut Vec::new(),
+                    &mut None,
+                    &mut 0,
+                );
+                assert_eq!(batch_bytes(&inputs), bracketed_text(expected));
+                assert!(!paste_open);
+            }
+        }
+    }
+
+    #[test]
+    fn a_qualified_paste_lf_preserves_a_pending_high_surrogate() {
+        // U+1F600 as UTF-16: the console delivers the halves as two records,
+        // and a clipboard newline between them is unrelated to that pair.
+        let high = key_event(0, 0xd83d, 0);
+        let low = key_event(0, 0xde00, 0);
+        let mut expected = b"\n".to_vec();
+        expected.extend_from_slice("\u{1f600}".as_bytes());
+
+        for lf in [
+            key_event(b'J' as u16, b'\n' as u16, LEFT_CTRL_PRESSED),
+            conpty_lf_event(LEFT_CTRL_PRESSED),
+        ] {
+            let mut paste_open = false;
+            let mut pending = None;
+            let inputs = encode_input_batch(
+                &[
+                    BatchEvent::Key(high),
+                    BatchEvent::Key(lf),
+                    BatchEvent::Key(low),
+                ],
+                true,
+                &mut paste_open,
+                &mut Vec::new(),
+                &mut pending,
+                &mut 0,
+            );
+
+            assert_eq!(
+                batch_bytes(&inputs),
+                bracketed_text(&expected),
+                "the pair split by a paste LF in one batch"
+            );
+            assert_eq!(pending, None, "the low half consumed the pending high one");
+            assert!(!paste_open);
+
+            let mut paste_open = false;
+            let mut pending = Some(0xd83d);
+            let inputs = encode_input_batch(
+                &[BatchEvent::Key(lf), BatchEvent::Key(low)],
+                true,
+                &mut paste_open,
+                &mut Vec::new(),
+                &mut pending,
+                &mut 0,
+            );
+
+            assert_eq!(
+                batch_bytes(&inputs),
+                bracketed_text(&expected),
+                "the high half was already pending from an earlier batch"
+            );
+            assert_eq!(pending, None);
+            assert!(!paste_open);
+        }
+    }
+
+    #[test]
+    fn short_tab_and_backspace_bursts_are_bracketed() {
+        let text = || BatchEvent::Key(key_event(b'a' as u16, b'a' as u16, 0));
+        let tab = || BatchEvent::Key(key_event(VK_TAB, b'\t' as u16, 0));
+        let backspace = || BatchEvent::Key(key_event(VK_BACK, b'\x08' as u16, 0));
+        let cases = [
+            ([text(), tab()], b"a\t".as_slice()),
+            ([tab(), text()], b"\ta".as_slice()),
+            ([tab(), tab()], b"\t\t".as_slice()),
+            ([text(), backspace()], b"a\x7f".as_slice()),
+            ([backspace(), text()], b"\x7fa".as_slice()),
+            ([backspace(), backspace()], b"\x7f\x7f".as_slice()),
+        ];
+
+        for (events, expected) in cases {
+            let mut paste_open = false;
+            let inputs = encode_input_batch(
+                &events,
+                true,
+                &mut paste_open,
+                &mut Vec::new(),
+                &mut None,
+                &mut 0,
+            );
+
+            assert_eq!(batch_bytes(&inputs), bracketed_text(expected));
+            assert!(!paste_open);
+        }
+    }
+
+    #[test]
+    fn tab_and_backspace_singletons_remain_live() {
+        for (event, expected) in [
+            (key_event(VK_TAB, b'\t' as u16, 0), b"\t".as_slice()),
+            (key_event(VK_BACK, b'\x08' as u16, 0), b"\x7f".as_slice()),
+        ] {
+            let mut paste_open = false;
+            let inputs = encode_input_batch(
+                &[BatchEvent::Key(event)],
+                true,
+                &mut paste_open,
+                &mut Vec::new(),
+                &mut None,
+                &mut 0,
+            );
+
+            assert_eq!(batch_bytes(&inputs), expected);
+            assert!(!paste_open);
+        }
+    }
+
+    #[test]
+    fn short_carriage_return_pastes_cannot_submit_live() {
+        let cases = [
+            vec![
+                BatchEvent::Key(key_event(b'a' as u16, b'a' as u16, 0)),
+                BatchEvent::Key(key_event(VK_RETURN, b'\r' as u16, 0)),
+            ],
+            vec![
+                BatchEvent::Key(key_event(b'a' as u16, b'a' as u16, 0)),
+                BatchEvent::Key(key_event(VK_RETURN, b'\r' as u16, 0)),
+                BatchEvent::Key(conpty_lf_event(LEFT_CTRL_PRESSED)),
+            ],
+        ];
+
+        for (events, body) in cases.into_iter().zip([b"a\r".as_slice(), b"a\r\n"]) {
+            let mut paste_open = false;
+            let inputs = encode_input_batch(
+                &events,
+                true,
+                &mut paste_open,
+                &mut Vec::new(),
+                &mut None,
+                &mut 0,
+            );
+
+            assert_eq!(batch_bytes(&inputs), bracketed_text(body));
+            assert!(!paste_open);
+        }
+    }
+
+    #[test]
+    fn conpty_ctrl_enter_unicode_lf_stays_inside_a_paste_burst() {
+        let events = [
+            BatchEvent::Key(key_event(b'a' as u16, b'a' as u16, 0)),
+            BatchEvent::Key(conpty_lf_event(LEFT_CTRL_PRESSED)),
+            BatchEvent::Key(key_event(b'b' as u16, b'b' as u16, 0)),
+        ];
+        let mut paste_open = false;
+        let inputs = encode_input_batch(
+            &events,
+            true,
+            &mut paste_open,
+            &mut Vec::new(),
+            &mut None,
+            &mut 0,
+        );
+
+        assert_eq!(batch_bytes(&inputs), bracketed_text(b"a\nb"));
+        assert!(!paste_open);
+    }
+
+    #[test]
+    fn conpty_ctrl_enter_lf_singleton_remains_a_live_console_key() {
+        let event = conpty_lf_event(LEFT_CTRL_PRESSED);
+        let mut paste_open = false;
+        let inputs = encode_input_batch(
+            &[BatchEvent::Key(event)],
+            true,
+            &mut paste_open,
+            &mut Vec::new(),
+            &mut None,
+            &mut 0,
+        );
+
+        assert_eq!(inputs.len(), 1);
+        assert!(!inputs[0].payload().starts_with(BRACKETED_PASTE_START));
+        let key = inputs[0]
+            .windows_console_key()
+            .expect("interactive Ctrl+Enter retains its Windows identity");
+        assert_eq!(key.virtual_key_code(), VK_RETURN);
+        assert_eq!(key.virtual_scan_code(), 0x1c);
+        assert_eq!(key.unicode_char(), b'\n' as u16);
+        assert_eq!(key.control_key_state(), LEFT_CTRL_PRESSED);
+        assert!(!paste_open);
+    }
+
+    #[test]
+    fn conpty_ctrl_enter_lf_keeps_an_existing_paste_envelope_open() {
+        let mut paste_open = true;
+        let mut carryover = Vec::new();
+        let inputs = encode_input_batch(
+            &[BatchEvent::Key(conpty_lf_event(LEFT_CTRL_PRESSED))],
+            false,
+            &mut paste_open,
+            &mut carryover,
+            &mut None,
+            &mut 0,
+        );
+
+        assert_eq!(batch_bytes(&inputs), b"\n");
+        assert!(paste_open);
+    }
+
+    #[test]
     fn single_typed_character_is_not_bracketed() {
         // One character is indistinguishable from a keystroke, so it must reach
         // the pane verbatim with no paste markers.
@@ -2393,6 +3895,12 @@ mod tests {
             unicode_char,
             control_key_state,
         }
+    }
+
+    fn conpty_lf_event(control_key_state: u32) -> ConsoleKeyEvent {
+        let mut event = key_event(VK_RETURN, b'\n' as u16, control_key_state);
+        event.virtual_scan_code = 0x1c;
+        event
     }
 
     fn mouse_event(
